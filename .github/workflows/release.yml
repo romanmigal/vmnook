@@ -3,9 +3,18 @@ name: Build release
 on:
   push:
     tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+env:
+  RELEASE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
 jobs:
   bundle:
@@ -24,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
       - name: Build and verify static VMNook
@@ -71,7 +81,8 @@ jobs:
             git -C "$source" apply "$GITHUB_WORKSPACE/patches/firecracker-v1.18.0-gicv2-ppi.patch"
             docker run --rm -v "$source:/work" -w /work \
               public.ecr.aws/firecracker/fcuvm@sha256:36d81dd62f79c2f3ae5f97429d4c1504999539daa27c4797c993efc799702720 \
-              cargo build --locked --release --target aarch64-unknown-linux-musl --bin firecracker --jobs 4
+              cargo build --locked --release --target aarch64-unknown-linux-musl --target-dir /work/target \
+                --bin firecracker --jobs 4
             cp "$source/target/aarch64-unknown-linux-musl/release/firecracker" "$bundle/"
           else
             archive="firecracker-$FIRECRACKER_VERSION-$ARCH.tgz"
@@ -109,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -118,7 +130,7 @@ jobs:
       - name: Upload assets to a draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
           sed "s/@VMNOOK_TAG@/$TAG/" scripts/install.sh > release/install.sh

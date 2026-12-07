@@ -21,7 +21,7 @@ docker run --rm --platform linux/arm64 \
   --mount "type=bind,source=$source_dir,target=/work" \
   --workdir /work \
   public.ecr.aws/firecracker/fcuvm@sha256:36d81dd62f79c2f3ae5f97429d4c1504999539daa27c4797c993efc799702720 \
-  cargo build --locked --release --target aarch64-unknown-linux-musl \
+  cargo build --locked --release --target aarch64-unknown-linux-musl --target-dir /work/target \
   --bin firecracker --jobs 4
 ```
 
