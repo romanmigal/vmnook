@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "recipient": "owner-test",
+  "url": "http://127.0.0.1:8080/alert",
+  "timeout_seconds": 5,
+  "local_store": "/srv/ssd/backups",
+  "local_max_age_hours": 26,
+  "external_store": "/mnt/synology-backup",
+  "external_max_age_hours": 192
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly VM backup copy to NAS
+
+[Timer]
+OnCalendar=Sun 03:00
+Persistent=true
+RandomizedDelaySec=30m
+Unit=backup-to-synology-timer.service
+
+[Install]
+WantedBy=timers.target

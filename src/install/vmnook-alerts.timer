@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the VMNook owner alert check periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=vmnook-alerts.service
+
+[Install]
+WantedBy=timers.target

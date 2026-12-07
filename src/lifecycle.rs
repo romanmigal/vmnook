@@ -1,0 +1,739 @@
+pub mod control;
+pub mod power;
+pub mod web;
+
+use crate::{
+    cli::{Failure, Result},
+    enrollment, inspect, network,
+    platform::{self, Host},
+    policy,
+};
+use reqwest::{Method, blocking::Client};
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const ACTIVE: &[&str] = &[
+    "starting",
+    "restoring",
+    "resuming",
+    "running",
+    "saving",
+    "saved",
+];
+const RUNTIME: &str = "/run/vm-lifecycle";
+
+#[derive(PartialEq, Eq)]
+enum Power {
+    Stopped,
+    Running,
+    Paused,
+    Empty,
+}
+
+struct Vm<'a> {
+    host: &'a Host,
+    name: &'a str,
+    root: PathBuf,
+    state: PathBuf,
+    unit: String,
+    socket: PathBuf,
+    options: Value,
+}
+
+impl<'a> Vm<'a> {
+    fn open(host: &'a Host, name: &'a str) -> Result<Self> {
+        let options = inspect::config(host)?.remove(name).ok_or_else(|| {
+            Failure::refused(format!("{name}: run sudo vmnook enroll {name} first"))
+        })?;
+        Self::with_options(host, name, options)
+    }
+
+    fn with_options(host: &'a Host, name: &'a str, options: Value) -> Result<Self> {
+        let root = host.vms.join(name);
+        if !root
+            .symlink_metadata()
+            .is_ok_and(|info| info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0)
+        {
+            return Err(Failure::refused(format!("Unknown VM: {name}")));
+        }
+        Ok(Self {
+            host,
+            name,
+            state: root.join(".lifecycle"),
+            unit: format!("firecracker-{name}.service"),
+            socket: format!("/run/firecracker-{name}/api.sock").into(),
+            root,
+            options,
+        })
+    }
+
+    fn state(&self) -> Result<Value> {
+        let record = self.state.join("registry.json");
+        match platform::open_owned(&record, 0o077, true) {
+            Ok(file) => {
+                let state: Value = serde_json::from_reader(file)?;
+                if state["phase"].is_string() {
+                    Ok(state)
+                } else {
+                    Err(Failure::failed(format!(
+                        "{}: invalid lifecycle registry",
+                        self.name
+                    )))
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({"phase":"stopped"})),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn record(&self, fields: Value) -> Result<Value> {
+        let _lock = platform::lock_file(&self.state.join("registry.lock"), libc::LOCK_EX, true)?;
+        let mut current = self.state()?;
+        current
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        platform::write_json(&self.state.join("registry.json"), &current)?;
+        Ok(current)
+    }
+
+    fn systemctl(&self, arguments: &[&str], timeout: u64) -> Result<Vec<u8>> {
+        let checked = platform::run(
+            &self.host.systemctl,
+            arguments,
+            Duration::from_secs(timeout),
+        )?;
+        if checked.status.success() {
+            Ok(checked.stdout)
+        } else {
+            Err(Failure::failed(format!(
+                "systemctl {}: {}",
+                arguments.join(" "),
+                String::from_utf8_lossy(&checked.stderr).trim_end()
+            )))
+        }
+    }
+
+    fn api(&self, verb: Method, path: &str, data: Option<Value>, timeout: u64) -> Result<Value> {
+        firecracker_api(self.name, &self.socket, verb, path, data, timeout)
+    }
+
+    fn actual(&self, starting: bool) -> Result<(Power, Value)> {
+        let output = self.systemctl(&["show", "--property=MainPID,ActiveState", &self.unit], 5)?;
+        let text = std::str::from_utf8(&output).map_err(io::Error::other)?;
+        let mut fields = text.lines().filter_map(|line| line.split_once('='));
+        let entries: std::collections::BTreeMap<_, _> = fields.by_ref().collect();
+        let pid = entries
+            .get("MainPID")
+            .and_then(|pid| pid.parse::<u64>().ok());
+        match (entries.get("ActiveState").copied(), pid) {
+            (Some("inactive" | "failed"), Some(0)) => return Ok((Power::Stopped, Value::Null)),
+            (Some("active"), Some(1..)) => (),
+            _ => {
+                return Err(Failure::failed(format!(
+                    "{}: unit is transitioning",
+                    self.name
+                )));
+            }
+        }
+        let pid = pid.unwrap();
+        let identity = self.host.identity(pid).ok_or_else(|| {
+            Failure::failed(format!("{}: Firecracker PID disappeared", self.name))
+        })?;
+        let deadline = Instant::now()
+            + if starting {
+                Duration::from_secs(10)
+            } else {
+                Duration::ZERO
+            };
+        let response = loop {
+            match self.api(Method::GET, "/", None, 5) {
+                Ok(response) => break response,
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        let power = match response["state"].as_str() {
+            Some("Running") => Power::Running,
+            Some("Paused") => Power::Paused,
+            Some("Not started") => Power::Empty,
+            _ => {
+                return Err(Failure::failed(format!(
+                    "{}: unrecognized Firecracker state",
+                    self.name
+                )));
+            }
+        };
+        if !self.host.alive(&identity) {
+            return Err(Failure::failed(format!(
+                "{}: Firecracker PID changed during inspection",
+                self.name
+            )));
+        }
+        Ok((power, identity))
+    }
+
+    fn require_start(&self, launch: bool) -> Result<()> {
+        self.require_enrollment()?;
+        let name = self.name;
+        let _reservation = if launch {
+            platform::assignment_read_lock(&self.host.vms)?
+        } else {
+            platform::assignment_lock(&self.host.vms)?
+        };
+        self.assigned_under_lock()?;
+        if launch {
+            let owners = read_slots()?;
+            if !matches!(
+                self.state()?["phase"].as_str(),
+                Some("starting" | "restoring")
+            ) || !self.host.alive(&owners[name])
+            {
+                return Err(Failure::refused(format!(
+                    "{name}: start this managed unit through vmnook start"
+                )));
+            }
+        }
+        if policy::report(self.host, &self.root, name)?.is_mismatch() {
+            return Err(Failure::refused(format!(
+                "{name}: policy mismatch; run sudo vmnook policy status {name}, stop the VM, then run sudo vmnook policy bump {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_enrollment(&self) -> Result<()> {
+        let name = self.name;
+        let check = enrollment::status(self.host, &self.state, name, Some(&self.options));
+        if check["state"] != "complete" {
+            let state = check["state"].as_str().unwrap_or("unknown");
+            let reason = check["reason"]
+                .as_str()
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default();
+            return Err(Failure::refused(format!(
+                "{name}: enrollment {state}{reason}; run sudo vmnook enroll {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn assigned_under_lock(&self) -> Result<Value> {
+        let name = self.name;
+        let meta: Value = serde_json::from_reader(platform::open_owned(
+            &self.root.join("vm.json"),
+            0o022,
+            true,
+        )?)?;
+        if meta.get("assignment_generation").is_none() {
+            return Err(Failure::refused(format!(
+                "{name}: release and reassign the legacy network slot before starting"
+            )));
+        }
+        let invalid = || {
+            Failure::refused(format!(
+                "{name}: no available network slot; see vmnook slot status"
+            ))
+        };
+        let slot = meta["slot"]
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|slot| *slot < 64)
+            .ok_or_else(invalid)?;
+        if inspect::truthy(&meta["slot_transaction"])
+            || meta["assignment_generation"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return Err(invalid());
+        }
+        if inspect::slots_locked(self.host)?[usize::from(slot)]
+            != json!({"slot":slot,"vm":name,"state":"assigned"})
+        {
+            return Err(Failure::refused(format!(
+                "{name}: network slot ownership changed"
+            )));
+        }
+        let addressing = network::addresses(slot).unwrap();
+        if addressing
+            .as_object()
+            .unwrap()
+            .iter()
+            .any(|(key, value)| meta[key] != *value)
+        {
+            return Err(Failure::refused(format!("{name}: invalid slot address")));
+        }
+        let configuration = platform::read_json(&self.root.join("firecracker.json"))?;
+        if configuration["network-interfaces"]
+            != json!([{"iface_id":"net1","host_dev_name":meta["tap"],"guest_mac":meta["mac"]}])
+        {
+            return Err(Failure::refused(format!(
+                "{name}: Firecracker network does not match the slot assignment"
+            )));
+        }
+        Ok(meta)
+    }
+
+    fn snapshot(&self, state: &Value) -> Result<PathBuf> {
+        let mismatch = || {
+            Failure::refused(format!(
+                "{}: snapshot or its backing files changed; run sudo vmnook cold-boot {} or sudo vmnook policy recover {}",
+                self.name, self.name, self.name
+            ))
+        };
+        let name = state["snapshot"]
+            .as_str()
+            .filter(|name| policy::valid_snapshot(name))
+            .ok_or_else(mismatch)?;
+        let directory = self.state.join(name);
+        let report = policy::report(self.host, &self.root, self.name)?;
+        if report.is_mismatch()
+            || !report
+                .snapshots
+                .iter()
+                .any(|snapshot| snapshot.active && snapshot.name == name && snapshot.state == "ok")
+        {
+            return Err(mismatch());
+        }
+        let configuration = platform::read_json(&self.root.join("firecracker.json"))?;
+        let size = configuration["machine-config"]["mem_size_mib"]
+            .as_u64()
+            .and_then(|size| size.checked_mul(1 << 20))
+            .ok_or_else(mismatch)?;
+        for (file, minimum) in [("memory", size), ("state", 1)] {
+            let opened = platform::open_owned(&directory.join(file), 0o022, true)?;
+            let found = opened.metadata()?.len();
+            if found < minimum || (file == "memory" && found != minimum) {
+                return Err(mismatch());
+            }
+        }
+        Ok(directory)
+    }
+
+    fn reconcile(&self) -> Result<Value> {
+        let state = self.state()?;
+        let phase = state["phase"].as_str().unwrap();
+        let (power, process) =
+            self.actual(matches!(phase, "starting" | "restoring" | "resuming"))?;
+        match (phase, power) {
+            ("stopped", Power::Stopped) => Ok(state),
+            ("suspended", Power::Stopped) => {
+                self.snapshot(&state)?;
+                Ok(state)
+            }
+            ("restoring", Power::Stopped) => self.record(json!({"phase":"suspended","process":null})),
+            ("resuming", Power::Stopped) => Err(Failure::refused(format!("{}: interrupted resume may have changed the guest disk",self.name))),
+            ("starting"|"running", Power::Stopped) if !self.host.alive(&state["process"]) => self.record(json!({
+                "phase":"stopped","process":null,"idle_since":null,"request":null,"snapshot":null
+            })),
+            ("running", Power::Running) if state["process"] == process => Ok(state),
+            ("starting", Power::Running) => self.record(json!({
+                "phase":"running","process":process,"idle_since":null,"request":null
+            })),
+            ("restoring", power @ (Power::Empty|Power::Paused)) => {
+                let path = self.snapshot(&state)?;
+                let was_empty = power == Power::Empty;
+                if self.actual(true)? != (power, process.clone()) {
+                    return Err(Failure::refused(format!("{}: restore process changed",self.name)));
+                }
+                if was_empty {
+                    self.api(Method::PUT,"/snapshot/load",Some(json!({
+                        "snapshot_path":path.join("state"),
+                        "mem_backend":{"backend_type":"File","backend_path":path.join("memory")},
+                        "resume_vm":false
+                    })),120)?;
+                }
+                self.record(json!({"phase":"resuming","process":process}))?;
+                self.resume_api(process)
+            }
+            ("resuming", Power::Paused|Power::Running) if state["process"] == process => self.resume_api(process),
+            ("saving", power @ (Power::Running|Power::Paused)) if state["process"] == process => {
+                if power == Power::Paused {
+                    self.api(Method::PATCH,"/vm",Some(json!({"state":"Resumed"})),5)?;
+                }
+                self.record(json!({"phase":"running","snapshot":null,"idle_since":null}))
+            }
+            ("saved", Power::Paused) if state["process"] == process => {
+                self.snapshot(&state)?;
+                self.systemctl(&["stop",&self.unit],900)?;
+                if self.actual(false)?.0 != Power::Stopped || self.host.alive(&process) {
+                    return Err(Failure::refused("Previous Firecracker process mapping may still be live"));
+                }
+                self.snapshot(&state)?;
+                self.record(json!({"phase":"suspended","process":null}))
+            }
+            ("saved", Power::Stopped) => {
+                self.snapshot(&state)?;
+                if self.host.alive(&state["process"]) {
+                    return Err(Failure::refused("Previous Firecracker process mapping may still be live"));
+                }
+                self.record(json!({"phase":"suspended","process":null}))
+            }
+            ("powering-off", Power::Running) if state["process"] == process => {
+                self.systemctl(&["stop",&self.unit],900)?;
+                if self.actual(false)?.0 != Power::Stopped || self.host.alive(&process) {
+                    return Err(Failure::refused("Previous Firecracker process mapping may still be live"));
+                }
+                self.record(json!({"phase":"stopped","process":null,"idle_since":null,"request":null,"snapshot":null}))
+            }
+            ("powering-off", Power::Stopped) if !self.host.alive(&state["process"]) => self.record(json!({
+                "phase":"stopped","process":null,"idle_since":null,"request":null,"snapshot":null
+            })),
+            _ => Err(Failure::refused(format!("{}: unexpected Firecracker state for phase {phase}; check vmnook status",self.name))),
+        }
+    }
+
+    fn resume_api(&self, process: Value) -> Result<Value> {
+        let (power, observed) = self.actual(true)?;
+        if process != observed || !matches!(power, Power::Paused | Power::Running) {
+            return Err(Failure::refused(format!(
+                "{}: restore process changed",
+                self.name
+            )));
+        }
+        if power == Power::Paused {
+            self.snapshot(&self.state()?)?;
+            self.api(Method::PATCH, "/vm", Some(json!({"state":"Resumed"})), 5)?;
+        }
+        self.record(json!({"phase":"running","snapshot":null,"idle_since":null,"process":process}))
+    }
+
+    fn start(&self) -> Result<()> {
+        self.require_start(false)?;
+        if self.reconcile()?["phase"] == "running" {
+            return Ok(());
+        }
+        let runtime = runtime_dir()?;
+        let _limit = platform::lock_file(&runtime.join("slots.lock"), libc::LOCK_EX, true)?;
+        let path = runtime.join("slots.json");
+        let mut slots = read_slots()?;
+        let owners = slots.as_object_mut().unwrap();
+        owners.retain(|_, process| self.host.alive(process));
+        for record in inspect::inventory(self.host)? {
+            let name = record["name"].as_str().unwrap();
+            let registry = self.host.vms.join(name).join(".lifecycle/registry.json");
+            if let Ok(state) = platform::read_json(&registry)
+                && state["phase"]
+                    .as_str()
+                    .is_some_and(|phase| ACTIVE.contains(&phase))
+                && self.host.alive(&state["process"])
+            {
+                owners
+                    .entry(name)
+                    .or_insert_with(|| state["process"].clone());
+            }
+        }
+        let limit = platform::read_json(&self.host.config)?["max_running_vms"]
+            .as_u64()
+            .unwrap_or(2) as usize;
+        if !owners.contains_key(self.name) && owners.len() >= limit {
+            let mut names: Vec<_> = owners.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            return Err(Failure::refused(format!(
+                "VM limit reached ({limit}); slots held by: {}",
+                names.join(", ")
+            )));
+        }
+        let this = self
+            .host
+            .identity(u64::from(std::process::id()))
+            .ok_or_else(|| Failure::failed("Cannot identify the controller process"))?;
+        owners.insert(self.name.to_owned(), this.clone());
+        platform::write_json(&path, &slots)?;
+        let result = (|| {
+            let state = self.reconcile()?;
+            if state["phase"] == "running" {
+                return Ok(());
+            }
+            let phase = if state["phase"] == "suspended" {
+                "restoring"
+            } else {
+                "starting"
+            };
+            self.record(json!({"phase":phase,"idle_since":null}))?;
+            self.systemctl(
+                &[
+                    "restart",
+                    &format!("firecracker-network-{}.service", self.name),
+                ],
+                60,
+            )?;
+            self.systemctl(&["start", &self.unit], 60)?;
+            if self.reconcile()?["phase"] != "running" {
+                return Err(Failure::failed(format!(
+                    "{}: the VM did not start",
+                    self.name
+                )));
+            }
+            Ok(())
+        })();
+        if result.is_err()
+            && self.state().is_ok_and(|state| {
+                matches!(
+                    state["phase"].as_str(),
+                    Some("starting" | "restoring" | "resuming")
+                )
+            })
+        {
+            let _ = self.reconcile();
+        }
+        let current = self.state()?;
+        if current["phase"]
+            .as_str()
+            .is_some_and(|phase| ACTIVE.contains(&phase))
+            && self.host.alive(&current["process"])
+        {
+            slots[self.name] = current["process"].clone();
+        } else {
+            slots.as_object_mut().unwrap().remove(self.name);
+        }
+        platform::write_json(&path, &slots)?;
+        result
+    }
+
+    fn retire_snapshot(&self, state: &Value) -> Result<()> {
+        let name = state["snapshot"]
+            .as_str()
+            .filter(|name| policy::valid_snapshot(name))
+            .ok_or_else(|| {
+                Failure::refused(format!("{}: invalid snapshot generation", self.name))
+            })?;
+        let path = self.state.join(name);
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|info| info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0)
+        {
+            return Err(Failure::refused(format!(
+                "{}: unsafe snapshot generation",
+                self.name
+            )));
+        }
+        let obsolete = self.state.join("obsolete");
+        make_private(&obsolete)?;
+        platform::rename_new(&path, &obsolete.join(name))?;
+        File::open(&obsolete)?.sync_all()?;
+        File::open(&self.state)?.sync_all()?;
+        let mut generations = state["generations"].as_array().cloned().unwrap_or_default();
+        generations.retain(|value| value != name);
+        self.record(
+            json!({"phase":"stopped","snapshot":null,"process":null,"generations":generations}),
+        )?;
+        Ok(())
+    }
+}
+
+fn make_private(directory: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = directory.symlink_metadata()?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o7777 != 0o700 {
+        return Err(Failure::refused(format!(
+            "Unsafe directory: {}",
+            directory.display()
+        )));
+    }
+    Ok(())
+}
+
+fn runtime_dir() -> Result<&'static Path> {
+    let path = Path::new(RUNTIME);
+    make_private(path)?;
+    Ok(path)
+}
+
+fn read_slots() -> Result<Value> {
+    let path = Path::new(RUNTIME).join("slots.json");
+    match platform::open_owned(&path, 0o077, true) {
+        Ok(file) => {
+            let data: Value = serde_json::from_reader(file)?;
+            if data.is_object() {
+                Ok(data)
+            } else {
+                Err(Failure::failed("Invalid runtime slot table"))
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn launch(host: &Host, name: &str) -> Result<u8> {
+    let vm = Vm::open(host, name)?;
+    vm.require_start(true)?;
+    let state = vm.state()?;
+    let mut process = Command::new(&host.firecracker);
+    process.arg("--api-sock").arg(&vm.socket);
+    match state["phase"].as_str() {
+        Some("starting") => {
+            process
+                .arg("--config-file")
+                .arg(vm.root.join("firecracker.json"));
+        }
+        Some("restoring") => {
+            vm.snapshot(&state)?;
+        }
+        _ => {
+            return Err(Failure::refused(format!(
+                "{name}: start this managed unit through vmnook start"
+            )));
+        }
+    }
+    crate::console::serve(&vm.socket.with_file_name("console.sock"), process)
+}
+
+pub fn start(host: &Host, name: &str, cold: bool, show_result: bool) -> Result<u8> {
+    let _package = crate::install::release::vm_start_lock(host)?;
+    let vm = Vm::open(host, name)?;
+    let mut detail = if cold {
+        json!({"mode":"cold-boot","retired_snapshot":false})
+    } else {
+        json!({})
+    };
+    let mut retired = false;
+    let result = (|| {
+        let _gate = platform::lifecycle_lock(&vm.state)?;
+        if cold {
+            let (power, _) = vm.actual(false)?;
+            let state = vm.state()?;
+            if power != Power::Stopped
+                || !matches!(state["phase"].as_str(), Some("stopped" | "suspended"))
+            {
+                return Err(Failure::refused(format!(
+                    "{name}: cold boot requires a stopped or suspended VM"
+                )));
+            }
+            vm.require_start(false)?;
+            if state["phase"] == "suspended" {
+                vm.retire_snapshot(&state)?;
+                retired = true;
+                detail["retired_snapshot"] = json!(true);
+            }
+        }
+        vm.start()
+    })();
+    audit("lifecycle.start", name, &result, detail);
+    result?;
+    if !show_result {
+        return Ok(0);
+    }
+    if cold {
+        println!(
+            "{name}: cold boot running{}",
+            if retired {
+                "; snapshot moved to obsolete"
+            } else {
+                ""
+            }
+        );
+    } else {
+        println!("{name}: running");
+    }
+    Ok(0)
+}
+
+pub fn idle(host: &Host, name: &str, input: &str) -> Result<u8> {
+    let vm = Vm::open(host, name)?;
+    let suffix = input.as_bytes().last().copied();
+    let multiplier = match suffix {
+        Some(b'm') => 60,
+        Some(b'h') => 3600,
+        _ => 1,
+    };
+    let seconds = input
+        .trim_end_matches(['s', 'm', 'h'])
+        .parse::<i64>()
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(multiplier))
+        .ok_or_else(|| Failure::refused("Idle timeout is too large"))?;
+    let result = (|| {
+        let _gate = platform::lifecycle_lock(&vm.state)?;
+        let _assignment = platform::assignment_lock(&host.vms)?;
+        let mut config = platform::read_json(&host.config)?;
+        let options = config["vms"][name]
+            .as_object_mut()
+            .ok_or_else(|| Failure::refused(format!("{name}: VM is no longer enrolled")))?;
+        if !options.get("ssh").is_some_and(|ssh| {
+            ssh.is_object() && ssh["identity"].is_string() && ssh["known_hosts"].is_string()
+        }) {
+            return Err(Failure::refused(format!(
+                "{name}: idle mode requires a positive timeout and managed SSH access"
+            )));
+        }
+        options.insert("idle_mode".into(), json!("suspend"));
+        options.insert("idle_seconds".into(), json!(seconds));
+        platform::write_json(&host.config, &config)
+    })();
+    audit(
+        "lifecycle.idle_changed",
+        name,
+        &result,
+        json!({"idle_mode":"suspend","idle_seconds":seconds}),
+    );
+    result?;
+    println!("{name}: suspend after {seconds}s idle");
+    Ok(0)
+}
+
+fn audit(event: &str, name: &str, result: &Result<()>, detail: Value) {
+    let (outcome, reason) = match result {
+        Ok(()) => ("ok", None),
+        Err(error) if error.is_refused() => ("refused", Some("precondition")),
+        Err(_) => ("failed", Some("operation_failed")),
+    };
+    crate::audit::emit(event, name, outcome, reason, detail);
+}
+
+pub(crate) fn firecracker_api(
+    name: &str,
+    socket: &Path,
+    verb: Method,
+    path: &str,
+    data: Option<Value>,
+    timeout: u64,
+) -> Result<Value> {
+    let request_error = |error: reqwest::Error| {
+        Failure::failed(format!("{}: Firecracker {verb} {path}: {error}", name))
+    };
+    let client = Client::builder()
+        .unix_socket(socket.to_owned())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout))
+        .build()
+        .map_err(request_error)?;
+    let data = data
+        .map(|value| serde_json::to_string(&value))
+        .transpose()?;
+    let mut request = client
+        .request(verb.clone(), format!("http://localhost{path}"))
+        .header("Content-Type", "application/json");
+    if let Some(data) = data {
+        request = request.body(data);
+    }
+    let response = request.send().map_err(request_error)?;
+    if !response.status().is_success() {
+        return Err(Failure::failed(format!(
+            "{}: Firecracker {verb} {path}: HTTP {}",
+            name,
+            response.status().as_u16()
+        )));
+    }
+    let mut contents = Vec::new();
+    response.take(1 << 20).read_to_end(&mut contents)?;
+    if contents.len() == 1 << 20 {
+        return Err(Failure::failed("Firecracker response exceeds limit"));
+    }
+    if contents.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(serde_json::from_slice(&contents)?)
+    }
+}

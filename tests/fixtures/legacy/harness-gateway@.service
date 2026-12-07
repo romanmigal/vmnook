@@ -1,0 +1,15 @@
+# Managed by install-vmnook-entry.py
+[Unit]
+Description=Harness gateway for %i
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/srv/ssd
+ConditionPathIsMountPoint=/srv/ssd
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 /usr/local/libexec/harness-gateway.py %i --config /etc/harness-gateway/%i.json
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

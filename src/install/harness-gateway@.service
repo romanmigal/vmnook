@@ -1,0 +1,15 @@
+# Managed by vmnook host install-vmnook-entry
+[Unit]
+Description=Harness gateway for %i
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=@SSD@
+ConditionPathIsMountPoint=@SSD@
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/vmnook host harness-gateway %i --config @GATEWAY@/%i.json --lifecycle @CONFIG@
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

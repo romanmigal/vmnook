@@ -1,0 +1,379 @@
+use super::{number, optional_number, parse_budget};
+use crate::{cli::Failure, platform};
+use jiff::{Timestamp, tz::TimeZone};
+use serde_json::{Value, json};
+use std::fs::{File, OpenOptions, create_dir_all};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub(super) fn timestamp() -> String {
+    format!("{:.3}", Timestamp::now())
+}
+
+pub(super) fn append(path: &Path) -> io::Result<File> {
+    create_dir_all(
+        path.parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular log file"));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+pub(super) fn log(mut file: &File, record: &Value) {
+    if file.write_all(format!("{record}\n").as_bytes()).is_err() {
+        eprintln!("model-proxy: metadata write failed");
+    }
+}
+
+pub(super) struct Denial(pub u16, pub String);
+
+pub(super) struct Reservation {
+    id: String,
+    period: String,
+    amount: f64,
+    model: String,
+    vm: String,
+}
+
+struct State {
+    data: Value,
+    failed: bool,
+}
+
+pub(super) struct Budget {
+    state: Mutex<State>,
+    path: PathBuf,
+    events: File,
+    _lock: File,
+    zone: TimeZone,
+    monthly: f64,
+    warning: f64,
+    input_limit: u64,
+    output_limit: u64,
+    prices: Value,
+}
+
+impl Budget {
+    pub(super) fn open(config: &Value, log: &Path, now: Timestamp) -> Result<Option<Self>, String> {
+        let Some((_, path)) = parse_budget(config, log)? else {
+            return Ok(None);
+        };
+        let parent = path.parent().ok_or("invalid budget state directory")?;
+        let zone = TimeZone::get(config["timezone"].as_str().unwrap_or("UTC"))
+            .map_err(|_| "budget.timezone is not a known IANA timezone")?;
+        create_dir_all(parent).map_err(|_| "budget state directory cannot be created")?;
+        let lock_path = path.with_file_name(format!(
+            "{}.lock",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let lock = platform::lock_file(&lock_path, libc::LOCK_EX | libc::LOCK_NB, true)
+            .map_err(|_| "budget state lock is unavailable")?;
+        let file = match platform::open_owned(&path, 0o077, true) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err("budget state cannot be read safely".into()),
+        };
+        let monthly = number(&config["monthly_usd"]).unwrap();
+        let data = match file {
+            Some(file) => {
+                let bytes = platform::read_bounded(file, 64 << 10)
+                    .map_err(|_| "budget state cannot be read")?;
+                let data: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| "budget state cannot be read")?;
+                super::validate_state(&data)?;
+                let valid = data["period"].as_str().is_some_and(|period| {
+                    let bytes = period.as_bytes();
+                    bytes.len() == 7
+                        && bytes[4] == b'-'
+                        && bytes[..4].iter().all(u8::is_ascii_digit)
+                        && period[5..]
+                            .parse::<u8>()
+                            .is_ok_and(|month| (1..=12).contains(&month))
+                });
+                if !valid
+                    || !data["requests"].is_u64()
+                    || !data["warnings"].is_u64()
+                    || !data["warning_sent"].is_boolean()
+                {
+                    return Err("budget state fields are invalid".into());
+                }
+                data
+            }
+            None => new_state(&period(&zone, now), monthly),
+        };
+        let events = config["event_log"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| parent.join("budget-events.jsonl"));
+        let events = append(&events).map_err(|_| "budget event log cannot be opened")?;
+        let mut budget = Self {
+            state: Mutex::new(State {
+                data,
+                failed: false,
+            }),
+            path,
+            events,
+            _lock: lock,
+            zone,
+            monthly,
+            warning: optional_number(config, "warn_at", 0.8).unwrap() * monthly,
+            input_limit: config["max_input_tokens"].as_u64().unwrap_or(200000),
+            output_limit: config["max_output_tokens"].as_u64().unwrap_or(400000),
+            prices: config["prices"].clone(),
+        };
+        budget.recover(now)?;
+        Ok(Some(budget))
+    }
+
+    fn recover(&mut self, now: Timestamp) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "budget state is unavailable")?;
+        state.data["limit_usd"] = json!(self.monthly);
+        self.rollover(&mut state, now).map_err(|error| error.1)?;
+        let amount = money(&state.data, "reserved_usd");
+        if amount > 0.0 {
+            state.data["held_usd"] = json!(money(&state.data, "held_usd") + amount);
+            state.data["reserved_usd"] = json!(0.0);
+        }
+        self.save(&mut state).map_err(|error| error.1)?;
+        if amount > 0.0 {
+            self.event(&state, "restart_hold", json!({"amount_usd": amount}));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(
+        &self,
+        vm: &str,
+        model: Option<&str>,
+        body: &Value,
+        bytes: usize,
+        id: &str,
+        now: Timestamp,
+    ) -> Result<Reservation, Denial> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.failed {
+            return Err(unavailable());
+        }
+        self.rollover(&mut state, now)?;
+        let model = model
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| Denial(400, "request model is missing".into()))?;
+        if self.prices.get(model).is_none() {
+            return Err(Denial(
+                402,
+                format!("no price is configured for model {model}"),
+            ));
+        }
+        if bytes as u64 > self.input_limit {
+            return Err(Denial(
+                413,
+                "request is larger than the budget input bound".into(),
+            ));
+        }
+        let mut output = self.output_limit;
+        for key in ["max_tokens", "max_completion_tokens"] {
+            if let Some(value) = body.get(key) {
+                output = value
+                    .as_u64()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| Denial(400, format!("{key} must be a positive integer")))?;
+                break;
+            }
+        }
+        if output > self.output_limit {
+            return Err(Denial(
+                400,
+                format!(
+                    "requested output {output} exceeds the budget output bound {}",
+                    self.output_limit
+                ),
+            ));
+        }
+        let amount = self.cost(model, bytes as u64, output);
+        let projected = used(&state.data) + amount;
+        if !projected.is_finite() || projected > self.monthly + 1e-12 {
+            self.warn(&mut state, projected);
+            self.save(&mut state)?;
+            return Err(Denial(402, "monthly model budget is exhausted".into()));
+        }
+        state.data["reserved_usd"] = json!(money(&state.data, "reserved_usd") + amount);
+        increment(&mut state.data, "requests");
+        self.warn(&mut state, projected);
+        self.save(&mut state)?;
+        Ok(Reservation {
+            id: id.into(),
+            period: state.data["period"].as_str().unwrap().into(),
+            amount,
+            model: model.into(),
+            vm: vm.into(),
+        })
+    }
+
+    pub(super) fn reconcile(&self, reservation: &Reservation, record: &Value, now: Timestamp) {
+        if self.finish(reservation, record, now).is_err() {
+            eprintln!("model-proxy: budget reconcile failed");
+        }
+    }
+
+    fn finish(
+        &self,
+        reservation: &Reservation,
+        record: &Value,
+        now: Timestamp,
+    ) -> Result<(), Denial> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.failed {
+            return Err(unavailable());
+        }
+        self.rollover(&mut state, now)?;
+        if reservation.period != state.data["period"].as_str().unwrap() {
+            if state.data["previous"]["period"] == reservation.period {
+                let previous = &mut state.data["previous"];
+                previous["reserved_usd"] =
+                    json!((money(previous, "reserved_usd") - reservation.amount).max(0.0));
+                previous["held_usd"] = json!(money(previous, "held_usd") + reservation.amount);
+                self.save(&mut state)?;
+            }
+            self.event(&state, "previous_hold", json!({"amount_usd": reservation.amount, "request_id": reservation.id, "vm": reservation.vm}));
+            return Ok(());
+        }
+        state.data["reserved_usd"] =
+            json!((money(&state.data, "reserved_usd") - reservation.amount).max(0.0));
+        let status = record["upstream_status"].as_u64().unwrap_or(0);
+        let uncertain = record["uncertain"] == true;
+        let mut event = json!({"amount_usd": reservation.amount, "request_id": reservation.id, "model": reservation.model, "error": record["error"]});
+        let tokens = record["usage"]["input_tokens"]
+            .as_u64()
+            .zip(record["usage"]["output_tokens"].as_u64());
+        let kind = if !uncertain
+            && (200..300).contains(&status)
+            && let Some((input, output)) = tokens
+            && let actual = self.cost(&reservation.model, input, output)
+            && (money(&state.data, "spent_usd") + actual).is_finite()
+        {
+            state.data["spent_usd"] = json!(money(&state.data, "spent_usd") + actual);
+            if actual > reservation.amount + 1e-12 {
+                event["amount_usd"] = json!(actual);
+                event["reserved_usd"] = json!(reservation.amount);
+                Some("over_reservation")
+            } else {
+                None
+            }
+        } else if !uncertain && ((400..500).contains(&status) || record["error"] == "connect") {
+            Some("released")
+        } else {
+            state.data["held_usd"] = json!(money(&state.data, "held_usd") + reservation.amount);
+            Some("held")
+        };
+        let used = used(&state.data);
+        self.warn(&mut state, used);
+        self.save(&mut state)?;
+        if let Some(kind) = kind {
+            self.event(&state, kind, event);
+        }
+        if used > self.monthly + 1e-12 {
+            state.failed = true;
+        }
+        Ok(())
+    }
+
+    fn cost(&self, model: &str, input: u64, output: u64) -> f64 {
+        let price = &self.prices[model];
+        input as f64 / 1e6 * number(&price["input"]).unwrap()
+            + output as f64 / 1e6 * number(&price["output"]).unwrap()
+    }
+
+    fn rollover(&self, state: &mut State, now: Timestamp) -> Result<(), Denial> {
+        let period = period(&self.zone, now);
+        if state.data["period"] == period {
+            return Ok(());
+        }
+        let previous = json!({
+            "period": state.data["period"], "spent_usd": state.data["spent_usd"],
+            "reserved_usd": state.data["reserved_usd"], "held_usd": state.data["held_usd"],
+            "requests": state.data["requests"], "warnings": state.data["warnings"]
+        });
+        state.data = new_state(&period, self.monthly);
+        state.data["previous"] = previous.clone();
+        self.save(state)?;
+        self.event(state, "period_rollover", json!({"previous": previous}));
+        Ok(())
+    }
+
+    fn save(&self, state: &mut State) -> Result<(), Denial> {
+        state.data["updated"] = json!(timestamp());
+        if let Err(Failure { .. }) = platform::write_json(&self.path, &state.data) {
+            state.failed = true;
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    fn warn(&self, state: &mut State, used: f64) {
+        if state.data["warning_sent"] == false && used >= self.warning {
+            state.data["warning_sent"] = json!(true);
+            increment(&mut state.data, "warnings");
+            self.event(
+                state,
+                "warning",
+                json!({"threshold_usd": self.warning, "used_usd": used}),
+            );
+        }
+    }
+
+    fn event(&self, state: &State, kind: &str, detail: Value) {
+        let mut event = json!({
+            "ts": timestamp(), "type":kind, "period":state.data["period"],
+            "limit_usd":self.monthly, "spent_usd":state.data["spent_usd"],
+            "reserved_usd":state.data["reserved_usd"], "held_usd":state.data["held_usd"],
+        });
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(detail.as_object().unwrap().clone());
+        log(&self.events, &event);
+    }
+}
+
+fn period(zone: &TimeZone, now: Timestamp) -> String {
+    let time = now.to_zoned(zone.clone());
+    format!("{:04}-{:02}", time.year(), time.month())
+}
+
+fn new_state(period: &str, monthly: f64) -> Value {
+    json!({
+        "period":period, "limit_usd":monthly, "spent_usd":0.0, "reserved_usd":0.0,
+        "held_usd":0.0, "requests":0, "warnings":0, "warning_sent":false, "previous":null,
+    })
+}
+
+fn money(state: &Value, key: &str) -> f64 {
+    state[key].as_f64().unwrap_or_default()
+}
+
+fn used(state: &Value) -> f64 {
+    money(state, "spent_usd") + money(state, "held_usd") + money(state, "reserved_usd")
+}
+
+fn increment(state: &mut Value, key: &str) {
+    state[key] = json!(state[key].as_u64().unwrap().saturating_add(1));
+}
+
+fn unavailable() -> Denial {
+    Denial(503, "budget state is unavailable".into())
+}

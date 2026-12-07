@@ -1,0 +1,9 @@
+[Unit]
+Description=Check VM and backup state and deliver an owner alert
+
+[Service]
+Type=oneshot
+User=root
+Nice=10
+TimeoutStartSec=120
+ExecStart=/usr/local/bin/vmnook host vmnook-alerts check

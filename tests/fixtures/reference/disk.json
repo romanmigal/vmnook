@@ -1,0 +1,49 @@
+{
+  "/etc/vm-lifecycle.json": {
+    "max_running_vms": 2,
+    "vms": {
+      "blocked": {},
+      "pending": {}
+    },
+    "future_field": true
+  },
+  "/srv/ssd/vms/legacy/vm.json": {
+    "name": "legacy",
+    "slot": 0
+  },
+  "/srv/ssd/vms/legacy-old/vm.json": {
+    "name": "legacy-old",
+    "slot": 100
+  },
+  "/srv/ssd/vms/pending/vm.json": {
+    "name": "pending",
+    "class": "member",
+    "slot": null
+  },
+  "/srv/ssd/vms/pending/.lifecycle/enrollment.json": {
+    "schema": 1,
+    "state": "pending",
+    "steps": [
+      "validate"
+    ],
+    "step": "guest",
+    "reason": "interrupted"
+  },
+  "/srv/ssd/vms/pending/.lifecycle/activity.json": 340282366920938463463374607431768211455,
+  "/srv/ssd/vms/blocked/vm.json": {
+    "name": "blocked",
+    "class": "service",
+    "slot": 63,
+    "assignment_generation": "synthetic",
+    "slot_transaction": {
+      "action": "release",
+      "reason": "export failed"
+    }
+  },
+  "/srv/ssd/vms/blocked/.lifecycle/registry.json": {
+    "phase": "saving",
+    "request": {
+      "status": "uncertain"
+    }
+  }
+}

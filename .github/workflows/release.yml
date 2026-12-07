@@ -1,0 +1,131 @@
+name: Build release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+          - runner: ubuntu-24.04
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      FIRECRACKER_VERSION: v1.18.0
+      FIRECRACKER_COMMIT: eaf83bb718a559d324613d566eaf776b31a62340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and verify static VMNook
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundle"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$RUNNER_TEMP/bundle:/output" \
+            -e ARCH -e CARGO_TARGET_DIR=/tmp/target \
+            -w /source rust:1.88.0-alpine3.22 sh -ec '
+              apk add --no-cache binutils busybox-static coreutils e2fsprogs e2fsprogs-extra musl-dev openssl python3 rsync tzdata
+              cargo test --locked
+              cargo build --locked --release --target "$ARCH-unknown-linux-musl" --bin vmnook
+              install -m 755 "/tmp/target/$ARCH-unknown-linux-musl/release/vmnook" /output/vmnook
+              python3 tests/check_arm64_release.py /output "$ARCH"
+              python3 tests/factory_protocol.py /output/vmnook
+            '
+
+      - name: Build and check the native guest template
+        run: |
+          sudo modprobe loop
+          docker run --rm --privileged \
+            -v "$RUNNER_TEMP/bundle:/output" \
+            -e ARCH ubuntu:24.04 sh -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends ca-certificates curl e2fsprogs util-linux binutils python3-minimal systemd
+              unshare --mount --pid --fork --kill-child --mount-proc \
+                /output/vmnook host build-guest-template /build/template --work-dir /build/work
+              /output/vmnook host check-guest-template /build/template --no-profile --chroot
+              if [ "$ARCH" = x86_64 ]; then
+                readelf -h /build/template/vmlinux | grep "Machine:.*X86-64"
+              else
+                python3 -c "from pathlib import Path; assert Path(\"/build/template/vmlinux\").read_bytes()[56:60] == b\"ARM\x64\""
+              fi
+            '
+
+      - name: Package Firecracker
+        run: |
+          upstream=https://github.com/firecracker-microvm/firecracker
+          bundle="$RUNNER_TEMP/bundle"
+          if [[ "$ARCH" == aarch64 ]]; then
+            source="$RUNNER_TEMP/firecracker"
+            git clone --depth 1 --branch "$FIRECRACKER_VERSION" "$upstream.git" "$source"
+            test "$(git -C "$source" rev-parse HEAD)" = "$FIRECRACKER_COMMIT"
+            git -C "$source" apply "$GITHUB_WORKSPACE/patches/firecracker-v1.18.0-gicv2-ppi.patch"
+            docker run --rm -v "$source:/work" -w /work \
+              public.ecr.aws/firecracker/fcuvm@sha256:36d81dd62f79c2f3ae5f97429d4c1504999539daa27c4797c993efc799702720 \
+              cargo build --locked --release --target aarch64-unknown-linux-musl --bin firecracker --jobs 4
+            cp "$source/target/aarch64-unknown-linux-musl/release/firecracker" "$bundle/"
+          else
+            archive="firecracker-$FIRECRACKER_VERSION-$ARCH.tgz"
+            cd "$RUNNER_TEMP"
+            curl -fsSLO "$upstream/releases/download/$FIRECRACKER_VERSION/$archive"
+            printf '%s  %s\n' 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd "$archive" | sha256sum --strict -c -
+            tar -xf "$archive"
+            source="$RUNNER_TEMP/release-$FIRECRACKER_VERSION-$ARCH"
+            cp "$source/firecracker-$FIRECRACKER_VERSION-$ARCH" "$bundle/firecracker"
+          fi
+          mkdir "$bundle/firecracker-notices"
+          cp "$source/LICENSE" "$source/NOTICE" "$source/THIRD-PARTY" "$bundle/firecracker-notices/"
+          "$bundle/firecracker" --version
+
+      - name: Generate the release assets
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          archive="vmnook-linux-$ARCH.tar"
+          cp "$GITHUB_WORKSPACE/LICENSE" "$RUNNER_TEMP/bundle/"
+          tar -C "$RUNNER_TEMP/bundle" -cf "$archive" LICENSE vmnook firecracker firecracker-notices
+          digest=$(sha256sum "$archive")
+          printf '%s %s %s\n' "${digest%% *}" "$(stat -c %s "$archive")" "$archive" > "$archive.manifest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmnook-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+
+  draft:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vmnook-*
+          merge-multiple: true
+          path: release
+      - name: Upload assets to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]
+          sed "s/@VMNOOK_TAG@/$TAG/" scripts/install.sh > release/install.sh
+          sh -n release/install.sh
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            [[ "$draft" == true ]]
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --verify-tag --draft --generate-notes
+          fi

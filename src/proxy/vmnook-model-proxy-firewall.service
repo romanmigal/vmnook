@@ -1,0 +1,14 @@
+# Managed by install-model-proxy.py
+[Unit]
+Description=Restrict VMNook model proxy to VM taps
+Before=vmnook-model-proxy.service
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/vmnook host model-proxy-firewall add --port @PORT@ --family @FAMILY@
+ExecStop=/usr/local/bin/vmnook host model-proxy-firewall remove --port @PORT@ --family @FAMILY@
+
+[Install]
+WantedBy=multi-user.target

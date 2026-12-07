@@ -1,0 +1,235 @@
+# Testing and acceptance
+
+Use a dedicated VM or an approved scratch copy. Choose free slots and ports. Keep test disks, kernels and backup stores separate from live artifacts. Record the date, versions, commands and observed results. Keep credentials and member data out of test evidence.
+
+## Release installation acceptance
+
+Run on a clean Raspberry Pi ARM64 host, an ARM64 KVM VPS and an x86_64 KVM VPS. Use a disposable host, a free slot and test data. Exercise the directory choice on one host and the UUID choice on a host with a spare ext4 volume. Record the OS version, host kernel, architecture, release tag and Firecracker version. Record the result for each host in the release notes.
+
+Download the candidate assets on an authenticated maintainer workstation. Set `TAG` to the draft tag and `ARCH` to the target host's `aarch64` or `x86_64`.
+
+```sh
+assets=$(mktemp -d)
+gh release download "${TAG:?set the draft tag}" --repo romanmigal/vmnook \
+  --pattern install.sh --pattern "vmnook-linux-${ARCH:?set the target architecture}.tar*" \
+  --dir "$assets"
+```
+
+Copy that directory to the test host and run the following from the directory in an interactive terminal. The installer reads the local archive and manifest. It needs internet access to install host packages and build the guest template.
+
+```sh
+sh ./install.sh --bundle-dir .
+vmnook create demo
+sudo vmnook status demo --json
+sudo vmnook slot status
+vmnook create
+```
+
+Enter `prompt-demo` when prompted. Check that both VMs are enrolled and stopped with no slot. Confirm the installer builds the template on the first run and reuses it when run again with the same assets. With slot 0 free, use a temporary SSH key to boot and inspect `demo`. Give the key an empty passphrase when asked.
+
+```sh
+check_dir=$(mktemp -d)
+ssh-keygen -t ed25519 -f "$check_dir/guest"
+sudo vmnook ssh authorize demo --key "$check_dir/guest.pub"
+sudo vmnook slot assign 0 demo
+sudo vmnook start demo
+guest_ssh() {
+    sudo ssh -i "$check_dir/guest" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3 \
+      -o HostKeyAlias=vmnook-demo \
+      -o UserKnownHostsFile=/etc/vm-lifecycle/known_hosts \
+      -o StrictHostKeyChecking=yes demo@172.16.0.2 "$@"
+}
+wait_guest_ssh() {
+    attempts=30
+    until guest_ssh true; do
+        attempts=$((attempts - 1))
+        [ "$attempts" -gt 0 ] || return 1
+        sleep 2
+    done
+}
+wait_guest_ssh &&
+guest_ssh 'set -e; uname -m; /usr/bin/env PATH=/opt/node/bin:/opt/harness/bin:/usr/bin:/bin dsh --version; printf "release check\n" > ~/.vmnook-release-check; sync'
+findmnt --mountpoint /srv/ssd
+disk_inode=$(sudo stat -c %i /srv/ssd/vms/demo/rootfs.ext4)
+```
+
+For directory storage, compare the disk's device and inode under the chosen directory and under `/srv/ssd/vms/demo`. For ext4 storage, check the mounted filesystem UUID. Expect `aarch64` in the ARM64 guests and `x86_64` in the x86_64 guest. Compare the Harness version to the local template's `versions.txt`.
+
+```sh
+sh ./install.sh --bundle-dir .
+vmnook uninstall
+sh ./install.sh --bundle-dir .
+test "$(sudo stat -c %i /srv/ssd/vms/demo/rootfs.ext4)" = "$disk_inode"
+sudo vmnook status demo
+sudo vmnook start demo
+wait_guest_ssh &&
+guest_ssh 'test "$(cat ~/.vmnook-release-check)" = "release check"'
+```
+
+Confirm the uninstall prompt. Give Harness time to finish starting before suspending a newly booted guest. If the guest is busy, wait until it is idle. Check that the release command and owned units are gone after uninstall, and that unrelated units, packages and fstab entries remain. Use the [GICv2 regression](#kvm-regression) on a Pi 4.
+
+Use the [browser setup](quick-setup-guide.md#3-add-a-browser-workspace) to complete a prompt and check sleep, wake and session history on each architecture. Record the result separately from the SSH boot check.
+
+The following protocol test runs in a disposable container. It uses real bind and loop-backed ext4 mounts and fixtures for systemd, Firecracker, the successful KVM probe and the guest build. It covers build failure and retry, verified template reuse, a damaged archive, a resumed download, a busy guest and a disconnected volume.
+
+```sh
+docker run --rm --privileged -v "$PWD:/source:ro" ubuntu:24.04 sh /source/tests/install_protocol.sh
+```
+
+## Preparing a release
+
+1. Push a version tag such as `v0.1.0` to run the [release workflow](../.github/workflows/release.yml). It tests a native guest build on both architectures and uploads the host archives, their SHA-256 manifests and the tag-specific installer to a draft release.
+2. Verify that both archives contain the VMNook and Firecracker executables, the VMNook license and Firecracker notices. The installer builds the guest disk and fetches its kernel on the target host. Check the [Firecracker source](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0) and the [ARM64 patch](firecracker-gicv2-build.md) against the shipped binaries.
+3. Complete [release installation acceptance](#release-installation-acceptance) from the draft assets. Publish the release with the tested host configurations and known limits.
+4. From a clean host without GitHub credentials, repeat the [quick setup](quick-setup-guide.md#1-install) from the public download URL. Verify the installer and that the browser workspace returns a model response.
+
+## Update acceptance
+
+Follow the [update runbook](runbook.md#update-guest-software-kernel-and-firecracker). Record the original versions and a restorable backup before applying a change.
+
+### KVM regression
+
+From the patched Firecracker source on a GICv2 host with KVM, run the snapshot regression with the build toolchain.
+
+```bash
+cargo test --release -p vmm test_save_restore_banked_dist_regs
+```
+
+With a fresh snapshot, verify that a guest timer advances after resume and that a new guest process runs successfully.
+
+### Offline guest checks
+
+With the updated guest root mounted at `"$work/guest-root"`, compare the runtime versions and native modules with the local template's manifests.
+
+```sh
+sudo chroot "$work/guest-root" /opt/node/bin/node --version
+sudo chroot "$work/guest-root" /usr/bin/env PATH=/opt/node/bin:/opt/harness/bin:/usr/bin:/bin dsh --version
+sudo chroot "$work/guest-root" /opt/node/bin/node -e '
+const { createRequire } = require("node:module");
+const load = createRequire("/opt/harness/lib/node_modules/@deepseek-ai/dsh/package.json");
+load("node-pty"); load("koffi"); console.log("Native addons loaded");'
+```
+
+Use `versions.txt` and `template.json` from the exact template being tested.
+
+### Cold-boot smoke
+
+```bash
+sudo vmnook cold-boot lifecycle-test
+sudo vmnook status lifecycle-test
+sudo vmnook health
+```
+
+Open the Gateway and complete a prompt. Check the expected guest kernel, Harness version, shared mounts if configured, and the activity probe. Verify that the backup restores to scratch. Rehearse a live rollback on the test VM before deploying a different version to member VMs.
+
+## 4. Lifecycle acceptance on `lifecycle-test`
+
+Use an enrolled test VM with a free network slot and a Gateway account. Choose a timeout long enough to finish the check.
+
+```bash
+sudo vmnook idle set lifecycle-test --after 3m
+sudo vmnook start lifecycle-test
+sudo vmnook status lifecycle-test
+sudo vmnook stop lifecycle-test
+```
+
+Before stopping the VM, exercise these cases through the Gateway.
+
+| Case | Expected result |
+| --- | --- |
+| Idle guest | It suspends and frees runtime capacity. Revisiting the workspace restores the session. |
+| Work during the final idle probe | The turn proceeds once and the timer resets. |
+| Turn after stop commitment | The Gateway waits for wake and delivers the turn once. |
+| Active turn or detached Harness job | Probe reports busy and keeps the VM running. |
+| Unavailable activity probe | Probe reports unknown and leaves the VM running. Repeated failures produce a health warning. |
+
+For a restart that discards guest memory, verify that the UI still opens the session and reports any interrupted turn. See [Gateway acceptance](lan-gateway.md#acceptance-on-a-dedicated-guest) for authentication and capacity checks.
+
+## 5. Backup and restore rehearsal
+
+Run on a test host with its own local backup store and a mounted external store. Take two backups of a stopped test VM. Check that unchanged chunks share an inode on the local filesystem. Copy a generation to separate storage, compare its manifest and restore it to scratch.
+
+```bash
+sudo vmnook backup create lifecycle-test
+sudo vmnook backup create lifecycle-test --name restore-check
+sudo vmnook backup copy lifecycle-test --to /mnt/test-backups
+sudo vmnook backup list lifecycle-test --from /mnt/test-backups
+sudo vmnook backup restore lifecycle-test 20260101T120000Z-000001 \
+  --from /mnt/test-backups --to /srv/test-restore/lifecycle-test --scratch
+```
+
+Use the generation ID from the listing. The scratch destination must be absent and end in the VM name. Verify the restored disk and metadata against the manifest. See the [backup runbook](runbook.md#back-up-and-restore-vm-disks) for retention and live recovery.
+
+## Session retention measurement
+
+On a scratch copy with a large history, record session IDs and activity probe duration before and after the [archive and restore procedure](runbook.md#archive-old-harness-sessions-offline). Keep the archive manifest and verify the restored tree. The activity probe has a 15-second default budget. For a live-turn acceptance test, use an approved provider route and check unfinished work separately from saved history.
+
+## Capacity and start-to-ready latency
+
+Start VMs up to the configured runtime limit. Confirm that one more start is refused and running guests stay healthy. Free a runtime slot and retry. Measure cold boot, resume and connection to an already-running VM from navigation to an active editor. Record VM and browser versions, workload and sample count.
+
+Reference measurements on 2026-12-05 used a 4 GiB ARM64 host, two runtime slots and 1 GiB / one vCPU per guest. The deployment used an older controller. These figures describe that run.
+
+| Browser path               |   HTML | Active editor | First WebSocket frame |
+| -------------------------- | -----: | ------------: | --------------------: |
+| Cold boot, median of three | 56.6 s |        61.4 s |                59.4 s |
+| Resume, median of three    |  5.3 s |        10.1 s |                 8.6 s |
+| Connect, one sample        | 0.27 s |         5.7 s |                 4.4 s |
+
+Cold and connect exceeded that run's 60 s and 5 s editor targets. Resume met its 15 s target. Two concurrent cold boots took 79.1 s and 84.3 s to an idle guest probe, with peak process RSS of 660 MB and 654 MB. No OOM or forced suspend was observed. No additional workload ran inside the guests.
+
+On a Raspberry Pi 4, writing a 1 GiB memory snapshot took 33.0 s on SD and 4.0 s on USB SSD. Firecracker API resume took about 0.025 s on both devices. These storage measurements predate the release installer and measure different work from browser readiness.
+
+## Known acceptance gaps
+
+- An earlier update rehearsal kept the software versions fixed. A version-changing update and live rollback still need verification.
+- Restoring the VM disk to a scratch directory passed. Restoring to a clean host and checking scheduled NAS retention still need verification.
+- The sleep and wake checks covered idle guests and saved history. Continuing a real model turn across suspend and resume remains unverified.
+
+## 11. Isolation tests
+
+Use an authorized guest and repeat after changes to networking, SSH or shared folders. Record each expected and observed result.
+
+| Check | Expected result |
+| --- | --- |
+| Read another guest disk, key or the host audit | Paths and data are unavailable to the guest. |
+| Open another guest's SSH or Harness, reach the host control socket or connect to a LAN host | Access is denied. |
+| Connect to an unapproved public endpoint, then to the configured model endpoint | First connection is denied, second succeeds when configured. |
+| Mount a member's NFS folder and `exchange`, then another member's folder | Own folder and exchange work, the other member's folder is denied. |
+| Use the same member's SMB credentials from a LAN client | The same folder policy applies. |
+| Start another VM, change host policy or use owner SSH features through managed access | Access is denied. |
+
+See the [permissions matrix](permissions.md) for the intended policy.
+
+## Rust ARM64 development checks
+
+This repository contains the Rust implementation. Run the operational procedures above to verify a live deployment.
+
+Run from the repository root in an ARM64 Linux build container. The CI job uses `rust:1.88.0-alpine3.22` with `binutils`, `busybox-static`, `coreutils`, `e2fsprogs`, `e2fsprogs-extra`, `musl-dev`, `openssl`, `python3`, `rsync` and `tzdata`. The chroot checks require root inside the disposable container. Python runs the fixture driver outside the chroot.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/vmnook-target
+cargo fmt --check
+cargo test --locked
+cargo build --locked --release --target aarch64-unknown-linux-musl --bin vmnook
+cargo test --locked --release --target aarch64-unknown-linux-musl --test tls
+mkdir -p /work/dist
+install -m 755 "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmnook" /work/dist/vmnook
+python3 tests/check_arm64_release.py /work/dist
+python3 tests/clean_root.py /work/dist/vmnook tests/fixtures/legacy/vm-disk-backup.py
+python3 tests/guest_protocol.py /work/dist/vmnook
+python3 tests/factory_protocol.py /work/dist/vmnook
+python3 tests/console_protocol.py /work/dist/vmnook
+python3 tests/alert_sink.py /work/dist/vmnook
+python3 tests/template_capture.py /work/dist/vmnook
+python3 tests/model_proxy.py /work/dist/vmnook
+python3 tests/model_usage.py /work/dist/vmnook
+python3 tests/upgrade_protocol.py /work/dist/vmnook
+sha256sum /work/dist/vmnook
+```
+
+The host fixtures use synthetic systemd and mount responses. They use real PTYs, locks, Unix sockets, file operations, HTTPS and WebSocket connections. Use the KVM acceptance sections above to test on an isolated host with the matching Firecracker and systemd versions.
+
+To inspect generated unit files, set `VMNOOK_TEST_UNITS` to an empty output directory when running `tests/factory_protocol.py`. In a disposable Debian installation, copy the output and its drop-ins under `/etc/systemd/system`, install the tested ELF under `/usr/local/bin`, and run `systemd-analyze verify /etc/systemd/system/vm-lifecycle.service /etc/systemd/system/harness-gateway@.service /etc/systemd/system/firecracker-*.service`. Checking effective service properties after a reload requires running systemd.
+
+The SSH workstation bootstrap runs natively in an interactive macOS terminal. With the pinned Rust toolchain installed, invoke `cargo run --locked --bin vmnook -- host setup-pi-ssh`. The command accepts the original `HOSTS` and `SSH_KEY` overrides.

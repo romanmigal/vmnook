@@ -1,0 +1,38 @@
+# Managed by install-model-proxy.py; @LIBEXEC@ and @CONFIG@ are rendered on install.
+# Production host proxy: member/test VMs reach providers only through this service.
+[Unit]
+Description=VMNook host model proxy
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=@CONFIG@
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/bin/python3 @LIBEXEC@/model-proxy.py --config @CONFIG@
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+LogsDirectory=vmnook-model-proxy
+LogsDirectoryMode=0700
+ReadWritePaths=/var/log/vmnook-model-proxy
+
+[Install]
+WantedBy=multi-user.target

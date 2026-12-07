@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+from pathlib import Path
+def check_external_route(destination, uplink):
+    import re
+    import subprocess
+
+    route = subprocess.run(("ip", "-4", "route", "get", str(destination)), check=True, text=True,
+                           capture_output=True, timeout=5).stdout
+    if not re.search(r"\bvia\s+\S+", route) or not re.search(r"\bdev\s+" + re.escape(uplink) + r"(?:\s|$)", route):
+        raise ValueError("External destination must route through the uplink gateway")
+
+def apply_network_policy(config_path, name, addresses, uplink, expected_class):
+    """Apply a fail-closed policy; this function is embedded in network.sh."""
+    import ipaddress
+    import json
+    import subprocess
+
+    def run(*args, **kwargs):
+        return subprocess.run(args, check=True, text=True, **kwargs)
+
+    def ensure(*args):
+        check = args[:1] + ("-C",) + args[1:]
+        while subprocess.run(check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            run(args[0], "-D", *args[1:])
+        run(args[0], "-I", *args[1:])
+
+    config = json.loads(config_path.read_text())
+    if any(config.get(key) != value for key, value in {"name": name, **addresses}.items()):
+        raise ValueError("VM identity or addressing does not match network script")
+    vm_class = config.get("class")
+    if vm_class != expected_class or vm_class not in ("member", "test", "service"):
+        raise ValueError("VM class does not match network script")
+    entries = config.get("egress")
+    if not isinstance(entries, list):
+        raise ValueError("egress must be a list")
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"destination", "port", "reason", "type"}:
+            raise ValueError("Each egress entry needs destination, port, reason and type")
+        if not isinstance(entry["destination"], str):
+            raise ValueError("Destination must be an IPv4 address string")
+        destination = ipaddress.IPv4Address(entry["destination"])
+        if type(entry["port"]) is not int or not 1 <= entry["port"] <= 65535:
+            raise ValueError("Invalid TCP port")
+        if not isinstance(entry["reason"], str) or not entry["reason"].strip() or any(ord(c) < 32 or ord(c) == 127 for c in entry["reason"]):
+            raise ValueError("A single-line reason is required")
+        kind = entry["type"]
+        if kind == "nfs":
+            if vm_class != "member" or str(destination) != addresses["gateway"] or entry["port"] != 2049:
+                raise ValueError("NFS is only allowed for members to their gateway on TCP/2049")
+        elif kind == "model-proxy":
+            if (vm_class not in ("member", "test")
+                    or str(destination) != addresses["gateway"]
+                    or entry["port"] != 18443):
+                raise ValueError("The model proxy is only allowed to the VM gateway on TCP/18443 for member or test VMs")
+        elif kind == "model-provider" or (kind == "other" and vm_class != "member"):
+            if not destination.is_global or destination.is_multicast or destination.is_reserved:
+                raise ValueError("External destinations must be global IPv4 addresses")
+            check_external_route(destination, uplink)
+        else:
+            raise ValueError("Entry type is not allowed for this VM class")
+
+    tap, guest, gateway = addresses["tap"], addresses["guest"], addresses["gateway"]
+    forward, incoming = f"FC_{name}_FWD", f"FC_{name}_IN"
+    # Guards stay in place if any subsequent command fails. They also cover chain rebuilds.
+    for table, chain, direction in (("iptables", "INPUT", "-i"), ("iptables", "FORWARD", "-i"),
+                                    ("iptables", "FORWARD", "-o"), ("ip6tables", "INPUT", "-i"),
+                                    ("ip6tables", "FORWARD", "-i"), ("ip6tables", "FORWARD", "-o")):
+        rule = (chain, direction, tap, "-m", "comment", "--comment", f"fc-{name}-guard", "-j", "DROP")
+        if table == "iptables" or subprocess.run((table, "-C", *rule), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            run(table, "-I", *rule)
+    if subprocess.run(("ip", "link", "show", tap), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        run("ip", "tuntap", "add", "dev", tap, "mode", "tap")
+    run("ip", "addr", "replace", f"{gateway}/30", "dev", tap)
+    run("ip", "link", "set", tap, "up")
+    run("sysctl", "-w", "net.ipv4.ip_forward=1")
+    for chain in (forward, incoming):
+        if subprocess.run(("iptables", "-nL", chain), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            run("iptables", "-N", chain)
+        run("iptables", "-F", chain)
+    run("iptables", "-A", incoming, "!", "-s", f"{guest}/32", "-j", "DROP")
+    run("iptables", "-A", incoming, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "--ctdir", "REPLY", "-j", "ACCEPT")
+    run("iptables", "-A", forward, "-i", tap, "!", "-s", f"{guest}/32", "-j", "DROP")
+    run("iptables", "-A", forward, "-o", tap, "!", "-i", tap, "-d", f"{guest}/32", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "--ctdir", "REPLY", "-j", "ACCEPT")
+    for entry in entries:
+        if entry["type"] == "nfs":
+            run("iptables", "-A", incoming, "-d", f"{gateway}/32", "-p", "tcp", "--dport", "2049", "-j", "ACCEPT")
+        elif entry["type"] == "model-proxy":
+            run("iptables", "-A", incoming, "-s", f"{guest}/32", "-d", f"{gateway}/32",
+                "-p", "tcp", "--dport", str(entry["port"]), "-j", "ACCEPT")
+        else:
+            run("iptables", "-A", forward, "-i", tap, "-o", uplink, "-s", f"{guest}/32", "-d", entry["destination"] + "/32", "-p", "tcp", "--dport", str(entry["port"]), "-j", "ACCEPT")
+    for chain in (forward, incoming):
+        run("iptables", "-A", chain, "-j", "DROP")
+    for chain, direction, target in (("INPUT", "-i", incoming), ("FORWARD", "-i", forward), ("FORWARD", "-o", forward)):
+        ensure("iptables", chain, direction, tap, "-j", target)
+    if subprocess.run(("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", f"{guest}/32", "-o", uplink, "-j", "MASQUERADE"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        run("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{guest}/32", "-o", uplink, "-j", "MASQUERADE")
+    # Keep IPv6 guards permanently. Remove all IPv4 guards, including those left by a failed start.
+    for chain, direction in (("INPUT", "-i"), ("FORWARD", "-i"), ("FORWARD", "-o")):
+        rule = ("iptables", "-C", chain, direction, tap, "-m", "comment", "--comment", f"fc-{name}-guard", "-j", "DROP")
+        while subprocess.run(rule, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            run("iptables", "-D", *rule[2:])
+    print(f"Applied egress policy for {name} ({vm_class}): " + json.dumps(entries, ensure_ascii=True), flush=True)
+
+apply_network_policy(Path(__file__).with_name('vm.json'), 'example', {'tap': 'tap63', 'gateway': '172.16.0.253', 'guest': '172.16.0.254', 'mac': '06:00:ac:10:00:fe'}, 'eno1', 'service')

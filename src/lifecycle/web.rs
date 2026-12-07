@@ -1,0 +1,163 @@
+use super::{Vm, control};
+use crate::{
+    cli::{Failure, Result},
+    inspect, platform,
+    platform::Host,
+};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+pub fn check(host: &Host, name: &str) -> Result<()> {
+    let vm = Vm::open(host, name)?;
+    if !inspect::truthy(&vm.options["ssh"]) {
+        return Err(Failure::usage(
+            "Select a guest enrolled for managed Harness access",
+        ));
+    }
+    Ok(())
+}
+
+pub fn assignment(host: &Host, name: &str) -> Result<String> {
+    current_assignment(&Vm::open(host, name)?)
+}
+
+fn current_assignment(vm: &Vm) -> Result<String> {
+    let _reservation = platform::assignment_lock(&vm.host.vms)?;
+    let network = vm.assigned_under_lock()?;
+    Ok(network["assignment_generation"]
+        .as_str()
+        .unwrap()
+        .to_owned())
+}
+
+fn require_assignment(vm: &Vm, generation: &str) -> Result<()> {
+    if current_assignment(vm)? != generation {
+        return Err(Failure::refused(format!(
+            "{}: network assignment changed",
+            vm.name
+        )));
+    }
+    Ok(())
+}
+
+pub fn state(host: &Host, name: &str) -> Result<Value> {
+    Vm::open(host, name)?.state()
+}
+
+pub fn try_admission(host: &Host, name: &str) -> Result<Option<File>> {
+    platform::try_lifecycle_lock(&Vm::open(host, name)?.state, libc::LOCK_SH)
+}
+
+pub fn setup_guard(host: &Host, name: &str) -> Result<(File, Value)> {
+    let vm = Vm::open(host, name)?;
+    let gate = platform::lifecycle_lock(&vm.state)?;
+    vm.require_enrollment()?;
+    let _reservation = platform::assignment_lock(&host.vms)?;
+    crate::enrollment::require_stopped(host, &vm.state, name)?;
+    Ok((gate, vm.assigned_under_lock()?))
+}
+
+pub fn cookie(host: &Host, name: &str) -> Result<String> {
+    let output = Vm::open(host, name)?.guest("web-cookie", None, 25)?;
+    let cookie = std::str::from_utf8(&output.stdout)
+        .ok()
+        .map(str::trim)
+        .filter(|value| value.is_ascii() && !value.is_empty() && value.len() <= 16 * 1024);
+    if let Some(value) = cookie.filter(|_| output.status.success()) {
+        Ok(value.to_owned())
+    } else {
+        Err(Failure::failed("Guest Web authentication did not complete"))
+    }
+}
+
+pub fn wake(
+    host: &Host,
+    name: &str,
+    generation: &str,
+    actor: &str,
+    authorize: impl Fn() -> Result<()>,
+) -> Result<(Value, String)> {
+    let _package = crate::install::release::vm_start_lock(host)?;
+    let vm = Vm::open(host, name)?;
+    let _gate = platform::lifecycle_lock(&vm.state)?;
+    authorize()?;
+    require_assignment(&vm, generation)?;
+    let running = vm.state()?["phase"] == "running";
+    let result = vm.start();
+    if !running {
+        let detail = result.as_ref().err().and_then(|error| {
+            error
+                .message
+                .strip_prefix("VM limit reached (")?
+                .split_once(')')?
+                .0
+                .parse::<u64>()
+                .ok()
+        });
+        let (outcome, reason, detail) = match &result {
+            Ok(()) => ("ok", None, json!({})),
+            Err(_) if detail.is_some() => {
+                ("refused", Some("slot_limit"), json!({"holders":detail}))
+            }
+            Err(error) if error.is_refused() => ("refused", None, json!({})),
+            Err(_) => ("failed", None, json!({})),
+        };
+        crate::audit::emit_as("lifecycle.start", name, actor, outcome, reason, detail);
+    }
+    result?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        authorize()?;
+        if let Ok(cookie) = cookie(host, name) {
+            return Ok((vm.state()?["process"].clone(), cookie));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::failed("Guest Web authentication did not complete"));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+pub fn submit(
+    host: &Host,
+    name: &str,
+    generation: &str,
+    raw: &[u8],
+    envelope: &Value,
+    authorize: impl Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
+    control::submit(host, name, raw, envelope, "web-rpc", |vm, _| {
+        authorize()?;
+        require_assignment(vm, generation)
+    })
+}
+
+pub async fn tunnel(host: &Host, name: &str, socket: UnixStream) -> io::Result<()> {
+    let args = (|| {
+        let vm = Vm::open(host, name)?;
+        if vm.state()?["phase"] != "running" {
+            return Err(Failure::failed("VM is not running"));
+        }
+        vm.guest_command("web-tunnel", true)
+    })()
+    .map_err(|error| io::Error::other(error.message))?;
+    socket.set_nonblocking(false)?;
+    let input: OwnedFd = socket.try_clone()?.into();
+    let output: OwnedFd = socket.into();
+    tokio::process::Command::new("/usr/bin/ssh")
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    Ok(())
+}

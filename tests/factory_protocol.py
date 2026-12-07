@@ -1,0 +1,1010 @@
+"""Exercise the Linux release with real staged disk files and a password PTY."""
+import base64
+import errno
+import gzip
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+
+from gateway_protocol import check_gateway
+
+release = Path(sys.argv[1]).resolve()
+
+
+def put(root, path, data, mode=0o644):
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    target.chmod(mode)
+    return target
+
+
+def password_pty(args, first_prompt, password, code=0, repeat=True, secret=True):
+    child, master = pty.fork()
+    if child == 0:
+        os.execvp(args[0], args)
+    transcript = b""
+    messages = [first_prompt, b"Repeat password: "] if repeat else [first_prompt]
+    deadline = time.monotonic() + 90
+    try:
+        while select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                block = os.read(master, 8192)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not block:
+                break
+            transcript += block
+            if messages and messages[0] in transcript:
+                messages.pop(0)
+                os.write(master, password + b"\n")
+        else:
+            raise TimeoutError(transcript)
+        _, status = os.waitpid(child, 0)
+        child = 0
+        assert os.waitstatus_to_exitcode(status) == code and not messages, transcript
+        if secret:
+            assert password not in transcript, transcript
+        return transcript
+    finally:
+        os.close(master)
+        if child:
+            os.kill(child, 9)
+            os.waitpid(child, 0)
+
+def new_vm(root, name, slot, kind):
+    args = ["chroot", str(root), "/usr/local/bin/vmnook", "host", "create-personal-vm",
+            name, str(slot), "/template/template.ext4.gz", "--class", kind]
+    transcript = password_pty(args, f"Password for {name} inside the new VM: ".encode(), b"fixture-password")
+    assert b"The VM is stopped and not enabled" in transcript, transcript
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary)
+    installed = put(root, "usr/local/bin/vmnook", release.read_bytes(), 0o755)
+    (root / "proc/self").mkdir(parents=True)
+    put(root, "proc/self/mountinfo", b"")
+    put(root, "proc/sys/kernel/random/boot_id", b"fixture-boot\n")
+    os.link(installed, root / "proc/self/exe")
+    shell = put(root, "bin/busybox", Path("/bin/busybox.static").read_bytes(), 0o755)
+    os.link(shell, root / "bin/cp")
+    os.link(shell, root / "bin/mv")
+    os.link(shell, root / "bin/test")
+    (root / "tmp").mkdir()
+    (root / "run").mkdir()
+    (root / "dev").mkdir()
+    os.mknod(root / "dev/null", stat.S_IFCHR | 0o666, os.makedev(1, 3))
+    os.mknod(root / "dev/tty", stat.S_IFCHR | 0o666, os.makedev(5, 0))
+    (root / "etc/systemd/system").mkdir(parents=True)
+    (root / "guest/etc/systemd/system").mkdir(parents=True)
+    (root / "guest/etc/ssh/sshd_config.d").mkdir(parents=True)
+    (root / "guest/usr/local/bin").mkdir(parents=True)
+    (root / "guest/dev").mkdir(parents=True)
+    os.mknod(root / "guest/dev/null", stat.S_IFCHR | 0o666, os.makedev(1, 3))
+    put(root, "guest/etc/hosts", b"127.0.0.1 localhost\n")
+    put(root, "guest/etc/fstab", b"")
+    put(root, "guest/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
+    put(root, "guest/opt/harness/bin/dsh", b"", 0o755)
+    packages = "guest/opt/harness/lib/node_modules/@deepseek-ai"
+    put(root, f"{packages}/dsh/package.json", b'{"version":"0.2.2-rc.5"}')
+    for plugin in ("llm-deepseek", "llm-pi-ai"):
+        put(root, f"{packages}/dsh-{plugin}/package.json", b"{}")
+    key_prefix = b"\0\0\0\x0bssh-ed25519\0\0\0\x20"
+    host_key = b"ssh-ed25519 " + base64.b64encode(key_prefix + bytes(32)) + b"\n"
+    controller_key = b"ssh-ed25519 " + base64.b64encode(key_prefix + bytes([1]) * 32) + b"\n"
+    put(root, "guest/etc/ssh/ssh_host_ed25519_key", host_key, 0o600)
+    put(root, "guest/etc/ssh/ssh_host_ed25519_key.pub", host_key)
+    put(root, "controller-payload", controller_key)
+    tools = {
+        "usr/bin/mount": """set -e
+case "$4" in
+*/enroll-root)
+    if [ -f /tmp/fail-enroll ]; then exit 1; fi
+    vm=${3%/rootfs.ext4}
+    vm=${vm##*/}
+    for saved in /tmp/.creating-"$vm"-*; do
+        /bin/cp -a "$saved/." "$4"
+        exec /bin/busybox chmod 700 "$4"
+    done ;;
+*/mnt)
+    test "$2" = loop,ro,noload,nosuid,nodev,noexec
+    exec /bin/cp -a /template-guest/. "$4" ;;
+*) exec /bin/cp -a /guest/. "$4" ;;
+esac""",
+        "usr/bin/umount": """set -e
+case "$1" in /tmp/check-guest-template-*/mnt) exit 0 ;; esac
+base=${1%/mount}
+base=${base##*/}
+if [ "$base" = enroll-root ]; then
+    base=$(/bin/busybox mktemp -d /tmp/enrolled-XXXXXX)
+    exec /bin/mv "$1"/* "$base/"
+fi
+/bin/busybox mkdir "/tmp/$base"
+/bin/mv "$1"/* "/tmp/$base/"
+""",
+        "usr/bin/mountpoint": "exit 0",
+        "usr/bin/findmnt": 'test "$1 $2" = "--mountpoint /srv/ssd" && test -f /tmp/ssd-mounted',
+        "usr/bin/getent": """printf 'storage:x:2000:2000::/srv/ssd/storage:/usr/sbin/nologin\\n'""",
+        "usr/bin/systemctl": """if [ "$1" = daemon-reload ]; then
+    printf '%s\\n' "$1" >> /tmp/factory-actions
+elif [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
+    for unit do :; done
+    fragment="/etc/systemd/system/$unit"
+    if [ -f "$fragment" ]; then
+        printf 'LoadState=loaded\nFragmentPath=%s\n' "$fragment"
+    else
+        printf 'LoadState=not-found\nFragmentPath=\n'
+    fi
+    printf 'ActiveState=inactive\nSubState=dead\nMainPID=0\nDropInPaths=\n'
+elif [ "$1" = show ] && [ "$2" = --property=ActiveState ]; then
+    if [ -f "/tmp/active-$3" ]; then
+        printf 'ActiveState=active\\n'
+    else
+        printf 'ActiveState=inactive\\n'
+    fi
+elif [ "$1" = show ] && [ "$2" = --property=MainPID,ActiveState ]; then
+    /bin/busybox mkdir -p "/proc/$PPID"
+    printf '1 (controller) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42\\n' > "/proc/$PPID/stat"
+    if [ -f "/tmp/active-$3" ]; then
+        printf 'MainPID=9\\nActiveState=active\\n'
+    else
+        printf 'MainPID=0\\nActiveState=inactive\\n'
+    fi
+elif [ "$1" = show ] && { [ "$2" = --property=ExecStart ] || [ "$2" = --property=ExecStop ]; }; then
+    if [ "$3" = vm-lifecycle.service ] || [ "${3#vmnook-model-proxy}" != "$3" ] || [ "${3#backup-to-synology}" != "$3" ]; then
+        /bin/busybox grep "^${2#--property=}=" "/etc/systemd/system/$3"
+    else
+        case "$3" in
+        harness-gateway@*)
+            vm=$(/bin/busybox echo "$3" | /bin/busybox sed 's/^harness-gateway@//;s/[.]service$//')
+            /bin/busybox grep '^ExecStart=' /etc/systemd/system/harness-gateway@.service |
+                /bin/busybox sed "s/%i/$vm/g" ;;
+        *) /bin/busybox tail -n 1 "/etc/systemd/system/$3.d/90-vmnook.conf" ;;
+        esac
+    fi
+elif [ "$1" = stop ]; then
+    printf '%s\\n' "$*" >> /tmp/factory-actions
+    case "$2" in
+    harness-gateway@*)
+        pid="/tmp/pid-$2"
+        if [ -f "$pid" ]; then
+            kill "$(/bin/busybox cat "$pid")" || true
+            /bin/busybox rm -f "$pid"
+        fi
+        exit 0 ;;
+    esac
+    /bin/busybox rm -f "/tmp/active-$2"
+    /bin/busybox rm -f /proc/9/stat
+elif [ "$1" = start ]; then
+    /bin/busybox touch "/tmp/active-$2"
+    /bin/busybox mkdir -p /proc/9
+    printf '9 (firecracker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99\\n' > /proc/9/stat
+elif [ "$1" = restart ]; then
+    printf '%s\\n' "$*" >> /tmp/factory-actions
+elif [ "$1" = is-active ]; then
+    if [ "$2" = --quiet ] && [ "$3" = rsyslog ]; then exit 0; fi
+    if [ "$2" = --quiet ]; then test -f "/tmp/pid-$3"; exit $?; fi
+    if [ "${2#vmnook-model-proxy}" != "$2" ]; then printf 'active\n'; exit 0; fi
+    printf 'inactive\\n'
+    exit 3
+elif [ "$1" = is-enabled ]; then
+    if [ "$2" = --quiet ]; then shift; fi
+    if test -f "/tmp/enabled-$2"; then
+        printf 'enabled\\n'
+    else
+        printf 'disabled\\n'
+        exit 1
+    fi
+elif [ "$1" = enable ]; then
+    printf '%s\\n' "$*" >> /tmp/factory-actions
+    case "$2 $3" in
+    '--now harness-gateway@'*)
+        test ! -f /tmp/fail-gateway-enable || exit 1
+        [ -f "/tmp/pid-$3" ] && exit 0
+        vm=$(/bin/busybox echo "$3" | /bin/busybox sed 's/^harness-gateway@//;s/[.]service$//')
+        /bin/busybox setsid /usr/local/bin/vmnook host harness-gateway "$vm" --config "/etc/harness-gateway/$vm.json" </dev/null >/tmp/gateway-logs 2>&1 &
+        printf '%s\\n' "$!" > "/tmp/pid-$3"
+        /bin/busybox touch "/tmp/enabled-$3" ;;
+    esac
+elif [ "$1" = disable ]; then
+    /bin/busybox rm -f "/tmp/enabled-$2"
+    case "$2" in
+    firecracker-network-*) test ! -f /tmp/fail-destroy ;;
+    *) exit 0 ;;
+    esac
+else
+    /bin/test "$2" = enable
+fi""",
+        "usr/sbin/rsyslogd": """test "$1" = -N1 || exit 1
+if [ "$2" = -f ]; then test -f "$3"; exit $?; fi
+test ! -f /tmp/fail-rsyslog-full-config""",
+        "usr/bin/ssh-keygen": """case "$1" in
+-q) /bin/cp /controller-payload "$9" && /bin/cp /controller-payload "$9.pub" ;;
+-y) /bin/busybox cat "$5" ;;
+-F) /bin/busybox awk -v alias="$2" '$1 == alias { print; found=1 } END { exit !found }' "$4" ;;
+-l) test "$2" = -f && test -f "$3" ;;
+*) exit 7 ;;
+esac""",
+        "usr/bin/ssh": """for operation do :; done
+case "$operation" in
+probe) if test -f /tmp/unknown-probe; then exit 2; fi
+       printf '{"result":"idle","sessions":0}\\n' ;;
+flush) exit 0 ;;
+web-cookie) printf 'guest-fixture=trusted\n' ;;
+web-tunnel) exec /bin/busybox nc 127.0.0.1 "$(/bin/busybox cat /tmp/gateway-upstream-port)" ;;
+rpc|web-rpc) /bin/busybox cat >> /tmp/rpc-deliveries
+     printf '\\n' >> /tmp/rpc-deliveries
+     if test -f /tmp/uncertain-rpc; then printf '{}\\n503\\n'; else printf '{"fixture":true}\\n200\\n'; fi ;;
+*) exit 7 ;;
+esac""",
+        "usr/sbin/ip": """case "$1 $2" in
+'route show') printf 'default via 192.0.2.1 dev eth0\\n' ;;
+'-j -4')
+    if [ "$3" = address ]; then
+        printf '[{"ifname":"eth0","addr_info":[{"scope":"global","local":"127.0.0.1"}]}]\\n'
+    else
+        printf '[{"dev":"eth0"}]\\n'
+    fi ;;
+'-j link') printf '[]\\n' ;;
+'-4 route') test "$3" = get && printf '%s via 192.0.2.1 dev eth0\\n' "$4" ;;
+'link show') exit 1 ;;
+*) exit 7 ;;
+esac""",
+        "usr/sbin/tune2fs": """printf '%s\\n' "$*" >> /tmp/factory-actions""",
+        "usr/sbin/exportfs": """case "$1" in
+-ra) test ! -f /tmp/fail-exports ;;
+-s) /bin/busybox awk '!/^#/ && NF' /etc/exports ;;
+*) exit 7 ;;
+esac""",
+        "usr/sbin/iptables": """printf 'iptables %s\\n' "$*" >> /tmp/factory-actions
+case "$*" in
+*'18443 ! -i tap+ -j DROP')
+    case "$3" in
+    -C) test -f /tmp/proxy-firewall-drop ;;
+    -I) /bin/busybox touch /tmp/proxy-firewall-drop ;;
+    -D) /bin/busybox rm -f /tmp/proxy-firewall-drop ;;
+    esac ;;
+*'18443 -i tap+ -j ACCEPT'|*'18443 ! -s 172.16.0.0/16 -j DROP') exit 1 ;;
+esac""",
+        "usr/sbin/ip6tables": """printf 'ip6tables %s\\n' "$*" >> /tmp/factory-actions""",
+        "usr/sbin/conntrack": """printf 'conntrack %s\\n' "$*" >> /tmp/factory-actions""",
+        "usr/sbin/losetup": 'test "$1" = -j',
+        "usr/sbin/chroot": """case "$2" in
+/usr/sbin/useradd)
+    printf '%s:x:1000:1000::/home/%s:/bin/bash\\n' "$6" "$6" >> "$1/etc/passwd"
+    /bin/busybox mkdir -p "$1/home/$6"
+    /bin/busybox chown 1000:1000 "$1/home/$6" ;;
+/usr/sbin/chpasswd) IFS= read -r line && /bin/test "${line#*:}" = fixture-password ;;
+/usr/bin/passwd) /bin/test "$3" = -l ;;
+/usr/bin/ssh-keygen) printf 'ssh-keygen for %s\\n' "$1" >> /tmp/factory-actions ;;
+*) exit 7 ;;
+esac""",
+    }
+    for name, script in tools.items():
+        put(root, name, f"#!/bin/busybox sh\n{script}\n".encode(), 0o755)
+    put(root, "usr/local/bin/firecracker-gicv2-test", b"", 0o755)
+    template = root / "template"
+    template.mkdir()
+    with gzip.open(template / "template.ext4.gz", "wb", compresslevel=1) as image:
+        image.write(b"fixture" + bytes((1 << 20) - 7))
+        zeros = bytes(16 << 20)
+        for _ in range(255):
+            image.write(zeros)
+        image.write(zeros[:15 << 20])
+    put(root, "template/vmlinux", b"kernel")
+    put(root, "template/versions.txt", b"fixture")
+    put(root, "template/template.json",
+        json.dumps({"disk_size_bytes": 4 << 30, "sparse_copy_bytes": 4096}).encode())
+    sums = []
+    for path in sorted(template.iterdir()):
+        with path.open("rb") as file:
+            sums.append(f"{hashlib.file_digest(file, 'sha256').hexdigest()}  {path.name}\n")
+    put(root, "template/SHA256SUMS", "".join(sums).encode())
+
+    common = ["chroot", str(root), "/usr/local/bin/vmnook", "host", "create-personal-vm"]
+    image_path = "/template/template.ext4.gz"
+    (template / "vmlinux").write_bytes(b"tampered")
+    denied = subprocess.run([*common, "broken", "31", image_path], capture_output=True, text=True)
+    assert denied.returncode == 3 and denied.stderr == "SHA256 mismatch: vmlinux\n", denied
+    assert not (root / "srv").exists()
+    (template / "vmlinux").write_bytes(b"kernel")
+
+    new_vm(root, "memberone", 31, "member")
+    new_vm(root, "testtwo", 32, "test")
+    actions = (root / "tmp/factory-actions").read_text().splitlines()
+    assert sum(line.startswith("-U random ") for line in actions) == 2, actions
+    assert sum(line.startswith("ssh-keygen for ") for line in actions) == 2, actions
+    assert actions.count("daemon-reload") == 2, actions
+    guests = next((root / "tmp").glob(".creating-memberone-*")), next((root / "tmp").glob(".creating-testtwo-*"))
+    for name, slot, kind, guest in zip(("memberone", "testtwo"), (31, 32), ("member", "test"), guests):
+        vm = root / "srv/ssd/vms" / name
+        disk = (vm / "rootfs.ext4").stat()
+        assert disk.st_size == 4 << 30 and disk.st_blocks * 512 < 1 << 20, disk
+        with (vm / "rootfs.ext4").open("rb") as file:
+            assert file.read(7) == b"fixture"
+        metadata = json.loads((vm / "vm.json").read_text())
+        record = json.loads((vm / "network.sh").read_text())
+        assert (metadata["slot"], metadata["class"], record["uplink"]) == (slot, kind, "eth0")
+        assert bool(metadata["egress"]) == (kind == "member")
+        assert (guest / "etc/hostname").read_text() == f"fc-{name}\n"
+        assert (guest / "usr/local/bin/vmnook").read_bytes() == release.read_bytes()
+        binary = guest / "usr/local/bin/vmnook"
+        for alias in ("dsh-run", "fcnet-setup.sh", "guest-default-route"):
+            assert (binary.parent / alias).samefile(binary), alias
+        guest_units = guest / "etc/systemd/system"
+        for unit, command in (("fcnet", "fcnet-setup"), ("guest-default-route", "guest-default-route")):
+            assert f"ExecStart=/usr/local/bin/vmnook guest {command}\n" in (
+                guest_units / f"{unit}.service"
+            ).read_text()
+        assert bool((guest / "etc/fstab").read_text()) == (kind == "member")
+        units = root / "etc/systemd/system"
+        assert "/usr/local/bin/vmnook host vmnook-console serve" in (units / f"firecracker-{name}.service").read_text()
+        assert f"ExecStart=/usr/local/bin/vmnook host vm-lifecycle network {name}" in (
+            units / f"firecracker-network-{name}.service"
+        ).read_text()
+        subprocess.run(["chroot", str(root), "/usr/local/bin/vmnook", "host",
+                        "check-vm-permissions", name], check=True)
+
+    denied = subprocess.run([*common, "testthree", "32", image_path], capture_output=True, text=True)
+    assert denied.returncode == 3 and denied.stderr == "Slot 32 already belongs to testtwo\n", denied
+
+    public = common[:3]
+    template_guest = root / "template-guest"
+    for folder in ("etc/systemd/system", "usr/local/bin", "mnt/storage", "mnt/exchange"):
+        (template_guest / folder).mkdir(parents=True, exist_ok=True)
+    for name in ("vmnook", "dsh-run", "fcnet-setup.sh", "guest-default-route"):
+        shutil.copy2(guests[0] / "usr/local/bin" / name, template_guest / "usr/local/bin" / name)
+    for name in ("fcnet.service", "guest-default-route.service"):
+        shutil.copy2(guests[0] / "etc/systemd/system" / name, template_guest / "etc/systemd/system" / name)
+    put(template_guest, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
+    put(template_guest, "etc/machine-id", b"")
+    put(template_guest, "etc/hostname", b"localhost\n")
+    check = [*public, "host", "check-guest-template", "/template", "--no-profile"]
+    result = subprocess.run(check, capture_output=True, text=True, timeout=90)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Template OK\n", ""), result
+    put(template_guest, "etc/ssh/known_hosts", b"fixture")
+    put(template_guest, "etc/hosts", b"127.0.0.2 source-vm\n")
+    put(template_guest, "var/log/fixture", b"fixture-private-marker")
+    result = subprocess.run(
+        [*check, "--source", "source-vm", "--marker", "fixture-private-marker"],
+        capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode == 1 and not result.stderr, result
+    for finding in ("Forbidden file: /etc/ssh/known_hosts", "Source name remains in /etc/hosts: source-vm",
+                    "Marker found in /var/log/fixture"):
+        assert finding in result.stdout, result
+    extra = put(root, "template/unsigned", b"extra")
+    result = subprocess.run(check, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 3 and "does not list exactly all template files" in result.stderr, result
+    extra.unlink()
+
+    request = [*public, "create", "detached", "--class", "service", "--template", image_path]
+    (root / "tmp/fail-enroll").touch()
+    result = subprocess.run(request, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 1 and "Disk preserved. Retry with sudo vmnook enroll detached" in result.stderr, result
+    vm = root / "srv/ssd/vms/detached"
+    assert json.loads((vm / "vm.json").read_text())["slot"] is None
+    disk = vm / "rootfs.ext4"
+    before = disk.stat()
+    record = vm / ".lifecycle/enrollment.json"
+    assert json.loads(record.read_text()) == {
+        "schema": 1, "state": "pending", "steps": ["validate"], "step": "guest", "reason": "guest_failed",
+    }, record.read_text()
+    (root / "tmp/fail-enroll").unlink()
+    result = subprocess.run([*public, "enroll", "detached"], capture_output=True, text=True, timeout=40)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "detached: enrollment complete\n", ""), result
+    assert (before.st_ino, before.st_size) == (disk.stat().st_ino, disk.stat().st_size)
+    assert json.loads(record.read_text())["steps"] == ["validate", "guest", "known_hosts", "host_config", "policy", "verify"]
+    assert json.loads(record.read_text())["inputs"]["helper_version"] == 2
+    assert (root / "etc/vm-lifecycle/known_hosts").read_bytes() == b"vmnook-detached " + host_key
+    guest = next((root / "tmp").glob("enrolled-*"))
+    assert b":/usr/local/bin/harness-lifecycle-access\n" in (guest / "etc/passwd").read_bytes()
+    assert (guest / "usr/local/bin/harness-lifecycle-access").read_bytes() == release.read_bytes()
+    binary = guest / "usr/local/bin/vmnook"
+    for alias in ("harness-lifecycle-access", "start-harness-web", "check-harness-activity"):
+        assert (binary.parent / alias).samefile(binary), alias
+    assert (guest / "etc/ssh/harness-lifecycle.keys").read_bytes() == b'restrict,command="vmnook-controller" ' + controller_key
+
+    def run(*args, **kwargs):
+        return subprocess.run([*public, *args], capture_output=True, text=True, timeout=40, **kwargs)
+
+    owner_key = put(root, "owner.pub", b"ssh-ed25519 " + base64.b64encode(
+        b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))) + b" fixture owner\n")
+    result = run("ssh", "authorize", "detached", "--key", "/controller-payload")
+    assert result.returncode == 3 and "controller key must stay restricted" in result.stderr, result
+    result = run("ssh", "authorize", "detached", "--key", "/owner.pub")
+    assert result.returncode == 0 and "SSH key authorize complete" in result.stdout, result
+    owner_keys = vm / ".lifecycle/ssh-admin.keys"
+    assert owner_keys.read_bytes() == owner_key.read_bytes().removesuffix(b" fixture owner\n") + b"\n"
+    result = run("ssh", "revoke", "detached", "--key", "/owner.pub")
+    assert result.returncode == 0 and owner_keys.read_bytes() == b"", result
+
+    account_path = root / "etc/harness-gateway/users.yaml"
+    policy_path = root / "etc/vm-lifecycle/policy/detached.json"
+    result = run("access", "grant", "fixture", "--vm", "detached")
+    assert result.returncode == 3 and "Use an interactive terminal" in result.stderr, result
+    gateway = put(root, "etc/harness-gateway/detached.json", b'{"origin":"https://vm.example:8443"}', 0o600)
+    password = b"fixture-Gateway-password"
+    start_epoch = json.loads(policy_path.read_text())["key_epoch"]
+    transcript = password_pty([*public, "access", "grant", "fixture", "--vm", "detached"], b"Gateway password: ", password)
+    assert b"fixture: access granted to detached" in transcript, transcript
+    assert stat.S_IMODE(account_path.stat().st_mode) == 0o600
+
+    def account_hash(password):
+        account = json.loads(account_path.read_text())["fixture"]
+        method, iterations, salt, digest = account["password_hash"].split("$")
+        assert (method, iterations, account["vms"]) == ("pbkdf2-sha256", "600000", ["detached"])
+        assert hashlib.pbkdf2_hmac("sha256", password, bytes.fromhex(salt), 600_000).hex() == digest
+        return account["password_hash"]
+
+    first_hash = account_hash(password)
+    granted_policy = policy_path.read_bytes()
+    assert json.loads(granted_policy)["key_epoch"] != start_epoch
+    assert run("policy", "check", "detached").returncode == 0
+    transcript = password_pty([*public, "access", "reset-password", "fixture"], b"Gateway password: ", b"new-fixture-Password")
+    assert b"fixture: password reset" in transcript, transcript
+    assert account_hash(b"new-fixture-Password") != first_hash
+    assert policy_path.read_bytes() == granted_policy
+    result = run("access", "revoke", "fixture")
+    assert result.returncode == 0 and result.stdout.endswith("detached: policy updated\n"), result
+    assert json.loads(account_path.read_text()) == {}
+    assert run("policy", "check", "detached").returncode == 0
+    gateway.unlink()
+    result = run("host", "install-vmnook-entry", "--dry-run")
+    assert result.returncode == 1 and "SSD is not mounted" in result.stderr, result
+    (root / "tmp/ssd-mounted").touch()
+    boot_enabled = root / "tmp/enabled-firecracker-detached.service"
+    boot_enabled.touch()
+    watcher = root / "etc/systemd/system/vm-lifecycle.service"
+    result = run("host", "install-vmnook-entry", "--dry-run")
+    assert result.returncode == 0 and "disable firecracker-detached.service" in result.stdout, result
+    assert not watcher.exists() and boot_enabled.exists()
+    result = run("host", "install-vmnook-entry")
+    assert result.returncode == 0 and watcher.is_file() and not boot_enabled.exists(), result
+    inode = watcher.stat().st_ino
+    assert "ExecStart=/usr/local/bin/vmnook host vm-lifecycle --config /etc/vm-lifecycle.json watch" in watcher.read_text()
+    result = run("host", "install-vmnook-entry")
+    assert result.returncode == 0 and watcher.stat().st_ino == inode and "Install " not in result.stdout, result
+    if "VMNOOK_TEST_UNITS" in os.environ:
+        target = Path(os.environ["VMNOOK_TEST_UNITS"])
+        shutil.copytree(root / "etc/systemd/system", target, dirs_exist_ok=True)
+
+    metadata_file = vm / "vm.json"
+    failure = root / "tmp/fail-exports"
+    failure.touch()
+    result = run("slot", "assign", "30", "detached")
+    assert result.returncode == 1 and "exportfs -ra failed" in result.stderr, result
+    transaction = json.loads(metadata_file.read_text())["slot_transaction"]
+    assert transaction["uplink"] == "eth0" and transaction["action"] == "assign", transaction
+    result = run("slot", "status", "30", "--json")
+    assert json.loads(result.stdout)[0]["state"] == "blocked", result
+    failure.unlink()
+    result = run("slot", "reconcile", "30", env={**os.environ, "UPLINK": "eth9"})
+    assert (result.returncode, result.stdout, result.stderr) == (0, "detached: network reconcile complete\n", ""), result
+    assert json.loads((vm / "network.sh").read_text())["uplink"] == "eth0"
+    assert json.loads(metadata_file.read_text())["assignment_generation"]
+    exports = (root / "etc/exports").read_text()
+    assert "/srv/ssd/storage/memberone 172.16.0.126/32" in exports and "detached" not in exports
+    assert "testtwo" not in exports
+    result = run("slot", "release", "detached")
+    assert result.returncode == 0, result
+    assert json.loads(metadata_file.read_text())["slot"] is None
+    assert not json.loads((vm / "firecracker.json").read_text())["network-interfaces"]
+    assert "conntrack --delete -f ipv4 --reply-dst 172.16.0.122" in (root / "tmp/factory-actions").read_text()
+    result = run("host", "export-storage-nfs", "--refresh", "memberone")
+    assert result.returncode == 0, result
+    before_exports = (root / "etc/exports").read_bytes()
+    result = run("host", "export-storage-nfs", "--refresh", "memberone", "memberone")
+    assert result.returncode == 1 and "share a guest address" in result.stderr, result
+    assert (root / "etc/exports").read_bytes() == before_exports
+    result = run("host", "setup-ssd", env={**os.environ, "DEV": "/dev/null"})
+    assert result.returncode == 1 and "no block device /dev/null" in result.stderr, result
+    result = run("host", "bench-vm-ssd", env={**os.environ, "VM": "detached"})
+    assert result.returncode == 1 and "unmanaged benchmark VM" in result.stderr, result
+    result = run("host", "build-guest-template", "/srv/ssd/vms")
+    assert result.returncode == 1 and "Output already exists" in result.stderr, result
+    assert run("enroll", "testtwo").returncode == 0
+    assert run("slot", "release", "testtwo").returncode == 0
+    with subprocess.Popen([*public, "slot", "assign", "30", "detached"], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as one, subprocess.Popen(
+        [*public, "slot", "assign", "30", "testtwo"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as two:
+        outputs = [one.communicate(timeout=40), two.communicate(timeout=40)]
+        assert sorted((one.returncode, two.returncode)) == [0, 3], outputs
+        assert any("Release the current assignment and choose a free network slot" in err for _, err in outputs), outputs
+
+    assigned = json.loads(run("slot", "status", "30", "--json").stdout)[0]["vm"]
+    assigned_vm = root / "srv/ssd/vms" / assigned
+    gateway_policy = root / "etc/vm-lifecycle/policy" / f"{assigned}.json"
+    epoch_before_model = json.loads(gateway_policy.read_text())["key_epoch"]
+    model = ["model", "set", assigned, "--provider", "deepseek"]
+    invalid = run(*model, "--allow-ip", "127.0.0.1")
+    assert invalid.returncode == 3 and "expects a public unicast IPv4 address" in invalid.stderr, invalid
+    unsupported = run(*model, "--model", "unsafe", "--allow-ip", "8.8.8.8")
+    assert unsupported.returncode == 3 and "Unsupported model for deepseek" in unsupported.stderr, unsupported
+    mounts = set((root / "tmp").glob("enrolled-*"))
+    key_text = b"fixture-unprinted-model-key"
+    transcript = password_pty([*public, *model, "--allow-ip", "8.8.8.8", "--allow-ip", "8.8.8.8"],
+                              b"API key for deepseek: ", key_text, repeat=False)
+    assert b"Harness web will use deepseek/deepseek-flash" in transcript, transcript
+    [changed_guest] = set((root / "tmp").glob("enrolled-*")) - mounts
+    vm_home = changed_guest / "home" / assigned
+    provider_key = vm_home / ".config/dsh/api-key"
+    assert provider_key.read_bytes() == key_text
+    assert (provider_key.stat().st_uid, stat.S_IMODE(provider_key.stat().st_mode)) == (1000, 0o600)
+    profile = (vm_home / ".dsh/profiles/web/cordis.patch.yml").read_text()
+    assert "provider: deepseek-official" in profile and "model: deepseek-flash" in profile
+    assert (changed_guest / "etc/hosts").read_text().count("8.8.8.8\tapi.deepseek.com") == 1
+    egress = json.loads((assigned_vm / "vm.json").read_text())["egress"]
+    assert sum(entry["destination"] == "8.8.8.8" and entry["port"] == 443 for entry in egress) == 1
+    assert json.loads(gateway_policy.read_text())["key_epoch"] != epoch_before_model
+    assert run("policy", "check", assigned).returncode == 0
+
+    gateway_dir = root / "etc/harness-gateway"
+    assigned_config = gateway_dir / f"{assigned}.json"
+    before_policy = gateway_policy.read_bytes()
+    cert, key = gateway_dir / "host.crt", gateway_dir / "host.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-out", cert, "-keyout", key], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cert.chmod(0o644)
+    key.chmod(0o600)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        origin = f"https://localhost:{reservation.getsockname()[1]}"
+    setup = ["gateway", "setup", assigned, "--user", "fixture", "--listen", "127.0.0.1", "--origin", origin]
+    invalid_tls = run(*setup, "--certificate", "/etc/harness-gateway/host.crt")
+    assert invalid_tls.returncode == 3 and "Specify both --certificate and --key" in invalid_tls.stderr, invalid_tls
+    failure = root / "tmp/fail-gateway-enable"
+    failure.touch()
+    transcript = password_pty([*public, *setup], b"Gateway password: ", password, code=1)
+    assert b"systemctl enable --now" in transcript and not assigned_config.exists(), transcript
+    assert gateway_policy.read_bytes() == before_policy and json.loads(account_path.read_bytes()) == {}
+    assert not assigned_config.with_suffix(".setup").exists()
+    failure.unlink()
+    unit = f"harness-gateway@{assigned}.service"
+    try:
+        try:
+            transcript = password_pty([*public, *setup], b"Gateway password: ", password)
+        except AssertionError as error:
+            logs = root / "tmp/gateway-logs"
+            raise AssertionError(f"{error}\nGateway service log: {logs.read_text() if logs.exists() else '(empty)'}") from error
+        assert b"Gateway URL:" in transcript and json.loads(assigned_config.read_text())["origin"] == origin, transcript
+        ident = assigned_config.stat().st_ino
+        result = run(*setup)
+        assert result.returncode == 0 and assigned_config.stat().st_ino == ident, result
+        result = run("access", "check")
+        assert result.returncode == 0 and "access check: ok" in result.stdout, result
+    finally:
+        subprocess.run([*public[:-1], "/usr/bin/systemctl", "stop", unit], check=True)
+    runtime = root / "run" / f"firecracker-{assigned}"
+    runtime.mkdir(parents=True)
+    refused = run("console", assigned)
+    assert (refused.returncode, refused.stdout, refused.stderr) == (
+        3, "", "console is not available; start the VM first\n"
+    ), refused
+    with socket.socket(socket.AF_UNIX) as console:
+        console.bind(str(runtime / "console.sock"))
+        (runtime / "console.sock").chmod(0o600)
+        console.listen()
+        console.settimeout(4)
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen([*public, "console", assigned], stdin=slave, stdout=slave,
+                                  stderr=subprocess.PIPE) as attached:
+                try:
+                    client, _ = console.accept()
+                    with client:
+                        client.sendall(b"fixture serial console\r\n")
+                        ready, _, _ = select.select([master], [], [], 4)
+                        assert ready and b"fixture serial console" in os.read(master, 1024)
+                        deadline = time.monotonic() + 4
+                        while termios.tcgetattr(slave)[3] & termios.ICANON:
+                            assert time.monotonic() < deadline, "console did not enter raw mode"
+                            time.sleep(0.01)
+                        os.write(master, b"\x1d")
+                        _, stderr = attached.communicate(timeout=4)
+                        assert attached.returncode == 0, stderr
+                finally:
+                    if attached.poll() is None:
+                        attached.kill()
+        finally:
+            os.close(slave)
+            os.close(master)
+    (runtime / "console.sock").unlink()
+    unit_active = root / "tmp" / f"active-firecracker-{assigned}.service"
+    put(root, "proc/9/stat", b"9 (firecracker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99\n")
+    ops = []
+    power = ["Running"]
+
+    class Firecracker(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"state": power[0]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            ops.append(("PUT", self.path, data))
+            if self.path == "/snapshot/create":
+                assert data["snapshot_type"] == "Full" and data["sync_snapshot_files"] is True
+                with (root / data["mem_file_path"].lstrip("/")).open("wb") as file:
+                    file.truncate(1024 << 20)
+                put(root, data["snapshot_path"].lstrip("/"), b"fixture-state", 0o600)
+            power[0] = "Paused"
+            self.send_response(204)
+            self.end_headers()
+
+        def do_PATCH(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            ops.append(("PATCH", self.path, data))
+            power[0] = "Paused" if data["state"] == "Paused" else "Running"
+            self.send_response(204)
+            self.end_headers()
+
+    with socketserver.UnixStreamServer(str(runtime / "api.sock"), Firecracker) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            assert run("idle", "set", "--after", "3m", assigned).stdout == f"{assigned}: suspend after 180s idle\n"
+            direct = run("host", "vm-lifecycle", "launch", assigned)
+            assert direct.returncode == 1 and "through vmnook start" in direct.stderr, direct
+            result = run("start", assigned)
+            assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
+            registry = assigned_vm / ".lifecycle/registry.json"
+            assert json.loads(registry.read_text())["process"] == ["fixture-boot", 9, "99"]
+            limited = "testtwo" if assigned == "detached" else "detached"
+            result = run("slot", "assign", "29", limited)
+            assert result.returncode == 0, result
+            config = root / "etc/vm-lifecycle.json"
+            config.write_text(json.dumps({**json.loads(config.read_text()), "max_running_vms": 1}))
+            result = run("start", limited)
+            assert result.returncode == 3 and f"VM limit reached (1); slots held by: {assigned}" in result.stderr, result
+            result = run("host", "vm-lifecycle", "tick", assigned)
+            assert result.returncode == 0 and json.loads(registry.read_text())["idle_since"] is not None, result
+            state = json.loads(registry.read_text())
+            registry.write_text(json.dumps(dict(state, idle_since=-1000)))
+            unknown_probe = root / "tmp/unknown-probe"
+            unknown_probe.touch()
+            result = run("host", "vm-lifecycle", "tick", assigned)
+            assert result.returncode == 0, result
+            state = json.loads(registry.read_text())
+            assert state["idle_since"] is None and state["phase"] == "running", state
+            result = run("host", "vm-lifecycle", "status", assigned)
+            assert result.returncode == 1 and json.loads(result.stdout)["health"]["reason"] == "unknown-probe", result
+            result = run("host", "vm-lifecycle", "health")
+            assert result.returncode == 1 and f"health {assigned}: unhealthy phase=running" in result.stdout, result
+            result = run("host", "vm-lifecycle", "policy", "check", assigned)
+            assert (result.returncode, result.stdout, result.stderr) == (0, "policy matches\n", ""), result
+            unknown_probe.unlink()
+
+            def rpc(method):
+                shell = """
+/bin/busybox mkdir -p "/proc/$$"
+printf '1 (controller) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 88\\n' > "/proc/$$/stat"
+exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
+"""
+                return subprocess.run(
+                    [*public[:-1], "/bin/busybox", "sh", "-ec", shell, "rpc", assigned],
+                    input=json.dumps({"method": method, "rpcId": 15}),
+                    capture_output=True, text=True, timeout=40,
+                )
+
+            activity = registry.parent / "activity.json"
+            activity.write_text(str(10 ** 70 - 1))
+            activity.chmod(0o600)
+            result = rpc("turn/start")
+            assert (result.returncode, result.stdout, result.stderr) == (0, '{"fixture":true}', ''), result
+            assert json.loads(activity.read_text()) == 10 ** 70
+            transport_failure = root / "tmp/uncertain-rpc"
+            transport_failure.touch()
+            result = rpc("turn/start")
+            assert result.returncode == 1 and "Harness replied HTTP 503" in result.stderr, result
+            assert json.loads(registry.read_text())["request"]["status"] == "uncertain"
+            transport_failure.unlink()
+            result = rpc("turn/start")
+            assert result.returncode == 1 and "earlier request has an uncertain outcome" in result.stderr, result
+            assert rpc("session/list").returncode == 0
+            assert [json.loads(line)["method"] for line in (root / "tmp/rpc-deliveries").read_text().splitlines()] == [
+                "turn/start", "turn/start", "session/list"
+            ]
+            assert json.loads((registry.parent / "waiting.json").read_text()) == {}
+            assert json.loads(registry.read_text())["request"]["status"] == "uncertain"
+            master, slave = pty.openpty()
+            try:
+                os.write(master, b"y\n")
+                result = run("acknowledge", assigned, stdin=slave)
+            finally:
+                os.close(master)
+                os.close(slave)
+            assert result.returncode == 0 and "acknowledged" in result.stdout, result
+
+            unit_active.unlink()
+            state = json.loads(registry.read_text())
+            generation = assigned_vm / ".lifecycle" / ("snapshot-" + "0" * 32)
+            generation.mkdir(mode=0o700)
+            memory = put(generation, "memory", b"", 0o600)
+            with memory.open("wb") as file:
+                file.truncate(1024 << 20)
+            state_file = put(generation, "state", b"fixture", 0o600)
+            machine = put(root, "etc/machine-id", b"fixture-machine\n").read_text().strip()
+
+            def stamp(path):
+                info = path.stat()
+                return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+            paths = [root / "usr/local/bin/firecracker-gicv2-test", assigned_vm / "firecracker.json",
+                     assigned_vm / "network.sh", root / "template/vmlinux", assigned_vm / "rootfs.ext4"]
+            policy = json.loads((root / "etc/vm-lifecycle/policy" / f"{assigned}.json").read_text())
+            manifest = {
+                "machine": machine, "policy_digest": policy["digest"],
+                "inputs": {f"/{path.relative_to(root)}": stamp(path) for path in paths},
+                "state": stamp(state_file), "memory": stamp(memory),
+            }
+            put(generation, "manifest.json", json.dumps(manifest).encode(), 0o600)
+            registry.write_text(json.dumps(dict(state, phase="suspended", process=None,
+                                                snapshot=generation.name, generations=[generation.name])))
+            power[0] = "Not started"
+            result = run("start", assigned)
+            assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
+            assert [(verb, path) for verb, path, _ in ops] == [("PUT", "/snapshot/load"), ("PATCH", "/vm")], ops
+            assert ops[0][2]["resume_vm"] is False and ops[1][2]["state"] == "Resumed", ops
+            assert json.loads(registry.read_text())["snapshot"] is None
+
+            result = run("suspend", assigned)
+            assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: suspended\n"), result
+            assert [(verb, path) for verb, path, _ in ops[-2:]] == [("PATCH", "/vm"), ("PUT", "/snapshot/create")], ops
+            suspended = json.loads(registry.read_text())
+            assert suspended["phase"] == "suspended" and suspended["process"] is None, suspended
+            assert (registry.parent / suspended["snapshot"] / "manifest.json").is_file()
+            power[0] = "Not started"
+            assert run("start", assigned).returncode == 0
+            refused = run("force-suspend", "--below-priority", "0")
+            assert refused.returncode == 3 and "no running VM below priority 0" in refused.stderr, refused
+            result = run("force-suspend", "--below-priority", "100")
+            assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: suspended (forced below priority 100)\n"), result
+            state = json.loads(registry.read_text())
+            assert state["phase"] == "suspended"
+            refused = run("stop", assigned, "--abandon-snapshot", input="y\n")
+            assert refused.returncode == 3 and "Snapshot retirement cancelled" in refused.stderr, refused
+            master, slave = pty.openpty()
+            try:
+                os.write(master, b"y\n")
+                result = run("stop", assigned, "--abandon-snapshot", stdin=slave)
+            finally:
+                os.close(master)
+                os.close(slave)
+            assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: stopped\n"), result
+            assert (registry.parent / "obsolete" / state["snapshot"]).is_dir()
+            power[0] = "Running"
+            result = run("cold-boot", assigned)
+            assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: cold boot running\n"), result
+            result = run("stop", assigned)
+            assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: stopped\n"), result
+            assert json.loads(registry.read_text())["phase"] == "stopped"
+
+            check_gateway(root, public, assigned, password)
+            assert [json.loads(line)["method"] for line in (root / "tmp/rpc-deliveries").read_text().splitlines()].count(
+                "session/prompt") == 1
+            assert run("stop", assigned).returncode == 0
+        finally:
+            server.shutdown()
+            thread.join()
+
+    units = root / "etc/systemd/system"
+    backup_unit = units / f"firecracker-{assigned}.service"
+    install_hook = ("host", "install-vm-disk-backup", assigned,
+                    "--interval-hours", "12", "--store", "/srv/ssd/backups")
+    result = run(*install_hook)
+    assert result.returncode == 0, result
+    before_hook_inode = backup_unit.stat().st_ino
+    assert backup_unit.read_text().count("ExecStopPost=") == 1
+    assert f"--interval-hours 12 {assigned} /srv/ssd/backups" in backup_unit.read_text()
+    result = run(*install_hook)
+    assert result.returncode == 0 and backup_unit.stat().st_ino == before_hook_inode, result
+    isolation = backup_unit.parent / (backup_unit.name + ".d") / "90-isolation.conf"
+    install_isolation = ("host", "install-vmnook-isolation", "--vm", assigned)
+    result = run(*install_isolation, "--dry-run")
+    assert result.returncode == 0 and "Would install" in result.stdout and not isolation.exists(), result
+    result = run(*install_isolation)
+    assert result.returncode == 0 and "DevicePolicy=closed" in isolation.read_text(), result
+    assert "ExecStartPre=" not in isolation.read_text()
+    before_isolation_inode = isolation.stat().st_ino
+    result = run(*install_isolation)
+    assert result.returncode == 0 and isolation.stat().st_ino == before_isolation_inode, result
+
+    saved_generation = run("backup", "create", assigned, "--name", "fixture-live")
+    assert saved_generation.returncode == 0, saved_generation
+    kept_backup = put(root, f"srv/ssd/backups/{assigned}/sentinel", b"backup")
+    [archived] = [path for path in kept_backup.parent.iterdir() if (path / "manifest.json").is_file()]
+    assert run("access", "revoke", "fixture").returncode == 0
+    assigned_config.unlink()
+    kept_share = put(root, f"srv/ssd/storage/{assigned}/sentinel", b"share")
+    result = run("destroy", assigned)
+    assert result.returncode == 3 and "release the network slot first" in result.stderr, result
+    result = run("slot", "release", assigned)
+    assert result.returncode == 0, result
+    result = run("destroy", assigned, input=f"{assigned}\n")
+    assert result.returncode == 3 and result.stderr == "Destroy cancelled\n", result
+
+    def destruction(answer):
+        master, slave = pty.openpty()
+        try:
+            os.write(master, f"{answer}\n".encode())
+            return run("destroy", assigned, stdin=slave)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    result = destruction("another-vm")
+    assert result.returncode == 3 and assigned_vm.is_dir(), result
+    interruption = root / "tmp/fail-destroy"
+    interruption.touch()
+    result = destruction(assigned)
+    assert result.returncode == 1 and "systemctl disable" in result.stderr and assigned_vm.is_dir(), result
+    interruption.unlink()
+    result = destruction(assigned)
+    assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: destroyed\n"), result
+    assert not assigned_vm.exists() and assigned not in json.loads(config.read_text())["vms"]
+    assert kept_backup.read_bytes() == b"backup" and kept_share.read_bytes() == b"share"
+    before_manifest = (archived / "manifest.json").read_bytes()
+    before_network = (archived / "metadata/vm/network.sh").read_bytes()
+    restored_unit = root / "etc/systemd/system" / f"firecracker-{assigned}.service"
+    restored_unit.write_text("[Service]\nExecStart=/bin/false\n")
+    restore = ["backup", "restore", assigned, "--from", "/srv/ssd/backups", "--name", "fixture-live",
+               "--to", f"/srv/ssd/vms/{assigned}"]
+    result = run(*restore)
+    assert result.returncode == 1 and "Systemd unit conflicts" in result.stderr, result
+    assert not assigned_vm.exists() and "ExecStart=/bin/false" in restored_unit.read_text()
+    restored_unit.unlink()
+    alt_units = root / "tmp/restore-units"
+    alt_units.mkdir()
+    result = run("host", "vm-disk-backup", "restore", assigned, archived.name, f"/tmp/restore/{assigned}",
+                 "--store", "/srv/ssd/backups", "--units-dir", "/tmp/restore-units")
+    assert (result.returncode, result.stdout) == (0, f"/tmp/restore/{assigned}\n"), result
+    assert f"WorkingDirectory=/tmp/restore/{assigned}" in (alt_units / restored_unit.name).read_text()
+    assert f"ReadWritePaths=/tmp/restore/{assigned} " in (alt_units / isolation.parent.name / isolation.name).read_text()
+    result = run(*restore)
+    assert result.returncode == 0 and f"{assigned}: restored {archived.name}" in result.stdout, result
+    assert run("host", "check-vm-permissions", assigned).returncode == 0
+    assert json.loads((assigned_vm / "vm.json").read_text())["slot"] is None
+    assert json.loads((assigned_vm / "network.sh").read_text()) == {"schema": 1, "name": assigned, "slot": None}
+    assert f"ExecStart=/usr/local/bin/vmnook host vm-lifecycle launch {assigned}" in restored_unit.read_text()
+    assert f"--interval-hours 12 {assigned} /srv/ssd/backups" in restored_unit.read_text()
+    assert isolation.is_file()
+    assert not (assigned_vm / "units").exists()
+    assert (archived / "manifest.json").read_bytes() == before_manifest
+    assert (archived / "metadata/vm/network.sh").read_bytes() == before_network
+
+    nas_units = [units / name for name in (
+        "backup-to-synology.service", "backup-to-synology-timer.service", "backup-to-synology.timer"
+    )]
+    nas = ("host", "install-backup-to-synology")
+    result = run(*nas, "--dry-run")
+    assert result.returncode == 0 and "Would install" in result.stdout, result
+    assert all(not path.exists() for path in nas_units)
+    result = run(*nas)
+    assert result.returncode == 0, result
+    assert "--origin timer $BACKUP_VMS" in nas_units[1].read_text()
+    before_install = [path.stat().st_ino for path in nas_units]
+    result = run(*nas)
+    assert result.returncode == 0 and before_install == [path.stat().st_ino for path in nas_units], result
+
+    alert_units = [units / name for name in (
+        "vmnook-alerts.service", "vmnook-alert-sink.service", "vmnook-alerts.timer"
+    )]
+    alerts = ("host", "install-vmnook-alerts")
+    result = run(*alerts, "--dry-run")
+    assert result.returncode == 0 and all(not path.exists() for path in alert_units), result
+    result = run(*alerts)
+    assert result.returncode == 0, result
+    assert "/usr/local/bin/vmnook host vmnook-alerts check" in alert_units[0].read_text()
+    assert "/usr/local/bin/vmnook host vmnook-alert-sink" in alert_units[1].read_text()
+    before_install = [path.stat().st_ino for path in alert_units]
+    result = run(*alerts)
+    assert result.returncode == 0 and before_install == [path.stat().st_ino for path in alert_units], result
+
+    proxy = ("host", "install-model-proxy")
+    proxy_config = put(root, "etc/vmnook-model-proxy.json", json.dumps({
+        "listen": "127.0.0.1:18443",
+        "log": "/var/log/vmnook-model-proxy/metadata.jsonl",
+        "vms": {"demo": {"token_sha256": "a" * 64, "source_ip": "127.0.0.1"}},
+        "routes": {"fixture": {
+            "path": "/v1/models", "method": "GET", "upstream": "http://127.0.0.1:9999/v1/models",
+            "headers": {"Authorization": "Bearer synthetic-private-test-token"}, "auth": "bearer",
+        }},
+    }).encode(), 0o600)
+    proxy_unit = units / "vmnook-model-proxy.service"
+    firewall_unit = units / "vmnook-model-proxy-firewall.service"
+    result = run(*proxy, "--dry-run")
+    assert result.returncode == 0 and not proxy_unit.exists(), result
+    assert "synthetic-private-test-token" not in result.stdout + result.stderr
+    proxy_unit.write_text("[Service]\nExecStart=/bin/false\n")
+    result = run(*proxy)
+    assert result.returncode == 1 and "unmanaged" in result.stderr, result
+    assert not firewall_unit.exists()
+    proxy_unit.unlink()
+    result = run(*proxy)
+    assert result.returncode == 0 and "Service: active" in result.stdout, result
+    before_install = [path.stat().st_ino for path in (proxy_unit, firewall_unit)]
+    result = run(*proxy)
+    assert result.returncode == 0 and before_install == [path.stat().st_ino for path in (proxy_unit, firewall_unit)], result
+    assert not (root / "usr/local/libexec/model-proxy.py").exists()
+    firewall = ("host", "model-proxy-firewall")
+    firewall_drop = root / "tmp/proxy-firewall-drop"
+    for action in ("add", "add", "remove", "remove"):
+        result = run(*firewall, action, "--port", "18443", "--family", "4")
+        assert result.returncode == 0 and firewall_drop.exists() == (action == "add"), result
+    assert (root / "tmp/factory-actions").read_text().count("-I INPUT 1 -p tcp --dport 18443 ! -i tap+ -j DROP") == 1
+    if "VMNOOK_TEST_UNITS" in os.environ:
+        target = Path(os.environ["VMNOOK_TEST_UNITS"])
+        for path in [*nas_units, *alert_units, proxy_unit, firewall_unit]:
+            shutil.copy2(path, target)
+        shutil.copytree(units / (proxy_unit.name + ".d"), target / (proxy_unit.name + ".d"), dirs_exist_ok=True)
+    result = run(*proxy, "--remove", "--dry-run")
+    assert result.returncode == 0 and proxy_unit.is_file(), result
+    result = run(*proxy, "--remove")
+    assert result.returncode == 0 and not proxy_unit.exists() and proxy_config.is_file(), result
+    audit = ("host", "install-harness-audit-rsyslog")
+    audit_conf = root / "etc/rsyslog.d/40-harness-audit.conf"
+    result = run(*audit, "invalid.example;name")
+    assert result.returncode == 1 and not audit_conf.exists(), result
+    result = run(*audit, "logs.example.net")
+    assert result.returncode == 0 and 'Target="logs.example.net"' in audit_conf.read_text(), result
+    inode = audit_conf.stat().st_ino
+    result = run(*audit, "logs.example.net")
+    assert result.returncode == 0 and audit_conf.stat().st_ino == inode, result
+    (root / "tmp/fail-rsyslog-full-config").touch()
+    result = run(*audit, "new.example.net")
+    assert result.returncode == 1 and 'Target="logs.example.net"' in audit_conf.read_text(), result
+
+    installed_template = root / "srv/ssd/template/release-v0.1.0-fixture"
+    shutil.copytree(root / "template", installed_template, copy_function=os.link)
+    put(root, "etc/vmnook/package/template", b"release-v0.1.0-fixture\n", 0o600)
+    put(root, "etc/vmnook/package/storage", b"ext4 1234-5678\n", 0o600)
+    result = run("create", "wrong-volume")
+    assert result.returncode == 3 and "VM storage is unavailable" in result.stderr, result
+    assert not (root / "srv/ssd/vms/wrong-volume").exists()
+    put(root, "usr/bin/findmnt", b"""#!/bin/busybox sh
+set -e
+test "$1 $2 $3 $4" = "-nro FSTYPE,UUID --mountpoint /srv/ssd"
+printf 'ext4 1234-5678\n'
+""", 0o755)
+    result = subprocess.run([*public, "create", "from-release"], capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0 and "from-release: enrollment complete" in result.stdout, result
+    vm = root / "srv/ssd/vms/from-release"
+    assert json.loads((vm / "vm.json").read_text())["slot"] is None
+    assert json.loads((vm / "firecracker.json").read_text())["boot-source"]["kernel_image_path"] == (
+        "/srv/ssd/template/release-v0.1.0-fixture/vmlinux"
+    )
+    interactive = password_pty([*public, "create"], b"VM name: ", b"from-prompt", repeat=False, secret=False)
+    assert b"from-prompt: enrollment complete" in interactive, interactive
+    for name in ("from-release", "from-prompt"):
+        result = run("status", name, "--json")
+        assert result.returncode == 0, result
+        status = json.loads(result.stdout)
+        assert (status["host_enrolled"], status["phase"], status["power_state"], status["network_slot"]) == (
+            True, "stopped", "inactive", None
+        ), status
+print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions and destroy retry pass")

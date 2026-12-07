@@ -1,0 +1,10 @@
+# Managed by vmnook host install-backup-to-synology
+[Unit]
+Description=Copy VM backups to NAS and prune old generations
+RequiresMountsFor=/mnt/synology-backup
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/default/backup-to-synology
+ExecStart=/usr/local/bin/vmnook host backup-to-synology --store /srv/ssd/backups --dest /mnt/synology-backup --keep 5 $BACKUP_VMS

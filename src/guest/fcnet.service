@@ -1,0 +1,13 @@
+[Unit]
+Description=Assign the guest address from its MAC
+After=sysinit.target
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/udevadm trigger --settle --subsystem-match=net --action=add
+ExecStart=/usr/local/bin/vmnook guest fcnet-setup
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

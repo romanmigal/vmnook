@@ -1,0 +1,1545 @@
+#!/usr/bin/python3
+"""Manage personal Harness VMs on the VMNook host."""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+from importlib import import_module
+import http.client
+from itertools import groupby
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import textwrap
+import time
+
+
+sys.path.insert(0, "/usr/local/libexec")
+lifecycle = import_module("vm-lifecycle")
+network = import_module("vmnook-network")
+audit = import_module("vmnook-audit")
+enrollment = import_module("vmnook-enrollment")
+nfs_health = import_module("vmnook-nfs")
+destroyer = import_module("vmnook-destroy")
+backup = import_module("vm-disk-backup")
+template = import_module("vmnook-template")
+factory = network.factory
+CONFIG = enrollment.CONFIG
+BACKUP_STORE = Path("/srv/ssd/backups")
+SLOT_LIMIT = re.compile(r"VM limit reached \((\d+)\)")
+
+
+def record_slot_limit(detail, error):
+    match = SLOT_LIMIT.search(str(error))
+    if match:
+        detail["failure_reason"] = "slot_limit"
+        detail["holders"] = int(match.group(1))
+
+
+def parser():
+    groups = {
+        "Inspect": {
+            "help": "Show this command summary.",
+            "list": "List VMs, lifecycle states, and network slots.",
+            "status": "Show lifecycle, network, Gateway, and model details for a VM.",
+            "health": "Show the last recorded health checks.",
+            "versions": "Show recorded and probed component versions for an offline VM.",
+        },
+        "Audit": {
+            "audit": "Query the host audit trail for a VM.",
+        },
+        "VM lifecycle": {
+            "create": "Create and enroll a powered-off VM with no network slot.",
+            "enroll": "Enroll a powered-off VM for lifecycle management.",
+            "start": "Start or resume a managed VM with a network slot.",
+            "cold-boot": "Start a VM from disk without loading a suspend snapshot.",
+            "stop": "Stop an idle managed VM. Use --abandon-snapshot to retire a suspend snapshot.",
+            "suspend": "Suspend an idle running VM, keeping its network slot.",
+            "force-suspend": "Suspend the lowest-priority running VM below a priority, skipping queued work.",
+            "acknowledge": "Clear an uncertain request after checking the session.",
+            "idle": "Set the idle timeout for automatic suspend.",
+            "policy": "Inspect or change host policy and recover an interrupted lifecycle transition.",
+            "destroy": "Permanently remove a stopped managed VM with no active snapshot or assigned slot, after confirming its name.",
+        },
+        "Network slots": {
+            "slot": "Manage network slots (status, assign, release, reconcile).",
+        },
+        "Backups": {
+            "backup": "Create, list, pin, unpin, restore, copy, or report backup freshness.",
+        },
+        "Templates": {
+            "template": "Capture a reusable template from a stopped VM.",
+        },
+        "Workspace": {
+            "ssh": "Authorize or revoke a public key for guest shell access.",
+            "console": "Attach to the local serial console of a running VM.",
+            "gateway": "Set up browser access for a VM.",
+            "access": "List, grant, revoke, or reset Gateway access.",
+            "model": "Configure the Harness provider and default model.",
+        },
+    }
+    summary = []
+    width = max(len(name) for descriptions in groups.values() for name in descriptions) + 1
+    for heading, descriptions in groups.items():
+        summary.append(heading)
+        for name, description in descriptions.items():
+            summary.append(textwrap.fill(description, width=76,
+                                         initial_indent=f"  {name:<{width}}",
+                                         subsequent_indent=" " * (2 + width)))
+        summary.append("")
+    summary.append("Run '%(prog)s COMMAND --help' for arguments and options.")
+    result = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [-h] COMMAND ...",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog="\n".join(summary))
+    subcommands = result.add_subparsers(prog=result.prog, dest="command", required=True, metavar="COMMAND",
+                                      help=argparse.SUPPRESS)
+    commands = {name: subcommands.add_parser(name, description=description)
+                for descriptions in groups.values() for name, description in descriptions.items()}
+    json_option = {"action": "store_true", "help": "Print machine-readable JSON."}
+    vm_name = {"metavar": "NAME", "help": "VM name."}
+    for action in ("list", "health", "status"):
+        commands[action].add_argument("--json", **json_option)
+    health = commands["health"]
+    health.add_argument("--nfs", action="store_true",
+                        help="Check the host storage mount, NFS service, port 2049 and expected exports instead of VM probes.")
+    status = commands["status"]
+    status.add_argument("name", **vm_name)
+    audit_commands = commands["audit"].add_subparsers(dest="action", required=True,
+                                                      title="actions", metavar="ACTION")
+    audit_log = audit_commands.add_parser("log", help="Show recent audit events for a VM.")
+    audit_log.add_argument("--vm", required=True, metavar="NAME", help="VM name.")
+    audit_log.add_argument("--since", type=duration_seconds, required=True, metavar="DURATION",
+                           help="Positive duration: 180, 180s, 3m or 1h. Bare numbers are seconds.")
+    create = commands["create"]
+    create.add_argument("name", **vm_name)
+    create.add_argument("--template", type=Path, required=True, help="Path to the gzip-compressed template disk image.")
+    create.add_argument("--class", dest="vm_class", choices=("member", "test", "service"), default="member",
+                        help="VM class (default: %(default)s).")
+    create.add_argument("--guest-password", action="store_true",
+                        help="Prompt for a guest Linux password for local serial login.")
+    commands["destroy"].add_argument("name", **vm_name)
+    commands["enroll"].add_argument("name", **vm_name)
+    commands["enroll"].add_argument("--invalidate", action="store_true",
+                                   help="Mark enrollment pending before offline SSH or helper maintenance.")
+    commands["start"].add_argument("name", **vm_name)
+    commands["cold-boot"].add_argument("name", **vm_name)
+    commands["console"].add_argument("name", **vm_name)
+    stop = commands["stop"]
+    stop.add_argument("name", **vm_name)
+    stop.add_argument("--abandon-snapshot", action="store_true",
+                      help="Retire the active snapshot of a suspended VM after confirmation.")
+    commands["suspend"].add_argument("name", **vm_name)
+    commands["force-suspend"].add_argument("--below-priority", type=int, required=True, metavar="N",
+                                           help="Suspend the lowest-priority running VM with priority below N.")
+    commands["acknowledge"].add_argument("name", **vm_name)
+    idle = commands["idle"].add_subparsers(dest="action", required=True, metavar="ACTION")
+    idle_set = idle.add_parser("set", help="Enable automatic suspend after the specified idle time.")
+    idle_set.add_argument("name", **vm_name)
+    idle_set.add_argument("--after", type=duration_seconds, required=True, metavar="DURATION",
+                          help="Positive duration: 180, 180s, 3m or 1h. Bare numbers are seconds.")
+    policy = commands["policy"].add_subparsers(dest="action", required=True, title="actions", metavar="ACTION")
+    for action, description in (
+            ("status", "Show recorded and current policy and snapshot state."),
+            ("check", "Check policy drift and the active snapshot without changing state."),
+            ("init", "Initialize missing host policy for a stopped or suspended VM."),
+            ("bump", "Record current policy for a stopped or suspended VM."),
+            ("recover", "Recover an interrupted lifecycle transition without starting the VM.")):
+        command = policy.add_parser(action, help=description)
+        command.add_argument("name", **vm_name)
+    slot = commands["slot"].add_subparsers(dest="action", required=True, title="actions", metavar="ACTION")
+    numbers = factory.AVAILABLE_SLOTS
+    slot_number = {"type": int, "choices": numbers, "metavar": "SLOT",
+                   "help": f"Network slot number ({numbers[0]}–{numbers[-1]})."}
+    assign = slot.add_parser("assign", help="Assign a free network slot to a stopped managed VM.")
+    assign.add_argument("number", **slot_number)
+    assign.add_argument("name", **vm_name)
+    release = slot.add_parser("release", help="Release a stopped managed VM's network slot.")
+    release.add_argument("name", **vm_name)
+    reconcile = slot.add_parser("reconcile", help="Retry the pending change for a blocked slot.")
+    reconcile.add_argument("number", **slot_number)
+    show = slot.add_parser("status", help="Show free, assigned, and blocked slots.")
+    show.add_argument("number", nargs="?", **slot_number)
+    show.add_argument("--all", action="store_true", help="List every slot, including free slots.")
+    show.add_argument("--json", **json_option)
+    backup_commands = commands["backup"].add_subparsers(dest="action", required=True,
+                                                        title="actions", metavar="ACTION")
+    backup_create = backup_commands.add_parser("create", help="Create a disk backup of a stopped VM.")
+    backup_create.add_argument("name", **vm_name)
+    backup_create.add_argument("--name", dest="name_label", metavar="LABEL",
+                               help="Name stored with the generation.")
+    backup_create.add_argument("--pin", action="store_true",
+                               help="Protect the new generation from automatic pruning.")
+    backup_list = backup_commands.add_parser("list", help="List published backup generations.")
+    backup_list.add_argument("name", **vm_name)
+    backup_list.add_argument("--from", dest="store", type=Path, metavar="STORE",
+                             help="Backup store root (default: /srv/ssd/backups).")
+    backup_status = backup_commands.add_parser(
+        "status", help="Report the latest backup generation and whether it is overdue.")
+    backup_status.add_argument("name", **vm_name)
+    backup_status.add_argument("--from", dest="store", type=Path, metavar="STORE",
+                               help="Backup store root (default: /srv/ssd/backups).")
+    backup_status.add_argument("--max-age-hours", type=positive_hours, metavar="N",
+                               help="Fail when the latest generation is at least N hours old.")
+    for action, description in (("pin", "Protect a published generation from automatic pruning."),
+                                ("unpin", "Make a published generation eligible for pruning again.")):
+        change = backup_commands.add_parser(action, help=description)
+        change.add_argument("name", **vm_name)
+        change.add_argument("generation", metavar="GENERATION", help="Generation ID from backup list.")
+        change.add_argument("--store", type=Path, metavar="STORE",
+                            help="Backup store root (default: /srv/ssd/backups).")
+    backup_restore = backup_commands.add_parser(
+        "restore", help="Restore a published generation to a directory.")
+    backup_restore.add_argument("name", **vm_name)
+    backup_restore.add_argument("generation", nargs="?", metavar="GENERATION",
+                                help="Generation ID from backup list.")
+    backup_restore.add_argument("--name", dest="name_label", metavar="LABEL",
+                                help="Find the generation by exact name instead of ID.")
+    backup_restore.add_argument("--from", dest="store", type=Path, required=True, metavar="STORE",
+                                help="Backup store root.")
+    backup_restore.add_argument("--to", dest="destination", type=Path, required=True, metavar="PATH",
+                                help="Restore destination directory; must be named NAME.")
+    backup_restore.add_argument("--scratch", action="store_true",
+                                help="Stage the disk and metadata without installing live units.")
+    backup_copy = backup_commands.add_parser(
+        "copy", help="Copy new committed generations to an external mount.")
+    backup_copy.add_argument("name", **vm_name)
+    backup_copy.add_argument("--to", dest="mount", type=Path, required=True, metavar="MOUNT",
+                             help="Active mount on a different device.")
+    template_commands = commands["template"].add_subparsers(dest="action", required=True,
+                                                            title="actions", metavar="ACTION")
+    capture = template_commands.add_parser(
+        "capture", help="Capture a reusable template from a stopped VM.",
+        usage="%(prog)s SOURCE --name TEMPLATE",
+        description="Capture a reusable template from an enrolled, stopped VM. "
+                    "The source disk is read only; the template is written to "
+                    "/srv/ssd/template/TEMPLATE/.")
+    capture.add_argument("source", metavar="SOURCE", help="Enrolled, stopped VM to capture.")
+    capture.add_argument("--name", required=True, metavar="TEMPLATE",
+                         help="New template name: a lowercase letter, then up to 31 lowercase letters, digits or hyphens.")
+    gateway = commands["gateway"].add_subparsers(dest="action", required=True, metavar="ACTION")
+    setup = gateway.add_parser("setup", help="Configure and enable the VM's HTTPS Gateway.")
+    setup.add_argument("name", **vm_name)
+    setup.add_argument("--user", required=True, help="Gateway account name.")
+    origin = setup.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--port", type=int, help="HTTPS port on the host's LAN address.")
+    origin.add_argument("--origin", help="Full HTTPS origin with an explicit port.")
+    setup.add_argument("--listen", help="Select a local IPv4 bind address.")
+    setup.add_argument("--certificate", type=Path, help="Use a preissued TLS certificate with --key.")
+    setup.add_argument("--key", type=Path, help="Use a preissued TLS private key with --certificate.")
+    versions = commands["versions"]
+    versions.add_argument("name", **vm_name)
+    versions.add_argument("--json", action="store_true", help="Machine-readable output.")
+    versions.add_argument("--preflight", action="store_true", help="Show backup/snapshot readiness.")
+    versions.add_argument("--record", action="store_true", help="Write the probed versions to the VM manifest.")
+    model = commands["model"].add_subparsers(dest="action", required=True, metavar="ACTION")
+    ssh = commands["ssh"].add_subparsers(dest="action", required=True, metavar="ACTION")
+    for action in ("authorize", "revoke"):
+        access = ssh.add_parser(action, help=f"{action.capitalize()} one guest shell key on a stopped VM.")
+        access.add_argument("name", **vm_name)
+        access.add_argument("--key", type=Path, required=True, help="Path to one Ed25519 public key on the host.")
+    access_commands = commands["access"].add_subparsers(dest="action", required=True, metavar="ACTION")
+    show_access = access_commands.add_parser("list", help="List Gateway accounts and their VM assignments.")
+    show_access.add_argument("--vm", metavar="NAME", help="Show accounts for one VM.")
+    grant_access = access_commands.add_parser("grant", help="Create a Gateway account for one stopped VM.")
+    grant_access.add_argument("user", metavar="USER", help="Gateway account name.")
+    grant_access.add_argument("--vm", required=True, metavar="NAME", help="VM to grant access to.")
+    revoke_access = access_commands.add_parser("revoke",
+                                               help="Remove a Gateway account and revoke its browser access.")
+    revoke_access.add_argument("user", metavar="USER", help="Gateway account name.")
+    reset_password = access_commands.add_parser(
+        "reset-password", help="Set a new Gateway password and require the account to sign in again.")
+    reset_password.add_argument("user", metavar="USER", help="Gateway account name.")
+    access_commands.add_parser("check", help="Check Gateway configs, account assignments and VM enrollment.")
+    policy = model.add_parser("policy", help="Show the host proxy model policy.")
+    policy.add_argument("--vm", metavar="NAME", help="Show models allowed for this VM.")
+    policy.add_argument("--json", action="store_true", help="Machine-readable output.")
+    select = model.add_parser("set", help="Select a provider and model for Harness web.")
+    select.add_argument("name", **vm_name)
+    select.add_argument("--provider", required=True, choices=("opencode-go", "deepseek"))
+    select.add_argument("--model", help="Model ID. Defaults to the provider preset.")
+    select.add_argument("--allow-ip", action="append", metavar="IPV4",
+                        help="Approve a provider IPv4 address for TCP/443 and pin it in the guest. Repeat for multiple addresses.")
+    select.add_argument("--replace-key", action="store_true",
+                        help="Replace an existing provider key and bump the policy epoch.")
+    return result
+
+
+def duration_seconds(value):
+    match = re.fullmatch(r"([1-9][0-9]*)([smh]?)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("Use a positive duration such as 180s, 3m or 1h")
+    return int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+
+
+def positive_hours(value):
+    try:
+        hours = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use a whole number of hours, at least 1") from None
+    if hours < 1:
+        raise argparse.ArgumentTypeError("Use a whole number of hours, at least 1")
+    return hours
+
+
+def set_idle(vm, seconds):
+    with audit.operation("lifecycle.idle_changed", vm.name, refused=(lifecycle.PreconditionError,),
+                         idle_mode="suspend", idle_seconds=seconds), vm.gate(), network.assignment_lock():
+        configuration = lifecycle.load_config(CONFIG)
+        if vm.name not in configuration["vms"]:
+            raise lifecycle.PreconditionError(f"{vm.name}: VM is no longer enrolled")
+        options = dict(configuration["vms"][vm.name], idle_mode="suspend", idle_seconds=seconds)
+        lifecycle.validate_options(vm.name, options)
+        configuration["vms"][vm.name] = options
+        lifecycle.write_json(CONFIG, configuration)
+    print(f"{vm.name}: suspend after {seconds}s idle")
+
+
+def display(value):
+    return "—" if value is None else str(value)
+
+
+def print_table(headers, rows, empty):
+    body = [tuple(display(value) for value in row) for row in rows]
+    if not body:
+        print(empty)
+        return
+    table = [headers, *body]
+    widths = [max(map(len, column)) for column in zip(*table)]
+    for row in table:
+        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+
+
+def probe_summary(row):
+    probe = row["last_probe"]
+    if probe is None:
+        return None
+    result = probe["result"]
+    age = row["probe_age_seconds"]
+    if age is None:
+        return result
+    for unit, seconds in (("d", 86400), ("h", 3600), ("m", 60)):
+        if age >= seconds:
+            return f"{result} · {age // seconds}{unit} ago"
+    return f"{result} · {age}s ago"
+
+
+def print_blocked_slot(number, transaction):
+    detail = f"Slot {number} blocked during {transaction['action']}. {transaction.get('reason', 'interrupted')}"
+    print(f"\n{textwrap.fill(detail, width=76, subsequent_indent='  ')}")
+    print(f"  Retry with sudo vmnook slot reconcile {number}")
+
+
+def enrollment_label(row):
+    return {"complete": "yes", "stale": "stale"}.get(row["enrollment"]["state"], "no")
+
+
+def snapshot_label(snapshot):
+    if not snapshot:
+        return None
+    return f"{snapshot['name']} {snapshot['state']}"
+
+
+def print_status(row, managed, transaction):
+    print(row["name"] if row["class"] is None else f"{row['name']} · {row['class']}")
+    print()
+    slot_state = "unassigned" if row["network_slot"] is None else "assigned"
+    fields = (
+        ("State", row["phase"]),
+        ("Snapshot", snapshot_label(row.get("snapshot"))),
+        ("Power", row["power_state"]),
+        ("Network slot", row["network_slot"]),
+        ("Slot state", "blocked" if transaction else slot_state),
+        ("Guest IP", row["guest_ip"]),
+        ("Gateway URL", row["gateway_url"]),
+        ("Model", row["model"]),
+        ("Enrolled", enrollment_label(row)),
+        ("Health", row["health"]),
+        ("Last probe", probe_summary(row)),
+        ("Queued work", row["queued"] if managed else None),
+        ("Request", row["request"]),
+        ("Disk", row["disk"]),
+    )
+    for label, value in fields:
+        print(f"{label:<14} {display(value)}")
+    check = row["enrollment"]
+    if check["state"] in ("pending", "stale"):
+        detail = " · ".join(filter(None, (check["state"], check["step"], check["reason"])))
+        print(f"\nEnrollment {detail}")
+        print(f"  Retry with sudo vmnook enroll {row['name']}")
+    if transaction:
+        print_blocked_slot(row["network_slot"], transaction)
+
+
+def require_managed(name, vms):
+    if name not in vms:
+        raise lifecycle.PreconditionError(f"{name}: run sudo vmnook enroll {name} first")
+    return lifecycle.VM(name, vms[name])
+
+
+def attach_console(name):
+    if not lifecycle.valid_vm_name(name):
+        raise lifecycle.PreconditionError(f"Invalid VM name: {name}")
+    socket = Path(f"/run/firecracker-{name}/console.sock")
+    if not socket.exists():
+        raise lifecycle.PreconditionError("console is not available; start the VM first")
+    try:
+        return import_module("vmnook-console").attach(name) or 0
+    except FileNotFoundError:
+        raise lifecycle.PreconditionError("console is not available; start the VM first") from None
+
+
+def policy_path(vm):
+    return lifecycle.POLICY_DIR / f"{vm.name}.json"
+
+
+def policy_initialized(vm):
+    path = policy_path(vm)
+    return path.exists() or path.is_symlink()
+
+
+def policy_error(vm, error, action):
+    """Turn expected backend state errors into operator preconditions."""
+    detail = str(error).split(": ", 1)[-1]
+    if "stop VM before changing policy" in detail:
+        return lifecycle.PreconditionError(f"{vm.name}: stop the VM before {action} policy")
+    if "stop VM before recovery" in detail:
+        return lifecycle.PreconditionError(f"{vm.name}: stop the VM before recovery")
+    if "no interrupted phase to recover" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: nothing to recover; run sudo vmnook status {vm.name}")
+    if "policy state missing or invalid" in detail:
+        if not policy_initialized(vm):
+            return lifecycle.PreconditionError(
+                f"{vm.name}: policy is not initialized; run sudo vmnook policy init {vm.name}")
+        return lifecycle.PreconditionError(
+            f"{vm.name}: policy state is invalid; preserve it and follow the policy recovery procedure in the runbook")
+    if "unsafe policy directory" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: unsafe policy directory; follow the policy recovery procedure in the runbook")
+    if "invalid host policy or identity store" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: invalid host policy or identity store; check vm.json and the Gateway user store")
+    return error
+
+
+def policy_report(vm):
+    try:
+        return vm.policy_status()
+    except RuntimeError as error:
+        raise policy_error(vm, error, "reading") from None
+
+
+def snapshot_state(snapshot, *, phase, directory):
+    """Return ok, obsolete or incomplete for one recorded snapshot generation."""
+    if snapshot.get("incomplete") or snapshot.get("state") == "incomplete":
+        return "incomplete"
+    name = snapshot.get("name")
+    if snapshot.get("active") and "incomplete" not in snapshot:
+        # Older helpers only reported obsolete. A snapshot still being written,
+        # or one without committed snapshot files, was never resumable.
+        if phase == "saving" or not isinstance(name, str) or not re.fullmatch(r"snapshot-[0-9a-f]{32}", name):
+            return "incomplete"
+        generation = directory / name
+        if not (generation / "manifest.json").is_file():
+            return "incomplete"
+        for filename in ("state", "memory"):
+            try:
+                if (generation / filename).stat().st_size == 0:
+                    return "incomplete"
+            except OSError:
+                return "incomplete"
+    return "obsolete" if snapshot["obsolete"] else "ok"
+
+
+def snapshot_summary(vm):
+    """Describe the active snapshot generation for `vmnook status`."""
+    state = vm.state()
+    name = state.get("snapshot")
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        status = vm.policy_status()
+    except RuntimeError:
+        status = None
+    if status is not None:
+        for snapshot in status["snapshots"]:
+            if snapshot["name"] == name:
+                return {"name": name,
+                        "state": snapshot_state(snapshot, phase=state.get("phase"), directory=vm.directory)}
+    incomplete = state.get("phase") == "saving"
+    if not incomplete and re.fullmatch(r"snapshot-[0-9a-f]{32}", name):
+        incomplete = not (vm.directory / name / "manifest.json").is_file()
+    return {"name": name, "state": "incomplete" if incomplete else "ok"}
+
+
+def show_policy(vm, action):
+    status = policy_report(vm)
+    state = vm.state()
+    if action == "status":
+        print(f"{vm.name}: policy {'mismatch' if status['mismatch'] else 'ok'}")
+        print(f"  key epoch: {status['key_epoch']}")
+        print(f"  stored digest: {status['stored_digest']}")
+        print(f"  current digest: {status['current_digest']}")
+        if not status["snapshots"]:
+            print("  snapshots: none")
+        else:
+            print("  snapshots:")
+            for snapshot in status["snapshots"]:
+                active = "active" if snapshot["active"] else "inactive"
+                label = snapshot_state(snapshot, phase=state.get("phase"), directory=vm.directory)
+                print(f"    {snapshot['name']} {active} {label}")
+        return 0
+    if status["mismatch"]:
+        print(f"{vm.name}: policy mismatch; stop the VM and run sudo vmnook policy bump {vm.name}")
+        return 3
+    incomplete = [snapshot for snapshot in status["snapshots"]
+                  if snapshot["active"] and snapshot_state(snapshot, phase=state.get("phase"),
+                                                           directory=vm.directory) == "incomplete"]
+    if incomplete:
+        print(f"{vm.name}: active snapshot is incomplete; run sudo vmnook policy recover {vm.name}, "
+              f"then sudo vmnook cold-boot {vm.name}")
+        return 3
+    if any(snapshot["active"] and snapshot["obsolete"] for snapshot in status["snapshots"]):
+        print(f"{vm.name}: active snapshot is obsolete; run sudo vmnook cold-boot {vm.name}")
+        return 3
+    print(f"{vm.name}: policy matches")
+    return 0
+
+
+def init_policy(vm):
+    with audit.operation("policy.state_changed", vm.name, refused=(lifecycle.PreconditionError,),
+                         action="init", changed=False) as detail, vm.gate():
+        power, _ = vm.actual()
+        state = vm.state()
+        if power != "Stopped" or state.get("phase") not in ("stopped", "suspended"):
+            raise lifecycle.PreconditionError(f"{vm.name}: stop the VM before initializing policy")
+        if policy_initialized(vm):
+            try:
+                vm.policy_state()
+            except RuntimeError:
+                raise lifecycle.PreconditionError(
+                    f"{vm.name}: policy state is invalid; preserve it and follow the policy recovery procedure in the runbook"
+                ) from None
+            print(f"{vm.name}: policy already initialized (unchanged)")
+            return 0
+        try:
+            vm.policy_update(initialize=True)
+        except RuntimeError as error:
+            raise policy_error(vm, error, "initializing") from None
+        detail["changed"] = True
+    print(f"{vm.name}: policy initialized")
+    return 0
+
+
+def bump_policy(vm):
+    with audit.operation("policy.state_changed", vm.name, refused=(lifecycle.PreconditionError,),
+                         action="bump", changed=False) as detail, vm.gate():
+        try:
+            vm.policy_update()
+        except RuntimeError as error:
+            raise policy_error(vm, error, "bumping") from None
+        detail["changed"] = True
+        try:
+            status = vm.policy_status()
+        except RuntimeError as error:
+            raise policy_error(vm, error, "bumping") from None
+    print(f"{vm.name}: policy bumped")
+    obsolete = [snapshot["name"] for snapshot in status["snapshots"] if snapshot["obsolete"]]
+    print(f"obsolete snapshots: {', '.join(obsolete) or 'none'}")
+    return 0
+
+
+def recover_policy(vm):
+    with audit.operation("policy.state_changed", vm.name, refused=(lifecycle.PreconditionError,),
+                         action="recover", changed=False) as detail, vm.gate():
+        state = vm.state()
+        generations = state.get("generations", [])
+        if not isinstance(generations, list):
+            generations = []
+        candidates = []
+        for name in (*generations, state.get("snapshot")):
+            if isinstance(name, str) and name not in candidates:
+                candidates.append(name)
+        present = {name: (vm.directory / name).exists() for name in candidates}
+
+        def moved():
+            return any(present[name] and not (vm.directory / name).exists() for name in candidates)
+
+        try:
+            vm.policy_recover()
+        except RuntimeError as error:
+            detail["changed"] = moved()
+            raise policy_error(vm, error, "recovering") from None
+        except Exception:
+            detail["changed"] = moved()
+            raise
+        detail["changed"] = True
+    preserved = [name for name in candidates if (vm.directory / "obsolete" / name).exists()]
+    print(f"{vm.name}: recovered to stopped")
+    print(f"preserved snapshots: {', '.join(preserved) or 'none'}")
+    return 0
+
+
+def cold_boot(vm):
+    with audit.operation("lifecycle.start", vm.name, refused=(lifecycle.PreconditionError,),
+                         mode="cold-boot", retired_snapshot=False) as detail, vm.gate():
+        power, _ = vm.actual()
+        state = vm.state()
+        if power != "Stopped" or state.get("phase") not in ("stopped", "suspended"):
+            raise lifecycle.PreconditionError(f"{vm.name}: cold boot requires a stopped or suspended VM")
+        retired = state.get("phase") == "suspended"
+        snapshot = state.get("snapshot") if retired else None
+        source = vm.directory / snapshot if snapshot else None
+        source_existed = bool(source and source.exists())
+
+        def retired_now():
+            return bool(source and source_existed and not source.exists()
+                        and (vm.directory / "obsolete" / snapshot).exists())
+
+        try:
+            vm.cold_boot()
+        except lifecycle.PreconditionError as error:
+            detail["retired_snapshot"] = retired_now()
+            record_slot_limit(detail, error)
+            if "policy mismatch" in str(error):
+                raise lifecycle.PreconditionError(
+                    f"{vm.name}: policy mismatch; stop the VM and run sudo vmnook policy bump {vm.name}") from None
+            raise
+        except RuntimeError as error:
+            detail["retired_snapshot"] = retired_now()
+            if "cold boot requires a stopped or suspended VM" in str(error):
+                raise lifecycle.PreconditionError(
+                    f"{vm.name}: cold boot requires a stopped or suspended VM") from None
+            raise policy_error(vm, error, "cold-booting") from None
+        except Exception:
+            detail["retired_snapshot"] = retired_now()
+            raise
+        detail["retired_snapshot"] = retired
+    print(f"{vm.name}: cold boot running" + ("; snapshot moved to obsolete" if retired else ""))
+    return 0
+
+
+def start_vm(vm):
+    with audit.operation("lifecycle.start", vm.name,
+                         refused=(lifecycle.PreconditionError,)) as detail, vm.gate():
+        try:
+            vm.start()
+        except lifecycle.PreconditionError as error:
+            record_slot_limit(detail, error)
+            if "policy mismatch" in str(error):
+                raise lifecycle.PreconditionError(
+                    f"{vm.name}: policy mismatch; run sudo vmnook policy status {vm.name}, "
+                    f"stop the VM, then run sudo vmnook policy bump {vm.name}") from None
+            raise
+        except RuntimeError as error:
+            detail = str(error)
+            if "snapshot or its backing files changed" in detail or "obsolete snapshot" in detail:
+                raise lifecycle.PreconditionError(
+                    f"{vm.name}: snapshot or its backing files changed; run sudo vmnook cold-boot {vm.name} "
+                    f"or sudo vmnook policy recover {vm.name}") from None
+            if any(fragment in detail for fragment in (
+                    "policy state missing or invalid", "unsafe policy directory",
+                    "invalid host policy or identity store")):
+                raise policy_error(vm, error, "starting") from None
+            if any(fragment in detail for fragment in (
+                    "lost the VM before its snapshot was committed", "VM lost during snapshot",
+                    "incomplete snapshot", "previous Firecracker process mapping may still be live")) \
+                    or vm.state().get("phase") == "saving":
+                raise lifecycle.PreconditionError(
+                    f"interrupted suspend; run sudo vmnook policy recover {vm.name}, "
+                    f"then sudo vmnook cold-boot {vm.name}; "
+                    f"changes after the last snapshot may be lost") from None
+            raise
+    print(f"{vm.name}: running")
+    return 0
+
+
+def suspend_error(vm, error):
+    """Turn backend suspend refusals into the operator's next step."""
+    detail = str(error)
+    if "busy or idle probe was inconclusive" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: guest is busy or the idle probe was inconclusive; "
+            f"wait and check sudo vmnook status {vm.name}")
+    if "work is queued" in detail or "work queued during the flush" in detail:
+        return lifecycle.PreconditionError(f"{vm.name}: work is queued; wait for queued work to finish")
+    if "owner SSH is active" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: owner SSH is active; log out of the owner shell or wait")
+    if "uncertain request" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: uncertain request; check the session, then run sudo vmnook acknowledge {vm.name}")
+    if "policy state missing or invalid" in detail:
+        if not policy_initialized(vm):
+            return lifecycle.PreconditionError(
+                f"{vm.name}: policy is not initialized; stop the VM and run sudo vmnook policy init {vm.name}")
+        return lifecycle.PreconditionError(
+            f"{vm.name}: policy state is invalid; preserve it and follow the policy recovery procedure in the runbook")
+    if "policy state is invalid" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: policy state is invalid; preserve it and follow the policy recovery procedure in the runbook")
+    if "unsafe policy directory" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: unsafe policy directory; preserve it and follow the policy recovery procedure in the runbook")
+    if "cannot stop in this phase" in detail:
+        return lifecycle.PreconditionError(
+            f"{vm.name}: suspend requires a running VM; run sudo vmnook status {vm.name}")
+    return error
+
+
+def suspend_vm(vm):
+    with audit.operation("lifecycle.stop", vm.name, refused=(lifecycle.PreconditionError,),
+                         mode="suspend"), vm.gate():
+        state = vm.reconcile()
+        if state["phase"] == "suspended":
+            print(f"{vm.name}: already suspended")
+            return 0
+        if state["phase"] != "running":
+            raise lifecycle.PreconditionError(
+                f"{vm.name}: suspend requires a running VM; run sudo vmnook status {vm.name}")
+        status = lifecycle.request_status(state)
+        if status == "in-flight":
+            raise lifecycle.PreconditionError("a request is still in flight; wait for it to settle")
+        if status == "uncertain":
+            raise lifecycle.PreconditionError(
+                f"{vm.name}: uncertain request; check the session, then run sudo vmnook acknowledge {vm.name}")
+        try:
+            vm.stop_idle(mode="suspend")
+        except RuntimeError as error:
+            converted = suspend_error(vm, error)
+            if converted is not error:
+                raise converted from None
+            raise
+    print(f"{vm.name}: suspended")
+    return 0
+
+
+def force_suspend_vm(below_priority, options):
+    candidates = {name: config for name, config in options.items()
+                  if type(config.get("priority")) is int and config["priority"] < below_priority
+                  and (lifecycle.VMS / name / "vm.json").exists()}
+    vms = [lifecycle.VM(name, config) for name, config in candidates.items()]
+    try:
+        name = lifecycle.force_suspend(vms, below_priority=below_priority, actor="operator")
+    except RuntimeError as error:
+        if str(error) == "No running VM is available for forced suspend":
+            audit.emit("lifecycle.stop", "host", "operator", "refused", "no-candidate",
+                       mode="suspend", force=True, below_priority=below_priority)
+            raise lifecycle.PreconditionError(
+                f"no running VM below priority {below_priority}; check sudo vmnook list") from None
+        raise
+    print(f"{name}: suspended (forced below priority {below_priority})")
+    return 0
+
+
+def acknowledge_vm(vm):
+    with audit.operation("lifecycle.request_acknowledged", vm.name,
+                         refused=(lifecycle.PreconditionError,)):
+        state = vm.state()
+        status = lifecycle.request_status(state)
+        if status == "in-flight":
+            raise lifecycle.PreconditionError("request is still in flight; wait or inspect the session")
+        if status != "uncertain":
+            raise lifecycle.PreconditionError("no uncertain request to acknowledge")
+        request = dict(state.get("request") or {})
+        print(f"{vm.name}: uncertain request {request.get('method', 'unknown')}; check the session in the browser")
+        print("The request will not be resent.")
+        if not sys.stdin.isatty():
+            raise lifecycle.PreconditionError("acknowledge cancelled")
+        if input(f"Acknowledge the uncertain request for {vm.name}? [y/N] ").lower() != "y":
+            raise lifecycle.PreconditionError("acknowledge cancelled")
+        with vm.gate():
+            try:
+                vm.acknowledge(expected=request)
+            except lifecycle.PreconditionError as error:
+                if "request changed" not in str(error):
+                    raise
+                raise lifecycle.PreconditionError(
+                    "request changed while waiting for confirmation; inspect the session and retry") from None
+    print(f"{vm.name}: acknowledged; the request will not be resent")
+    return 0
+
+
+def vm_status(metadata, vms):
+    name = metadata["name"]
+    vm = lifecycle.VM(name, vms.get(name, {}))
+    root = vm.root
+    settings = subprocess.check_output(
+        ["systemctl", "show", "--property=ActiveState", vm.unit], text=True, timeout=5,
+    )
+    properties = dict(line.split("=", 1) for line in settings.splitlines())
+    check = enrollment.status(vm, configured=name in vms)
+    row = {"name": name, "class": metadata.get("class"), "network_slot": metadata.get("slot"),
+           "disk": str(root / "rootfs.ext4"), "phase": properties["ActiveState"],
+           "power_state": properties["ActiveState"],
+           "host_enrolled": check["state"] == "complete", "enrollment": check, "queued": 0, "request": None, "last_probe": None,
+           "probe_age_seconds": None, "health": None}
+    if name not in vms:
+        return row
+    state = vm.state()
+    probe_path = vm.directory / "last-probe.json"
+    try:
+        probe = lifecycle.read_json(probe_path) if probe_path.exists() else None
+    except ValueError:
+        probe = {"result": "unknown"}
+    if probe is not None and (not isinstance(probe, dict) or probe.get("result") not in ("idle", "busy", "unknown")):
+        probe = {"result": "unknown"}
+    row.update(phase=state["phase"], request=lifecycle.request_status(state), last_probe=probe,
+               queued=len(vm.waiting(prune=False)))
+    timestamp = probe.get("timestamp") if probe else None
+    now = time.time()
+    if type(timestamp) in (int, float) and 0 <= timestamp <= now:
+        row["probe_age_seconds"] = int(now - timestamp)
+    if row["power_state"] == "failed":
+        row["health"] = "unit-failed"
+    elif state["phase"] == "failed":
+        row["health"] = "lifecycle-failed"
+    elif row["power_state"] == "inactive" and state["phase"] in ("stopped", "suspended", "running"):
+        row["health"] = "inactive"
+    elif state["phase"] != "running" or row["power_state"] != "active":
+        row["health"] = "transitioning"
+    else:
+        health = lifecycle.probe_health(state, probe, vm.streak())
+        row["health"] = health["reason"] or "healthy"
+    return row
+
+
+def show_vms(args, vms):
+    if args.command == "health" and getattr(args, "nfs", False):
+        checks = nfs_health.nfs_checks()
+        if args.json:
+            print(json.dumps({"checks": checks, "ok": all(check["ok"] for check in checks)}))
+        else:
+            print_table(("CHECK", "STATUS", "DETAIL"),
+                        ((check["check"], "ok" if check["ok"] else "fail", check["detail"]) for check in checks),
+                        "No NFS checks.")
+            print(f"nfs health: {'ok' if all(check['ok'] for check in checks) else 'failed'}")
+        return 3 if not all(check["ok"] for check in checks) else 0
+    if args.command == "status":
+        matches = [row for row in network.inventory() if row["name"] == args.name]
+        if not matches:
+            raise lifecycle.PreconditionError(f"Unknown VM: {args.name}")
+        metadata = matches[0]
+        row = vm_status(metadata, vms)
+        if "snapshot" not in row:
+            summary = snapshot_summary(lifecycle.VM(args.name, vms[args.name])) if args.name in vms else None
+            if summary is not None:
+                row["snapshot"] = summary
+        gateway_config = lifecycle.gateway_identity.USERS.with_name(f"{args.name}.json")
+        try:
+            config = lifecycle.read_json(gateway_config)
+        except (OSError, ValueError):
+            config = None
+        origin = config.get("origin") if isinstance(config, dict) else None
+        row.update(guest_ip=metadata.get("guest"), gateway_url=origin if isinstance(origin, str) else None,
+                   model=import_module("vmnook-model").configured_model(Path(row["disk"]), args.name))
+        if args.json:
+            print(json.dumps(row))
+        else:
+            print_status(row, args.name in vms, metadata.get("slot_transaction"))
+        return 0
+    rows = [vm_status(row, vms) for row in network.inventory()]
+    if args.command == "health":
+        health = [{key: row[key] for key in ("name", "phase", "health", "last_probe", "probe_age_seconds")}
+                  for row in rows if row["name"] in vms]
+        if args.json:
+            print(json.dumps(health))
+        else:
+            print_table(("VM", "STATE", "HEALTH", "LAST PROBE"),
+                        ((row["name"], row["phase"], row["health"], probe_summary(row)) for row in health),
+                        "No managed VMs.")
+        unhealthy = {"unknown-probe", "unit-failed", "lifecycle-failed"}
+        return 3 if any(row["health"] in unhealthy for row in health) else 0
+    else:
+        values = []
+        for row in rows:
+            keys = ("name", "class", "network_slot", "phase", "power_state", "host_enrolled", "enrollment", "queued", "request")
+            entry = {key: row[key] for key in keys}
+            if row["phase"] == "running" and row["last_probe"]:
+                entry["last_activity"] = row["last_probe"]["result"]
+            values.append(entry)
+        if args.json:
+            print(json.dumps(values))
+        else:
+            print_table(("VM", "CLASS", "SLOT", "STATE", "POWER", "ENROLLED", "QUEUED", "WORK"),
+                        ((row["name"], row["class"], row["network_slot"], row["phase"], row["power_state"],
+                          enrollment_label(row),
+                          row["queued"] if row["name"] in vms else None,
+                          " · ".join(filter(None, (row.get("last_activity"), row["request"]))) or None)
+                         for row in values),
+                        "No VMs.")
+    return 0
+
+
+def show_slots(args):
+    with network.assignment_lock():
+        slots = network.slots()
+    return slots if args.number is None else {args.number: slots[args.number]}
+
+
+def print_slots(slots, compact):
+    occupied = [row for row in slots if row["state"] != "free"]
+    visible = occupied if compact else slots
+    print_table(("SLOT", "STATE", "VM"), ((row["slot"], row["state"], row.get("vm")) for row in visible),
+                "No assigned or blocked network slots." if compact else "No network slots.")
+    if compact:
+        free = [row["slot"] for row in slots if row["state"] == "free"]
+        ranges = []
+        for _, group in groupby(enumerate(free), key=lambda pair: pair[1] - pair[0]):
+            numbers = [number for _, number in group]
+            ranges.append(str(numbers[0]) if len(numbers) == 1 else f"{numbers[0]}–{numbers[-1]}")
+        print(f"\nFree slots: {', '.join(ranges) or 'none'}")
+    for row in occupied:
+        if row["state"] == "blocked":
+            print_blocked_slot(row["slot"], row)
+
+
+def enroll(name, *, invalidate=False):
+    with audit.operation("lifecycle.enroll", name, refused=(lifecycle.PreconditionError,),
+                         action="invalidate" if invalidate else "enroll") as detail:
+        enrollment.run(name, CONFIG, invalidate=invalidate, detail=detail)
+    print(f"{name}: enrollment {'pending' if invalidate else 'complete'}")
+
+
+def access_list(args):
+    try:
+        accounts = import_module("vmnook-access").accounts(args.vm)
+    except lifecycle.gateway_identity.Denied:
+        raise lifecycle.PreconditionError(
+            f"Gateway user store is missing or invalid; check {lifecycle.gateway_identity.USERS} "
+            f"and recover users.yaml") from None
+    except ValueError as error:
+        raise lifecycle.PreconditionError(str(error)) from None
+    print_table(("USER", "VM", "GATEWAY"),
+                ((row["user"], row["vm"], row["gateway"] or "missing") for row in accounts),
+                "No access accounts.")
+    return 0
+
+
+def grant_error(name, user, error):
+    """Turn backend grant refusals into the operator's next step."""
+    detail = str(error).split(": ", 1)[-1]
+    if "already exists" in detail or "duplicate" in detail.lower():
+        return lifecycle.PreconditionError(
+            f"account {user} already exists; choose a different user name")
+    if "policy mismatch" in detail:
+        return lifecycle.PreconditionError(
+            f"policy mismatch; stop the VM and run sudo vmnook policy bump {name}")
+    if "stop" in detail.lower():
+        return lifecycle.PreconditionError("stop the VM before granting access")
+    if "gateway" in detail.lower() and ("config" in detail.lower() or "configured" in detail.lower()):
+        return lifecycle.PreconditionError(
+            f"configure the Gateway first with sudo vmnook gateway setup {name} --user {user} --port PORT")
+    return error
+
+
+def access_grant(vm, name, user):
+    try:
+        password = import_module("vmnook-gateway").verifier()
+    except lifecycle.PreconditionError:
+        audit.emit("policy.user_store_changed", name, "operator", "refused", "password",
+                   action="grant", user=user)
+        raise
+    try:
+        import_module("vmnook-access").grant(vm, user, password)
+    except lifecycle.gateway_identity.Denied:
+        raise lifecycle.PreconditionError(
+            f"Gateway user store is missing or invalid; check {lifecycle.gateway_identity.USERS} "
+            f"and recover users.yaml") from None
+    except lifecycle.PreconditionError as error:
+        converted = grant_error(name, user, error)
+        if converted is not error:
+            raise converted from None
+        raise
+    print(f"{user}: access granted to {name}")
+    return 0
+
+
+def access_revoke(user):
+    try:
+        result = import_module("vmnook-access").revoke(user)
+    except lifecycle.gateway_identity.Denied:
+        raise lifecycle.PreconditionError(
+            "Gateway user store is missing or invalid; recover users.yaml") from None
+    except lifecycle.PreconditionError as error:
+        detail = str(error).lower()
+        if "not found" in detail or "does not exist" in detail:
+            raise lifecycle.PreconditionError(
+                f"{user}: Gateway user not found; run sudo vmnook access list") from None
+        raise
+    vm = result["vm"]
+    print(f"{result['user']}: access revoked ({vm})")
+    if result["policy"] == "updated":
+        print(f"{vm}: policy updated")
+    elif result["policy"] == "pending":
+        print(f"{vm}: policy pending; stop the VM and run sudo vmnook policy bump {vm}")
+    elif result["policy"] == "missing":
+        print(f"{vm}: policy missing; stop the VM and run sudo vmnook policy init {vm}")
+    return 0
+
+
+def access_reset_password(user):
+    access = import_module("vmnook-access")
+    try:
+        account = access.find_user(user)
+    except lifecycle.gateway_identity.Denied:
+        audit.emit("policy.user_store_changed", "host", "operator", "refused", "precondition",
+                   action="reset-password", user=user)
+        raise lifecycle.PreconditionError(
+            "Gateway user store is missing or invalid; recover users.yaml") from None
+    except lifecycle.PreconditionError as error:
+        audit.emit("policy.user_store_changed", "host", "operator", "refused", "precondition",
+                   action="reset-password", user=user)
+        detail = str(error).lower()
+        if "not found" in detail or "does not exist" in detail:
+            raise lifecycle.PreconditionError(
+                f"{user}: Gateway user not found; run sudo vmnook access list") from None
+        raise
+    try:
+        verifier = import_module("vmnook-gateway").verifier()
+    except lifecycle.PreconditionError:
+        audit.emit("policy.user_store_changed", account["vm"], "operator", "refused", "password",
+                   action="reset-password", user=user)
+        raise
+    access.reset_password(user, verifier)
+    print(f"{user}: password reset; existing sessions must sign in again")
+    return 0
+
+
+def access_check():
+    if import_module("check-gateway-enrollment").main([]):
+        return 3
+    print("access check: ok")
+    return 0
+
+
+def backup_error(vm, error):
+    """Turn backend backup refusals into the operator's next step."""
+    detail = str(error)
+    if "must be loaded" in detail or "is not stopped" in detail:
+        return lifecycle.PreconditionError(f"{vm.name}: stop the VM and retry")
+    if isinstance(error, ValueError):
+        return lifecycle.PreconditionError(str(error))
+    return error
+
+
+def create_backup(vm, label, pin=False):
+    with audit.operation("backup.generation_changed", vm.name,
+                         refused=(lifecycle.PreconditionError,),
+                         action="create", store="local", pin=pin) as detail:
+        options = {"name": label}
+        if pin:
+            options["pin"] = True
+        try:
+            path = backup.snapshot(vm.name, BACKUP_STORE, **options)
+        except (RuntimeError, ValueError) as error:
+            converted = backup_error(vm, error)
+            if converted is not error:
+                raise converted from None
+            raise
+        detail["generation"] = path.name
+    print(f"{vm.name}: backup {path.name} created")
+    if label is not None:
+        print(f"name: {label}")
+    if pin:
+        print("pinned: yes")
+    return 0
+
+
+def change_pin(name, generation, store, pinned):
+    action = "pin" if pinned else "unpin"
+    state = "pinned" if pinned else "unpinned"
+    store_type = ("local" if Path(store).resolve() == Path(BACKUP_STORE).resolve()
+                  else "external")
+    with audit.operation("backup.generation_changed", name,
+                         refused=(lifecycle.PreconditionError,),
+                         action=action, generation=generation,
+                         store=store_type) as detail:
+        try:
+            changed = backup.set_pin(name, generation, store, pinned)
+        except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError) as error:
+            raise lifecycle.PreconditionError(
+                f"{error}; run vmnook backup list {name}") from None
+        detail["changed"] = changed
+    if changed:
+        print(f"{name}: generation {generation} {state}")
+    else:
+        print(f"{name}: generation {generation} already {state}")
+    return 0
+
+
+def restore_backup(name, generation, label, store, destination, scratch):
+    mode = "scratch" if scratch else "restore"
+    store_type = ("local" if Path(store).resolve() == Path(BACKUP_STORE).resolve()
+                  else "external")
+    with audit.operation("lifecycle.restore", name,
+                         refused=(lifecycle.PreconditionError,),
+                         mode=mode, store=store_type) as detail:
+        try:
+            if label is not None:
+                generation = backup.resolve_generation(name, store, label).name
+            detail["generation"] = generation
+            backup.restore(name, generation, destination, store, scratch=scratch)
+        except (ValueError, FileExistsError) as error:
+            raise lifecycle.PreconditionError(
+                f"{error}; run vmnook backup list {name}") from None
+        except RuntimeError as error:
+            detail = str(error)
+            if "must be loaded" in detail or "is not stopped" in detail:
+                raise lifecycle.PreconditionError(
+                    f"{name}: stop the VM and retry") from None
+            raise
+    print(f"{name}: restored {generation} to {destination}")
+    if scratch:
+        print("mode: scratch (units not installed)")
+    return 0
+
+
+def copy_backups(name, source, mount):
+    copied = set()
+
+    def report(path):
+        if path.name in copied:
+            return
+        copied.add(path.name)
+        audit.emit("backup.generation_changed", name, "operator", "ok",
+                   action="copy", store="external", generation=path.name, changed=True)
+
+    try:
+        result = backup.copy_generations(name, source, mount, on_copied=report)
+    except backup.CopyFailure as error:
+        audit.emit("backup.generation_changed", name, "operator", "failed",
+                   "copy_failed", action="copy", store="external",
+                   generation=error.generation)
+        raise lifecycle.PreconditionError(
+            f"{error}; use an active mount on a different disk and check vmnook backup list {name}") from None
+    except subprocess.SubprocessError as error:
+        audit.emit("backup.generation_changed", name, "operator", "failed",
+                   "copy_failed", action="copy", store="external")
+        raise lifecycle.PreconditionError(
+            f"{error}; use an active mount on a different disk and check vmnook backup list {name}") from None
+    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError) as error:
+        audit.emit("backup.generation_changed", name, "operator", "failed",
+                   action="copy", store="external")
+        raise lifecycle.PreconditionError(
+            f"{error}; use an active mount on a different disk and check vmnook backup list {name}") from None
+    except OSError:
+        audit.emit("backup.generation_changed", name, "operator", "failed",
+                   action="copy", store="external")
+        raise
+    for path in result:
+        report(path)
+    if not result:
+        audit.emit("backup.generation_changed", name, "operator", "ok",
+                   action="copy", store="external", changed=False)
+        print("No new backup generations to copy.")
+        return 0
+    print(f"{len(result)} generations copied to {mount}")
+    for path in result:
+        print(path.name)
+    return 0
+
+
+def list_backups(name, store):
+    if ((store.is_symlink() and not store.exists())
+            or (store.exists() and not store.is_dir())):
+        raise lifecycle.PreconditionError(f"{store}: backup store is not a directory")
+    rows = backup.list_generations(name, store)
+    print_table(("ID", "TIME", "NAME", "PIN"),
+                ((row["id"], row["time"].strftime("%Y-%m-%d %H:%M:%S"),
+                  row["name"] if row["name"] is not None else "-",
+                  "yes" if row.get("pin") else "no") for row in rows),
+                "No backup generations.")
+    return 0
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+GATEWAY_AUDIT_PREFIX = "INFO:harness-gateway.audit:"
+LEGACY_GATEWAY_OUTCOMES = {
+    "signed_in": ("auth.signed_in", "ok", None),
+    "signed_out": ("auth.signed_out", "ok", None),
+    "legacy_access": ("auth.signed_in", "ok", "legacy_basic"),
+    "invalid_credentials": ("auth.refused", "refused", "bad_password"),
+    "access_denied": ("auth.refused", "refused", "wrong_vm"),
+    "access_revoked": ("auth.refused", "refused", "revoked"),
+    "invalid_session": ("auth.invalid_session", "refused", "invalid_session"),
+    "session_expired": ("auth.invalid_session", "refused", "session_expired"),
+    "restricted_stream": ("gateway.restricted_stream", "refused", "restricted_profile"),
+    "invalid_stream_message": ("gateway.restricted_stream", "refused", "invalid_stream_message"),
+    "invalid_stream_payload": ("gateway.restricted_stream", "refused", "invalid_stream_payload"),
+    "store_unavailable": ("auth.refused", "failed", "store_unavailable"),
+    "key_unavailable": ("auth.refused", "failed", "key_unavailable"),
+    "login_busy": ("auth.refused", "failed", "login_busy"),
+    "identity_required": ("auth.refused", "failed", "identity_required"),
+    "operational": ("auth.refused", "failed", None),
+}
+
+
+def legacy_gateway_record(record):
+    """Map a pre-S11 gateway record to the current audit fields."""
+    if "event" in record or "vm" not in record:
+        return None
+    outcome = record.get("outcome")
+    if outcome in ("http_401", "http_403"):
+        event, result, reason = "access.denied", "refused", outcome
+    else:
+        try:
+            event, result, reason = LEGACY_GATEWAY_OUTCOMES[outcome]
+        except (KeyError, TypeError):
+            return None
+    return {"event": event, "environment": record["vm"], "actor": record.get("principal"),
+            "outcome": result, "reason": reason, "detail": {}}
+
+
+
+def duration_label(seconds):
+    for unit, size in (("h", 3600), ("m", 60), ("s", 1)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+
+
+def journal_timestamp(entry):
+    try:
+        return datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1_000_000, timezone.utc)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def journal_events(output, name, gateway):
+    """Parse journald JSON lines into (time, record) pairs for one VM."""
+    events = []
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("MESSAGE") if isinstance(entry, dict) else None
+        if not isinstance(message, str):
+            continue
+        if gateway:
+            if not message.startswith(GATEWAY_AUDIT_PREFIX):
+                continue
+            message = message[len(GATEWAY_AUDIT_PREFIX):].lstrip()
+        try:
+            record = json.loads(message)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if gateway and "event" not in record:
+            record = legacy_gateway_record(record)
+            if record is None:
+                continue
+        if record.get("environment") != name:
+            continue
+        if not isinstance(record.get("event"), str):
+            continue
+        timestamp = journal_timestamp(entry)
+        if timestamp is not None:
+            events.append((timestamp, record))
+    return events
+
+
+def audit_log(name, seconds):
+    if not lifecycle.valid_vm_name(name):
+        raise lifecycle.PreconditionError(f"Invalid VM name: {name}")
+    since = now_utc() - timedelta(seconds=seconds)
+    since_text = since.isoformat()
+    events = []
+    sources = ((True, ["--unit", f"harness-gateway@{name}.service"]),
+               (False, ["--identifier", "vmnook"]))
+    for gateway, selector in sources:
+        command = ["journalctl", "--no-pager", "--output=json", "--since", since_text, *selector]
+        try:
+            result = subprocess.run(command, text=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"journalctl failed for {selector[1]}: {error}", file=sys.stderr)
+            return 1
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+            print(f"journalctl failed for {selector[1]}: {detail}", file=sys.stderr)
+            return 1
+        events.extend(journal_events(result.stdout, name, gateway))
+    events = [item for item in events if item[0] >= since]
+    if not events:
+        print(f"No audit events for {name} since {duration_label(seconds)}.")
+        return 0
+    for timestamp, record in sorted(events, key=lambda item: item[0]):
+        detail = record.get("detail")
+        if not isinstance(detail, dict) or not detail:
+            detail = {}
+        print(f"{timestamp.strftime('%Y-%m-%d %H:%M:%SZ')} {record['event']} "
+              f"actor={record.get('actor') or '-'} "
+              f"outcome={record.get('outcome') or '-'} "
+              f"reason={record.get('reason') or '-'} "
+              f"detail={json.dumps(detail, separators=(',', ':'))}")
+    return 0
+
+
+def store_kind(store):
+    return "local" if Path(store).resolve() == Path(BACKUP_STORE).resolve() else "external"
+
+
+def format_age(seconds):
+    minutes = max(0, int(seconds // 60))
+    days, rest = divmod(minutes, 1440)
+    hours, minutes = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def copy_label(origin):
+    return {
+        "timer": "scheduled (timer)",
+        "manual": "manual (manual)",
+        "test": "accelerated test (test)",
+    }.get(origin, "manual or legacy (no scheduled evidence)")
+
+
+def timer_record():
+    """Read the weekly copy timer without requiring systemd or the unit."""
+    commands = (
+        ["systemctl", "show", "backup-to-synology.timer", "--timestamp=utc",
+         "--property=LoadState,ActiveState,LastTriggerUSec,NextElapseUSecRealtime"],
+        ["systemctl", "show", "backup-to-synology-timer.service", "--timestamp=utc",
+         "--property=Result"],
+    )
+    outputs = []
+    for command in commands:
+        try:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        outputs.append(result.stdout)
+    values = {}
+    for output in outputs:
+        for line in output.splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key] = value
+    if values.get("LoadState") != "loaded":
+        return None
+    return {"last": values.get("LastTriggerUSec") or "unknown",
+            "next": values.get("NextElapseUSecRealtime") or "unknown",
+            "result": values.get("Result") or "unknown"}
+
+
+def backup_status(name, store, max_age_hours=None):
+    kind = store_kind(store)
+    limit = max_age_hours if max_age_hours is not None else (26 if kind == "local" else 192)
+    try:
+        if not store.exists() or not store.is_dir():
+            reason = "missing" if not store.exists() else "not a directory"
+            print(f"{name}: backup store unavailable: {reason}")
+            print(f"store: {store} ({kind}, unavailable)")
+            return 3
+        rows = backup.list_generations(name, store)
+    except OSError as error:
+        detail = (error.strerror or str(error)).lower()
+        print(f"{name}: backup store unavailable: {detail}")
+        print(f"store: {store} ({kind}, unavailable)")
+        return 3
+    if not rows:
+        print(f"{name}: backup store empty: no valid generations")
+        print(f"store: {store} ({kind}, available)")
+        return 3
+    latest = rows[-1]
+    age = (now_utc() - latest["time"]).total_seconds()
+    state = "overdue" if age >= limit * 3600 else "ok"
+    print(f"{name}: latest {latest['id']} at "
+          f"{latest['time'].strftime('%Y-%m-%d %H:%M:%S')} UTC, "
+          f"age {format_age(age)}, {state} (limit {limit}h)")
+    print(f"store: {store} ({kind}, available)")
+    if kind == "external":
+        record = timer_record()
+        origin = latest.get("origin")
+        if origin == "timer" and record is None:
+            print("copy: timer-claimed, no timer run record")
+        else:
+            print(f"copy: {copy_label(origin)}")
+        if record is None:
+            print("timer: no timer record")
+        else:
+            print(f"timer: last run {record['last']}, next {record['next']}, "
+                  f"service {record['result']}")
+    return 0 if state == "ok" else 3
+
+
+def dispatch(args):
+    refused = (lifecycle.PreconditionError,)
+    if args.command == "create":
+        if platform.system() != "Linux" or platform.machine() != "aarch64":
+            raise lifecycle.PreconditionError("Run creation on the ARM64 Raspberry Pi host")
+        with audit.operation("lifecycle.provision", args.name, refused=refused, **{"class": args.vm_class}):
+            if not lifecycle.valid_vm_name(args.name) or args.name == "ubuntu":
+                raise lifecycle.PreconditionError("Use a new lowercase VM name, at most 20 letters, digits or hyphens")
+            vms = lifecycle.load_config(CONFIG)["vms"] if CONFIG.exists() else {}
+            options = vms.get(args.name, enrollment.default_options(args.name, args.vm_class))
+            identity, _ = enrollment.ssh_paths(options)
+            enrollment.controller_key(identity, allow_missing=args.name not in vms)
+            factory.provision(args.name, None, args.template, args.vm_class,
+                              guest_password=args.guest_password)
+        try:
+            enroll(args.name)
+        except enrollment.ERRORS as error:
+            print(f"{error}\nDisk preserved. Retry with sudo vmnook enroll {args.name}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "enroll":
+        enroll(args.name, invalidate=args.invalidate)
+        return 0
+    if args.command == "slot" and args.action == "status":
+        slots = list(show_slots(args).values())
+        if args.json:
+            print(json.dumps(slots))
+        else:
+            print_slots(slots, compact=args.number is None and not args.all)
+        return 0
+    if args.command == "access":
+        if args.action == "list":
+            return access_list(args)
+        if args.action == "check":
+            return access_check()
+        if args.action == "revoke":
+            return access_revoke(args.user)
+        if args.action == "reset-password":
+            return access_reset_password(args.user)
+        vms = lifecycle.load_config(CONFIG)["vms"] if CONFIG.exists() else {}
+        try:
+            vm = require_managed(args.vm, vms)
+        except lifecycle.PreconditionError:
+            audit.emit("policy.user_store_changed", args.vm, "operator", "refused", "precondition",
+                       action="grant", user=args.user)
+            raise
+        return access_grant(vm, args.vm, args.user)
+    if args.command == "audit":
+        return audit_log(args.vm, args.since)
+    if args.command == "console":
+        return attach_console(args.name)
+    if args.command == "template":
+        target = template.capture(args.source, args.name)
+        print(f"{args.name}: template captured at {target}")
+        return 0
+    vms = lifecycle.load_config(CONFIG)["vms"] if CONFIG.exists() else {}
+    if args.command == "backup":
+        if args.action == "create":
+            return create_backup(require_managed(args.name, vms), args.name_label, args.pin)
+        if not lifecycle.valid_vm_name(args.name):
+            raise lifecycle.PreconditionError(f"Invalid VM name: {args.name}")
+        if args.action == "list":
+            return list_backups(args.name, Path(args.store or BACKUP_STORE))
+        if args.action == "status":
+            return backup_status(args.name, Path(args.store or BACKUP_STORE), args.max_age_hours)
+        if args.action in ("pin", "unpin"):
+            return change_pin(args.name, args.generation,
+                              Path(args.store or BACKUP_STORE), args.action == "pin")
+        if args.action == "restore":
+            return restore_backup(args.name, args.generation, args.name_label,
+                                  args.store, args.destination, args.scratch)
+        return copy_backups(args.name, BACKUP_STORE, args.mount)
+    if args.command in ("list", "status", "health"):
+        return show_vms(args, vms)
+    if args.command == "force-suspend":
+        return force_suspend_vm(args.below_priority, vms)
+    if args.command == "destroy":
+        return destroyer.destroy(args)
+    if args.command == "policy":
+        vm = require_managed(args.name, vms)
+        if args.action in ("status", "check"):
+            return show_policy(vm, args.action)
+        if args.action == "init":
+            return init_policy(vm)
+        if args.action == "bump":
+            return bump_policy(vm)
+        return recover_policy(vm)
+    if args.command == "cold-boot":
+        return cold_boot(require_managed(args.name, vms))
+    if args.command == "slot":
+        number = getattr(args, "number", None)
+        if args.action == "reconcile":
+            slot = show_slots(args)[number]
+            if slot["state"] != "blocked":
+                raise lifecycle.PreconditionError(f"Slot {number} is {slot['state']}; no pending change")
+            name = slot["vm"]
+        else:
+            name = args.name
+        vm = require_managed(name, vms)
+        with audit.operation("network.slot_changed", name, refused=refused, action=args.action, slot=number) as record:
+            if args.action == "reconcile":
+                network.resume(vm, number, record=record)
+            else:
+                network.change(vm, args.action, number, record=record)
+        print(f"{name}: network {args.action} complete")
+        return 0
+    if args.command == "model" and args.action == "policy":
+        return import_module("vmnook-model").show_policy(args.vm, args.json)
+    vm = require_managed(args.name, vms)
+    if args.command == "versions":
+        return import_module("vmnook-versions").show(args.name, args.json, args.preflight, args.record)
+    if args.command == "idle":
+        set_idle(vm, args.after)
+    elif args.command == "ssh":
+        import_module("vmnook-ssh").configure(vm, args.action, args.key)
+    elif args.command == "gateway":
+        import_module("vmnook-gateway").setup(vm, args)
+    elif args.command == "model":
+        import_module("vmnook-model").configure(vm, args.provider, args.model, allow_ips=args.allow_ip,
+                                                replace_key=args.replace_key)
+    elif args.command == "start":
+        return start_vm(vm)
+    elif args.command == "suspend":
+        return suspend_vm(vm)
+    elif args.command == "acknowledge":
+        return acknowledge_vm(vm)
+    elif args.command == "stop":
+        abandon = args.abandon_snapshot
+        with audit.operation("lifecycle.stop", vm.name, refused=refused,
+                             mode="abandon_snapshot" if abandon else "poweroff"), vm.gate():
+            if abandon:
+                if not sys.stdin.isatty() or input(f"Retire the active snapshot for {vm.name}? [y/N] ").lower() != "y":
+                    raise lifecycle.PreconditionError("Snapshot retirement cancelled")
+                vm.abandon_snapshot()
+            else:
+                vm.stop_idle()
+        print(f"{vm.name}: stopped")
+    else:
+        raise RuntimeError(f"{args.command}: command is not implemented")
+    return 0
+
+
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.command == "help":
+        cli.print_help()
+        return 0
+    if args.command == "backup" and args.action == "restore":
+        if (args.generation is None) == (args.name_label is None):
+            cli.error("backup restore requires exactly one of GENERATION or --name LABEL")
+    if os.geteuid() != 0:
+        print("Run vmnook through sudo on the host", file=sys.stderr)
+        return 1
+    os.umask(0o077)
+    try:
+        return dispatch(args)
+    except lifecycle.PreconditionError as error:
+        print(error, file=sys.stderr)
+        return 3
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

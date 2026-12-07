@@ -1,0 +1,2487 @@
+[
+  {
+    "argv": [
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help  show this help message and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Set the idle timeout for automatic suspend.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork slots\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help  show this help message and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Set the idle timeout for automatic suspend.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork slots\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: the following arguments are required: COMMAND\n"
+  },
+  {
+    "argv": [
+      "help",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook help [-h]\n\nShow this command summary.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "help",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook help [-h]\n\nShow this command summary.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help  show this help message and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Set the idle timeout for automatic suspend.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork slots\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "help",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "list",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook list [-h] [--json]\n\nList VMs, lifecycle states, and network slots.\n\noptions:\n  -h, --help  show this help message and exit\n  --json      Print machine-readable JSON.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "list",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook list [-h] [--json]\n\nList VMs, lifecycle states, and network slots.\n\noptions:\n  -h, --help  show this help message and exit\n  --json      Print machine-readable JSON.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "list"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "list",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "status",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook status [-h] [--json] NAME\n\nShow lifecycle, network, Gateway, and model details for a VM.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --json      Print machine-readable JSON.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "status",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook status [-h] [--json] NAME\n\nShow lifecycle, network, Gateway, and model details for a VM.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --json      Print machine-readable JSON.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "status",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "status",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "health",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook health [-h] [--json] [--nfs]\n\nShow the last recorded health checks.\n\noptions:\n  -h, --help  show this help message and exit\n  --json      Print machine-readable JSON.\n  --nfs       Check the host storage mount, NFS service, port 2049 and\n              expected exports instead of VM probes.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "health",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook health [-h] [--json] [--nfs]\n\nShow the last recorded health checks.\n\noptions:\n  -h, --help  show this help message and exit\n  --json      Print machine-readable JSON.\n  --nfs       Check the host storage mount, NFS service, port 2049 and\n              expected exports instead of VM probes.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "health"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "health",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "versions",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook versions [-h] [--json] [--preflight] [--record] NAME\n\nShow recorded and probed component versions for an offline VM.\n\npositional arguments:\n  NAME         VM name.\n\noptions:\n  -h, --help   show this help message and exit\n  --json       Machine-readable output.\n  --preflight  Show backup/snapshot readiness.\n  --record     Write the probed versions to the VM manifest.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "versions",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook versions [-h] [--json] [--preflight] [--record] NAME\n\nShow recorded and probed component versions for an offline VM.\n\npositional arguments:\n  NAME         VM name.\n\noptions:\n  -h, --help   show this help message and exit\n  --json       Machine-readable output.\n  --preflight  Show backup/snapshot readiness.\n  --record     Write the probed versions to the VM manifest.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "versions",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "versions",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "audit",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook audit [-h] ACTION ...\n\nQuery the host audit trail for a VM.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    log       Show recent audit events for a VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "audit",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook audit [-h] ACTION ...\n\nQuery the host audit trail for a VM.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    log       Show recent audit events for a VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "audit"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook audit [-h] ACTION ...\nvmnook audit: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "audit",
+      "log",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook audit log [-h] --vm NAME --since DURATION\n\noptions:\n  -h, --help        show this help message and exit\n  --vm NAME         VM name.\n  --since DURATION  Positive duration: 180, 180s, 3m or 1h. Bare numbers are\n                    seconds.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "audit",
+      "log",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook audit log [-h] --vm NAME --since DURATION\n\noptions:\n  -h, --help        show this help message and exit\n  --vm NAME         VM name.\n  --since DURATION  Positive duration: 180, 180s, 3m or 1h. Bare numbers are\n                    seconds.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "audit",
+      "log",
+      "--vm",
+      "sample",
+      "--since",
+      "3m"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "audit",
+      "log",
+      "--vm",
+      "sample",
+      "--since",
+      "3m",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "create",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password]\n                     [NAME]\n\nCreate and enroll a powered-off VM with no network slot.\n\npositional arguments:\n  NAME                  VM name (prompted if omitted).\n\noptions:\n  -h, --help            show this help message and exit\n  --template TEMPLATE   Template disk image (defaults to the installed template).\n  --class {member,test,service}\n                        VM class (default: member).\n  --guest-password      Prompt for a guest Linux password for local serial\n                        login.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "create",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password]\n                     [NAME]\n\nCreate and enroll a powered-off VM with no network slot.\n\npositional arguments:\n  NAME                  VM name (prompted if omitted).\n\noptions:\n  -h, --help            show this help message and exit\n  --template TEMPLATE   Template disk image (defaults to the installed template).\n  --class {member,test,service}\n                        VM class (default: member).\n  --guest-password      Prompt for a guest Linux password for local serial\n                        login.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "create",
+      "sample",
+      "--template",
+      "/tmp/template.gz"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "create",
+      "sample",
+      "--template",
+      "/tmp/template.gz",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "enroll",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook enroll [-h] [--invalidate] NAME\n\nEnroll a powered-off VM for lifecycle management.\n\npositional arguments:\n  NAME          VM name.\n\noptions:\n  -h, --help    show this help message and exit\n  --invalidate  Mark enrollment pending before offline SSH or helper\n                maintenance.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "enroll",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook enroll [-h] [--invalidate] NAME\n\nEnroll a powered-off VM for lifecycle management.\n\npositional arguments:\n  NAME          VM name.\n\noptions:\n  -h, --help    show this help message and exit\n  --invalidate  Mark enrollment pending before offline SSH or helper\n                maintenance.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "enroll",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "enroll",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "start",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook start [-h] NAME\n\nStart or resume a managed VM with a network slot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "start",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook start [-h] NAME\n\nStart or resume a managed VM with a network slot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "start",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "start",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "cold-boot",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook cold-boot [-h] NAME\n\nStart a VM from disk without loading a suspend snapshot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "cold-boot",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook cold-boot [-h] NAME\n\nStart a VM from disk without loading a suspend snapshot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "cold-boot",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "cold-boot",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "stop",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook stop [-h] [--abandon-snapshot] NAME\n\nStop an idle managed VM. Use --abandon-snapshot to retire a suspend snapshot.\n\npositional arguments:\n  NAME                VM name.\n\noptions:\n  -h, --help          show this help message and exit\n  --abandon-snapshot  Retire the active snapshot of a suspended VM after\n                      confirmation.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "stop",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook stop [-h] [--abandon-snapshot] NAME\n\nStop an idle managed VM. Use --abandon-snapshot to retire a suspend snapshot.\n\npositional arguments:\n  NAME                VM name.\n\noptions:\n  -h, --help          show this help message and exit\n  --abandon-snapshot  Retire the active snapshot of a suspended VM after\n                      confirmation.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "stop",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "stop",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "suspend",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook suspend [-h] NAME\n\nSuspend an idle running VM, keeping its network slot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "suspend",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook suspend [-h] NAME\n\nSuspend an idle running VM, keeping its network slot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "suspend",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "suspend",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "force-suspend",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook force-suspend [-h] --below-priority N\n\nSuspend the lowest-priority running VM below a priority, skipping queued work.\n\noptions:\n  -h, --help          show this help message and exit\n  --below-priority N  Suspend the lowest-priority running VM with priority\n                      below N.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "force-suspend",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook force-suspend [-h] --below-priority N\n\nSuspend the lowest-priority running VM below a priority, skipping queued work.\n\noptions:\n  -h, --help          show this help message and exit\n  --below-priority N  Suspend the lowest-priority running VM with priority\n                      below N.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "force-suspend",
+      "--below-priority",
+      "1"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "force-suspend",
+      "--below-priority",
+      "1",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "acknowledge",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook acknowledge [-h] NAME\n\nClear an uncertain request after checking the session.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "acknowledge",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook acknowledge [-h] NAME\n\nClear an uncertain request after checking the session.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "acknowledge",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "acknowledge",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "idle",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook idle [-h] ACTION ...\n\nSet the idle timeout for automatic suspend.\n\npositional arguments:\n  ACTION\n    set       Enable automatic suspend after the specified idle time.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "idle",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook idle [-h] ACTION ...\n\nSet the idle timeout for automatic suspend.\n\npositional arguments:\n  ACTION\n    set       Enable automatic suspend after the specified idle time.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "idle"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook idle [-h] ACTION ...\nvmnook idle: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook idle set [-h] --after DURATION NAME\n\npositional arguments:\n  NAME              VM name.\n\noptions:\n  -h, --help        show this help message and exit\n  --after DURATION  Positive duration: 180, 180s, 3m or 1h. Bare numbers are\n                    seconds.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook idle set [-h] --after DURATION NAME\n\npositional arguments:\n  NAME              VM name.\n\noptions:\n  -h, --help        show this help message and exit\n  --after DURATION  Positive duration: 180, 180s, 3m or 1h. Bare numbers are\n                    seconds.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "sample",
+      "--after",
+      "1s"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "sample",
+      "--after",
+      "1s",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy [-h] ACTION ...\n\nInspect or change host policy and recover an interrupted lifecycle transition.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    status    Show recorded and current policy and snapshot state.\n    check     Check policy drift and the active snapshot without changing\n              state.\n    init      Initialize missing host policy for a stopped or suspended VM.\n    bump      Record current policy for a stopped or suspended VM.\n    recover   Recover an interrupted lifecycle transition without starting the\n              VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy [-h] ACTION ...\n\nInspect or change host policy and recover an interrupted lifecycle transition.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    status    Show recorded and current policy and snapshot state.\n    check     Check policy drift and the active snapshot without changing\n              state.\n    init      Initialize missing host policy for a stopped or suspended VM.\n    bump      Record current policy for a stopped or suspended VM.\n    recover   Recover an interrupted lifecycle transition without starting the\n              VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook policy [-h] ACTION ...\nvmnook policy: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "status",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy status [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "status",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy status [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "status",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "status",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "check",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy check [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "check",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy check [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "check",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "check",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "init",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy init [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "init",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy init [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "init",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "init",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "bump",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy bump [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "bump",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy bump [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "bump",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "bump",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "recover",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy recover [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "recover",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook policy recover [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "recover",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "policy",
+      "recover",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "destroy",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook destroy [-h] NAME\n\nPermanently remove a stopped managed VM with no active snapshot or assigned\nslot, after confirming its name.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "destroy",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook destroy [-h] NAME\n\nPermanently remove a stopped managed VM with no active snapshot or assigned\nslot, after confirming its name.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "destroy",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "destroy",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot [-h] ACTION ...\n\nManage network slots (status, assign, release, reconcile).\n\noptions:\n  -h, --help   show this help message and exit\n\nactions:\n  ACTION\n    assign     Assign a free network slot to a stopped managed VM.\n    release    Release a stopped managed VM's network slot.\n    reconcile  Retry the pending change for a blocked slot.\n    status     Show free, assigned, and blocked slots.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot [-h] ACTION ...\n\nManage network slots (status, assign, release, reconcile).\n\noptions:\n  -h, --help   show this help message and exit\n\nactions:\n  ACTION\n    assign     Assign a free network slot to a stopped managed VM.\n    release    Release a stopped managed VM's network slot.\n    reconcile  Retry the pending change for a blocked slot.\n    status     Show free, assigned, and blocked slots.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook slot [-h] ACTION ...\nvmnook slot: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "assign",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot assign [-h] SLOT NAME\n\npositional arguments:\n  SLOT        Network slot number (0\u201363).\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "assign",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot assign [-h] SLOT NAME\n\npositional arguments:\n  SLOT        Network slot number (0\u201363).\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "assign",
+      "0",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "assign",
+      "0",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "release",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot release [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "release",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot release [-h] NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "release",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "release",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "reconcile",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot reconcile [-h] SLOT\n\npositional arguments:\n  SLOT        Network slot number (0\u201363).\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "reconcile",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot reconcile [-h] SLOT\n\npositional arguments:\n  SLOT        Network slot number (0\u201363).\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "reconcile",
+      "0"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "reconcile",
+      "0",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot status [-h] [--all] [--json] [SLOT]\n\npositional arguments:\n  SLOT        Network slot number (0\u201363).\n\noptions:\n  -h, --help  show this help message and exit\n  --all       List every slot, including free slots.\n  --json      Print machine-readable JSON.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook slot status [-h] [--all] [--json] [SLOT]\n\npositional arguments:\n  SLOT        Network slot number (0\u201363).\n\noptions:\n  -h, --help  show this help message and exit\n  --all       List every slot, including free slots.\n  --json      Print machine-readable JSON.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup [-h] ACTION ...\n\nCreate, list, pin, unpin, restore, copy, or report backup freshness.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    create    Create a disk backup of a stopped VM.\n    list      List published backup generations.\n    status    Report the latest backup generation and whether it is overdue.\n    pin       Protect a published generation from automatic pruning.\n    unpin     Make a published generation eligible for pruning again.\n    restore   Restore a published generation to a directory.\n    copy      Copy new committed generations to an external mount.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup [-h] ACTION ...\n\nCreate, list, pin, unpin, restore, copy, or report backup freshness.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    create    Create a disk backup of a stopped VM.\n    list      List published backup generations.\n    status    Report the latest backup generation and whether it is overdue.\n    pin       Protect a published generation from automatic pruning.\n    unpin     Make a published generation eligible for pruning again.\n    restore   Restore a published generation to a directory.\n    copy      Copy new committed generations to an external mount.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook backup [-h] ACTION ...\nvmnook backup: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "create",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup create [-h] [--name LABEL] [--pin] NAME\n\npositional arguments:\n  NAME          VM name.\n\noptions:\n  -h, --help    show this help message and exit\n  --name LABEL  Name stored with the generation.\n  --pin         Protect the new generation from automatic pruning.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "create",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup create [-h] [--name LABEL] [--pin] NAME\n\npositional arguments:\n  NAME          VM name.\n\noptions:\n  -h, --help    show this help message and exit\n  --name LABEL  Name stored with the generation.\n  --pin         Protect the new generation from automatic pruning.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "create",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "create",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "list",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup list [-h] [--from STORE] NAME\n\npositional arguments:\n  NAME          VM name.\n\noptions:\n  -h, --help    show this help message and exit\n  --from STORE  Backup store root (default: /srv/ssd/backups).\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "list",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup list [-h] [--from STORE] NAME\n\npositional arguments:\n  NAME          VM name.\n\noptions:\n  -h, --help    show this help message and exit\n  --from STORE  Backup store root (default: /srv/ssd/backups).\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "list",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "list",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "status",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup status [-h] [--from STORE] [--max-age-hours N] NAME\n\npositional arguments:\n  NAME               VM name.\n\noptions:\n  -h, --help         show this help message and exit\n  --from STORE       Backup store root (default: /srv/ssd/backups).\n  --max-age-hours N  Fail when the latest generation is at least N hours old.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "status",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup status [-h] [--from STORE] [--max-age-hours N] NAME\n\npositional arguments:\n  NAME               VM name.\n\noptions:\n  -h, --help         show this help message and exit\n  --from STORE       Backup store root (default: /srv/ssd/backups).\n  --max-age-hours N  Fail when the latest generation is at least N hours old.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "status",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "status",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "pin",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup pin [-h] [--store STORE] NAME GENERATION\n\npositional arguments:\n  NAME           VM name.\n  GENERATION     Generation ID from backup list.\n\noptions:\n  -h, --help     show this help message and exit\n  --store STORE  Backup store root (default: /srv/ssd/backups).\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "pin",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup pin [-h] [--store STORE] NAME GENERATION\n\npositional arguments:\n  NAME           VM name.\n  GENERATION     Generation ID from backup list.\n\noptions:\n  -h, --help     show this help message and exit\n  --store STORE  Backup store root (default: /srv/ssd/backups).\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "pin",
+      "sample",
+      "20260101T120000Z-000001"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "pin",
+      "sample",
+      "20260101T120000Z-000001",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "unpin",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup unpin [-h] [--store STORE] NAME GENERATION\n\npositional arguments:\n  NAME           VM name.\n  GENERATION     Generation ID from backup list.\n\noptions:\n  -h, --help     show this help message and exit\n  --store STORE  Backup store root (default: /srv/ssd/backups).\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "unpin",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup unpin [-h] [--store STORE] NAME GENERATION\n\npositional arguments:\n  NAME           VM name.\n  GENERATION     Generation ID from backup list.\n\noptions:\n  -h, --help     show this help message and exit\n  --store STORE  Backup store root (default: /srv/ssd/backups).\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "unpin",
+      "sample",
+      "20260101T120000Z-000001"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "unpin",
+      "sample",
+      "20260101T120000Z-000001",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup restore [-h] [--name LABEL] --from STORE --to PATH\n                             [--scratch]\n                             NAME [GENERATION]\n\npositional arguments:\n  NAME          VM name.\n  GENERATION    Generation ID from backup list.\n\noptions:\n  -h, --help    show this help message and exit\n  --name LABEL  Find the generation by exact name instead of ID.\n  --from STORE  Backup store root.\n  --to PATH     Restore destination directory; must be named NAME.\n  --scratch     Stage the disk and metadata without installing live units.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup restore [-h] [--name LABEL] --from STORE --to PATH\n                             [--scratch]\n                             NAME [GENERATION]\n\npositional arguments:\n  NAME          VM name.\n  GENERATION    Generation ID from backup list.\n\noptions:\n  -h, --help    show this help message and exit\n  --name LABEL  Find the generation by exact name instead of ID.\n  --from STORE  Backup store root.\n  --to PATH     Restore destination directory; must be named NAME.\n  --scratch     Stage the disk and metadata without installing live units.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "sample",
+      "20260101T120000Z-000001",
+      "--from",
+      "/tmp/store",
+      "--to",
+      "/tmp/sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "sample",
+      "20260101T120000Z-000001",
+      "--from",
+      "/tmp/store",
+      "--to",
+      "/tmp/sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "copy",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup copy [-h] --to MOUNT NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --to MOUNT  Active mount on a different device.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "copy",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook backup copy [-h] --to MOUNT NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --to MOUNT  Active mount on a different device.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "backup",
+      "copy",
+      "sample",
+      "--to",
+      "/tmp/mount"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "copy",
+      "sample",
+      "--to",
+      "/tmp/mount",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "template",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook template [-h] ACTION ...\n\nCapture a reusable template from a stopped VM.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    capture   Capture a reusable template from a stopped VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "template",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook template [-h] ACTION ...\n\nCapture a reusable template from a stopped VM.\n\noptions:\n  -h, --help  show this help message and exit\n\nactions:\n  ACTION\n    capture   Capture a reusable template from a stopped VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "template"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook template [-h] ACTION ...\nvmnook template: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "template",
+      "capture",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook template capture SOURCE --name TEMPLATE\n\nCapture a reusable template from an enrolled, stopped VM. The source disk is\nread only; the template is written to /srv/ssd/template/TEMPLATE/.\n\npositional arguments:\n  SOURCE           Enrolled, stopped VM to capture.\n\noptions:\n  -h, --help       show this help message and exit\n  --name TEMPLATE  New template name: a lowercase letter, then up to 31\n                   lowercase letters, digits or hyphens.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "template",
+      "capture",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook template capture SOURCE --name TEMPLATE\n\nCapture a reusable template from an enrolled, stopped VM. The source disk is\nread only; the template is written to /srv/ssd/template/TEMPLATE/.\n\npositional arguments:\n  SOURCE           Enrolled, stopped VM to capture.\n\noptions:\n  -h, --help       show this help message and exit\n  --name TEMPLATE  New template name: a lowercase letter, then up to 31\n                   lowercase letters, digits or hyphens.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "template",
+      "capture",
+      "sample",
+      "--name",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "template",
+      "capture",
+      "sample",
+      "--name",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "ssh",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook ssh [-h] ACTION ...\n\nAuthorize or revoke a public key for guest shell access.\n\npositional arguments:\n  ACTION\n    authorize  Authorize one guest shell key on a stopped VM.\n    revoke     Revoke one guest shell key on a stopped VM.\n\noptions:\n  -h, --help   show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "ssh",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook ssh [-h] ACTION ...\n\nAuthorize or revoke a public key for guest shell access.\n\npositional arguments:\n  ACTION\n    authorize  Authorize one guest shell key on a stopped VM.\n    revoke     Revoke one guest shell key on a stopped VM.\n\noptions:\n  -h, --help   show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "ssh"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook ssh [-h] ACTION ...\nvmnook ssh: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "ssh",
+      "authorize",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook ssh authorize [-h] --key KEY NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --key KEY   Path to one Ed25519 public key on the host.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "ssh",
+      "authorize",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook ssh authorize [-h] --key KEY NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --key KEY   Path to one Ed25519 public key on the host.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "ssh",
+      "authorize",
+      "sample",
+      "--key",
+      "/tmp/public-key"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "ssh",
+      "authorize",
+      "sample",
+      "--key",
+      "/tmp/public-key",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "ssh",
+      "revoke",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook ssh revoke [-h] --key KEY NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --key KEY   Path to one Ed25519 public key on the host.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "ssh",
+      "revoke",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook ssh revoke [-h] --key KEY NAME\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n  --key KEY   Path to one Ed25519 public key on the host.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "ssh",
+      "revoke",
+      "sample",
+      "--key",
+      "/tmp/public-key"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "ssh",
+      "revoke",
+      "sample",
+      "--key",
+      "/tmp/public-key",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "console",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook console [-h] NAME\n\nAttach to the local serial console of a running VM.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "console",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook console [-h] NAME\n\nAttach to the local serial console of a running VM.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "console",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "console",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "gateway",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook gateway [-h] ACTION ...\n\nSet up browser access for a VM.\n\npositional arguments:\n  ACTION\n    setup     Configure and enable the VM's HTTPS Gateway.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "gateway",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook gateway [-h] ACTION ...\n\nSet up browser access for a VM.\n\npositional arguments:\n  ACTION\n    setup     Configure and enable the VM's HTTPS Gateway.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "gateway"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook gateway [-h] ACTION ...\nvmnook gateway: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "gateway",
+      "setup",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --user USER           Gateway account name.\n  --port PORT           HTTPS port on the host's LAN address.\n  --origin ORIGIN       Full HTTPS origin with an explicit port.\n  --listen LISTEN       Select a local IPv4 bind address.\n  --certificate CERTIFICATE\n                        Use a preissued TLS certificate with --key.\n  --key KEY             Use a preissued TLS private key with --certificate.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "gateway",
+      "setup",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --user USER           Gateway account name.\n  --port PORT           HTTPS port on the host's LAN address.\n  --origin ORIGIN       Full HTTPS origin with an explicit port.\n  --listen LISTEN       Select a local IPv4 bind address.\n  --certificate CERTIFICATE\n                        Use a preissued TLS certificate with --key.\n  --key KEY             Use a preissued TLS private key with --certificate.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "gateway",
+      "setup",
+      "sample",
+      "--user",
+      "sample",
+      "--port",
+      "8443"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "gateway",
+      "setup",
+      "sample",
+      "--user",
+      "sample",
+      "--port",
+      "8443",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "access",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access [-h] ACTION ...\n\nList, grant, revoke, or reset Gateway access.\n\npositional arguments:\n  ACTION\n    list            List Gateway accounts and their VM assignments.\n    grant           Create a Gateway account for one stopped VM.\n    revoke          Remove a Gateway account and revoke its browser access.\n    reset-password  Set a new Gateway password and require the account to sign\n                    in again.\n    check           Check Gateway configs, account assignments and VM\n                    enrollment.\n\noptions:\n  -h, --help        show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access [-h] ACTION ...\n\nList, grant, revoke, or reset Gateway access.\n\npositional arguments:\n  ACTION\n    list            List Gateway accounts and their VM assignments.\n    grant           Create a Gateway account for one stopped VM.\n    revoke          Remove a Gateway account and revoke its browser access.\n    reset-password  Set a new Gateway password and require the account to sign\n                    in again.\n    check           Check Gateway configs, account assignments and VM\n                    enrollment.\n\noptions:\n  -h, --help        show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook access [-h] ACTION ...\nvmnook access: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "access",
+      "list",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access list [-h] [--vm NAME]\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   Show accounts for one VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "list",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access list [-h] [--vm NAME]\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   Show accounts for one VM.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "list"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "access",
+      "list",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "access",
+      "grant",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access grant [-h] --vm NAME USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   VM to grant access to.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "grant",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access grant [-h] --vm NAME USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   VM to grant access to.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "grant",
+      "sample",
+      "--vm",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "access",
+      "grant",
+      "sample",
+      "--vm",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "access",
+      "revoke",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access revoke [-h] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "revoke",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access revoke [-h] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "revoke",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "access",
+      "revoke",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "access",
+      "reset-password",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access reset-password [-h] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "reset-password",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access reset-password [-h] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "reset-password",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "access",
+      "reset-password",
+      "sample",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "access",
+      "check",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access check [-h]\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "check",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook access check [-h]\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "access",
+      "check"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "access",
+      "check",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "model",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook model [-h] ACTION ...\n\nConfigure the Harness provider and default model.\n\npositional arguments:\n  ACTION\n    policy    Show the host proxy model policy.\n    set       Select a provider and model for Harness web.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "model",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook model [-h] ACTION ...\n\nConfigure the Harness provider and default model.\n\npositional arguments:\n  ACTION\n    policy    Show the host proxy model policy.\n    set       Select a provider and model for Harness web.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "model"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook model [-h] ACTION ...\nvmnook model: error: the following arguments are required: ACTION\n"
+  },
+  {
+    "argv": [
+      "model",
+      "policy",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook model policy [-h] [--vm NAME] [--json]\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   Show models allowed for this VM.\n  --json      Machine-readable output.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "model",
+      "policy",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook model policy [-h] [--vm NAME] [--json]\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   Show models allowed for this VM.\n  --json      Machine-readable output.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "model",
+      "policy"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "model",
+      "policy",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "model",
+      "set",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook model set [-h] --provider {opencode-go,deepseek} [--model MODEL]\n                        [--allow-ip IPV4] [--replace-key]\n                        NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --provider {opencode-go,deepseek}\n  --model MODEL         Model ID. Defaults to the provider preset.\n  --allow-ip IPV4       Approve a provider IPv4 address for TCP/443 and pin it\n                        in the guest. Repeat for multiple addresses.\n  --replace-key         Replace an existing provider key and bump the policy\n                        epoch.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "model",
+      "set",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook model set [-h] --provider {opencode-go,deepseek} [--model MODEL]\n                        [--allow-ip IPV4] [--replace-key]\n                        NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --provider {opencode-go,deepseek}\n  --model MODEL         Model ID. Defaults to the provider preset.\n  --allow-ip IPV4       Approve a provider IPv4 address for TCP/443 and pin it\n                        in the guest. Repeat for multiple addresses.\n  --replace-key         Replace an existing provider key and bump the policy\n                        epoch.\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "model",
+      "set",
+      "sample",
+      "--provider",
+      "deepseek"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "model",
+      "set",
+      "sample",
+      "--provider",
+      "deepseek",
+      "--bad-extra"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "0",
+      "--json"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "63",
+      "--json"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "64"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook slot status [-h] [--all] [--json] [SLOT]\nvmnook slot status: error: argument SLOT: invalid choice: '64' (choose from 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63)\n"
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "1_0"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "sample",
+      "--name",
+      "named",
+      "--to",
+      "/tmp/sample",
+      "--from",
+      "/tmp/store"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "sample",
+      "gen",
+      "--name",
+      "named",
+      "--to",
+      "/tmp/sample",
+      "--from",
+      "/tmp/store"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: backup restore requires exactly one of GENERATION or --name LABEL\n"
+  },
+  {
+    "argv": [
+      "backup",
+      "restore",
+      "sample",
+      "--to",
+      "/tmp/sample",
+      "--from",
+      "/tmp/store"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: backup restore requires exactly one of GENERATION or --name LABEL\n"
+  },
+  {
+    "argv": [
+      "gateway",
+      "setup",
+      "sample",
+      "--user",
+      "sample",
+      "--port",
+      "8443",
+      "--origin",
+      "https://example.test:8443"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\nvmnook gateway setup: error: argument --origin: not allowed with argument --port\n"
+  },
+  {
+    "argv": [
+      "model",
+      "set",
+      "--allow-ip",
+      "192.0.2.1",
+      "sample",
+      "--provider",
+      "deepseek",
+      "--allow-ip",
+      "192.0.2.2"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "sample",
+      "--after",
+      "0"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook idle set [-h] --after DURATION NAME\nvmnook idle set: error: argument --after: Use a positive duration such as 180s, 3m or 1h\n"
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "sample",
+      "--after",
+      "01s"
+    ],
+    "root": false,
+    "code": 2,
+    "stdout": "",
+    "stderr": "usage: vmnook idle set [-h] --after DURATION NAME\nvmnook idle set: error: argument --after: Use a positive duration such as 180s, 3m or 1h\n"
+  },
+  {
+    "argv": [
+      "idle",
+      "set",
+      "sample",
+      "--after",
+      "18446744073709551616h"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "list",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "[]\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status"
+    ],
+    "root": true,
+    "code": 1,
+    "stdout": "",
+    "stderr": "[Errno 2] No such file or directory: '/srv/ssd/vms'\n"
+  },
+  {
+    "argv": [
+      "status",
+      "missing",
+      "--json"
+    ],
+    "root": true,
+    "code": 3,
+    "stdout": "",
+    "stderr": "Unknown VM: missing\n"
+  }
+]

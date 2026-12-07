@@ -1,0 +1,65 @@
+{
+  "listen": "127.0.0.1:18080",
+  "log": "/var/log/vmnook-model-proxy/requests.jsonl",
+  "timeouts": {
+    "connect": 10,
+    "total": 600
+  },
+  "budget": {
+    "monthly_usd": 100.0,
+    "warn_at": 0.8,
+    "timezone": "UTC",
+    "state": "/var/log/vmnook-model-proxy/budget.json",
+    "event_log": "/var/log/vmnook-model-proxy/budget-events.jsonl",
+    "max_input_tokens": 200000,
+    "max_output_tokens": 400000,
+    "prices": {
+      "deepseek-v4.1-flash": {
+        "input": 0.15,
+        "output": 0.6
+      },
+      "deepseek-v4-pro": {
+        "input": 0.66,
+        "output": 1.98
+      }
+    }
+  },
+  "models": {
+    "default": "deepseek-v4.1-flash",
+    "allow": {
+      "deepseek-v4.1-flash": ["*"],
+      "deepseek-v4-pro": ["alice"]
+    }
+  },
+  "vms": {
+    "alice": {
+      "token_sha256": "REPLACE_WITH_SHA256_OF_VM_TOKEN",
+      "source_ip": "172.16.0.21"
+    }
+  },
+  "routes": {
+    "go": {
+      "path": "/go/v1/chat/completions",
+      "method": "POST",
+      "auth": "bearer",
+      "upstream": "http://127.0.0.1:19000/upstream/go/v1/chat/completions",
+      "forward": [
+        "Content-Type",
+        "Accept"
+      ],
+      "headers": {
+        "Authorization": "Bearer synthetic-upstream-credential"
+      }
+    },
+    "ds": {
+      "path": "/ds/v1/messages",
+      "method": "POST",
+      "auth": "x-api-key",
+      "upstream": "http://127.0.0.1:19000/upstream/ds/v1/messages",
+      "headers": {
+        "x-api-key": "synthetic-upstream-credential",
+        "anthropic-version": "2023-06-01"
+      }
+    }
+  }
+}

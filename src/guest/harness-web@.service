@@ -1,0 +1,17 @@
+[Unit]
+Description=DeepSeek Harness Web for %i
+After=network.target
+
+[Service]
+Type=exec
+User=%i
+WorkingDirectory=/home/%i
+RuntimeDirectory=harness-web-%i
+RuntimeDirectoryMode=0700
+Delegate=no
+ExecStart=/usr/local/bin/vmnook guest start-harness-web
+ExecStartPost=+/usr/local/bin/vmnook guest record-harness-pid %n
+ExecStopPost=+/bin/rm -f /run/%n.pid
+
+[Install]
+WantedBy=multi-user.target

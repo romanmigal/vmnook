@@ -1,0 +1,40 @@
+# VMNook audit
+
+Audit records describe host actions and access decisions. They omit secrets, request payloads and shared-file contents. Harness session history and [model-proxy usage metadata](model-proxy.md#metadata-schema) have separate storage.
+
+## Read the audit
+
+```bash
+sudo vmnook audit log --vm demo --since 24h
+```
+
+The CLI reads the host journal's `vmnook` tag and structured audit lines from `harness-gateway@<vm>.service`. It filters by VM and recognizes supported legacy Gateway outcomes. Firecracker and guest console output are outside this trust boundary.
+
+## 3. Event catalog
+
+| Event | When it is recorded |
+| --- | --- |
+| `auth.signed_in`, `auth.signed_out`, `auth.refused` | Gateway login, logout or refusal. |
+| `auth.invalid_session`, `access.denied`, `gateway.restricted_stream` | Expired or invalid session, refused request or restricted stream. |
+| `lifecycle.start`, `lifecycle.stop`, `lifecycle.idle_changed` | Boot or resume, stop or suspend, snapshot retirement, or idle policy change. |
+| `lifecycle.provision`, `lifecycle.enroll`, `lifecycle.destroy` | Provision, enroll or invalidate enrollment, or delete a VM. |
+| `lifecycle.request_acknowledged`, `lifecycle.probe_unknown` | Operator acknowledges uncertain delivery, or consecutive activity probes report unknown. |
+| `lifecycle.restore` | Restore a backup disk in place or to scratch. |
+| `backup.generation_changed` | Create, copy, pin or unpin a backup generation. The stop hook uses actor `system` and mode `stop-post`. |
+| `policy.state_changed`, `policy.egress_changed`, `policy.user_store_changed` | Policy version change, model egress approval, or Gateway grant, revocation or password reset. |
+| `network.slot_changed`, `ssh.key_changed`, `key.changed` | Slot assignment, release or reconciliation, owner SSH key change, or model key installation or replacement. |
+| `template.capture`, `versions.recorded` | Capture a template or record the versions in use. |
+
+A record is one JSON object with `schema`, UTC `timestamp`, `event`, `actor`, `environment`, `source`, `outcome`, `reason` and `detail`. The actor is a principal, `operator` or `system`. The environment is the VM or `host`. The source is the peer address when available. Details identify actions, modes and generation IDs. Slot-limit refusals log a holder count. Invalid-session events are rate-limited per source and principal. Full software updates and controller-key replacement have no dedicated event.
+
+## 5. Retention and storage
+
+Enable persistent journald and size it for the 90-day retention target. Journal size limits can rotate records earlier. The CLI queries the local journal, even when forwarding is configured.
+
+The optional rsyslog installer forwards new Gateway audit lines, lifecycle service messages and the host `vmnook` tag to a private collector over TCP/514. Configure source allowlisting and retention on the collector. With rsyslog installed, run the installer using your collector address.
+
+```bash
+sudo vmnook host install-harness-audit-rsyslog logs.example.net
+```
+
+The installer skips existing journal entries on first setup. Forwarding is plaintext and asynchronous. Its disk-assisted queue is capped at 256 MiB and drops new messages when full. Check collector delivery and queue health separately from command success.

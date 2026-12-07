@@ -1,0 +1,17 @@
+# Managed by install-vmnook-entry.py
+[Unit]
+Description=VM lifecycle watcher
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/srv/ssd
+ConditionPathIsMountPoint=/srv/ssd
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/vm-lifecycle.py --config /etc/vm-lifecycle.json watch
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

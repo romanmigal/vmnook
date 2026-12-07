@@ -1,0 +1,18 @@
+[Unit]
+Description=DeepSeek Harness Web for %i
+After=network.target
+
+[Service]
+Type=exec
+User=%i
+WorkingDirectory=/home/%i
+RuntimeDirectory=harness-web-%i
+RuntimeDirectoryMode=0700
+Delegate=no
+ExecStart=/usr/local/bin/start-harness-web
+# The minimal guest has no system bus. Publish MainPID where the probe can read it.
+ExecStartPost=+/bin/sh -ec 'umask 022; /usr/bin/systemctl show --property=MainPID --value %n > /run/%n.pid'
+ExecStopPost=+/bin/rm -f /run/%n.pid
+
+[Install]
+WantedBy=multi-user.target

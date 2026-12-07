@@ -1,0 +1,35 @@
+# --- secrets: values stay with the owner only ---
+.env
+
+# --- excluded by the owner's decision on November 25, 2026 ---
+.obsidian/
+
+# --- large built artifacts: reproduced by scripts, verified against SHA256SUMS ---
+artifacts/**/*.gz
+artifacts/**/vmlinux
+artifacts/firecracker-gicv2/*-aarch64
+
+# --- system junk ---
+.DS_Store
+__pycache__/
+*.pyc
+
+# --- local description of this installation: real names, addresses and paths ---
+docs/local-environment.md
+
+# --- sprint scope and results kept by the coordinator, local only ---
+docs/sprints.local.md
+docs/sprint-roadmap.local.md
+docs/vmnook-plan.local/
+
+# --- the list of forbidden terms is the installation itself, never tracked ---
+forbidden-strings.txt
+# --- coordinator handoff, local only ---
+docs/handoff.local.md
+
+# --- working notes for future VMNook CLI changes ---
+docs/vmnook-cli-design.local.md
+docs/archive.local/
+
+# Rust build output
+/target/

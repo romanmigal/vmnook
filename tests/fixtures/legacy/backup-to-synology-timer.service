@@ -1,0 +1,10 @@
+[Unit]
+Description=Timer-triggered weekly copy of VM backups to NAS
+RequiresMountsFor=/mnt/synology-backup
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/default/backup-to-synology
+# A standalone $BACKUP_VMS is split into arguments by systemd; ${BACKUP_VMS} is not.
+ExecStart=/usr/local/libexec/backup-to-synology.sh --store /srv/ssd/backups --dest /mnt/synology-backup --keep 5 --origin timer $BACKUP_VMS

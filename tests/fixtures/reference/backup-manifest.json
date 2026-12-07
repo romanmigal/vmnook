@@ -1,0 +1,36 @@
+{
+  "chunk_size": 16777216,
+  "chunks": [
+    "e32102d56f0febf966cc2efbcaec193f8507a45b41682de4aebeb27f4809bf8b"
+  ],
+  "metadata": {
+    "systemd/firecracker-network-sample.service": {
+      "mode": 420,
+      "sha256": "cd2cb964d266e1f1ebe17dca10ce387806731a16037e7b0186b24157b4c63e24"
+    },
+    "systemd/firecracker-sample.service": {
+      "mode": 420,
+      "sha256": "cd2cb964d266e1f1ebe17dca10ce387806731a16037e7b0186b24157b4c63e24"
+    },
+    "vm/.lifecycle/registry.json": {
+      "mode": 384,
+      "sha256": "f75bc23ebd12fb4ee982ae17addd7517b593b0e0091e7cc65148b89c9835d66d"
+    },
+    "vm/firecracker.json": {
+      "mode": 420,
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "vm/network.sh": {
+      "mode": 420,
+      "sha256": "275239824e00e61b0a220e61a41791c7e9b4bd726f8b0c27077a338f8131c9dc"
+    },
+    "vm/vm.json": {
+      "mode": 420,
+      "sha256": "33f5ca06213fa6f23d0d45ae4076e1a4e41603f2d2948ce304ed6c45aa13c98d"
+    }
+  },
+  "name": "sample-backup",
+  "pin": true,
+  "schema": 2,
+  "size": 19
+}

@@ -1,0 +1,157 @@
+[
+  {
+    "argv": [
+      "list",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "[{\"name\": \"blocked\", \"class\": \"service\", \"network_slot\": 63, \"phase\": \"saving\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": \"uncertain\"}, {\"name\": \"legacy\", \"class\": null, \"network_slot\": 0, \"phase\": \"inactive\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": null}, {\"name\": \"legacy-old\", \"class\": null, \"network_slot\": 100, \"phase\": \"inactive\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": null}, {\"name\": \"pending\", \"class\": \"member\", \"network_slot\": null, \"phase\": \"stopped\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"pending\", \"reason\": \"interrupted\", \"step\": \"guest\"}, \"queued\": 0, \"request\": null}]\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "list"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "VM          CLASS    SLOT  STATE     POWER     ENROLLED  QUEUED  WORK\nblocked     service  63    saving    inactive  no        0       uncertain\nlegacy      \u2014        0     inactive  inactive  no        \u2014       \u2014\nlegacy-old  \u2014        100   inactive  inactive  no        \u2014       \u2014\npending     member   \u2014     stopped   inactive  no        0       \u2014\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "SLOT  STATE     VM\n0     assigned  legacy\n63    blocked   blocked\n\nFree slots: 1\u201362\n\nSlot 63 blocked during release. export failed\n  Retry with sudo vmnook slot reconcile 63\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "--all",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "[{\"slot\": 0, \"vm\": \"legacy\", \"state\": \"assigned\"}, {\"slot\": 1, \"state\": \"free\"}, {\"slot\": 2, \"state\": \"free\"}, {\"slot\": 3, \"state\": \"free\"}, {\"slot\": 4, \"state\": \"free\"}, {\"slot\": 5, \"state\": \"free\"}, {\"slot\": 6, \"state\": \"free\"}, {\"slot\": 7, \"state\": \"free\"}, {\"slot\": 8, \"state\": \"free\"}, {\"slot\": 9, \"state\": \"free\"}, {\"slot\": 10, \"state\": \"free\"}, {\"slot\": 11, \"state\": \"free\"}, {\"slot\": 12, \"state\": \"free\"}, {\"slot\": 13, \"state\": \"free\"}, {\"slot\": 14, \"state\": \"free\"}, {\"slot\": 15, \"state\": \"free\"}, {\"slot\": 16, \"state\": \"free\"}, {\"slot\": 17, \"state\": \"free\"}, {\"slot\": 18, \"state\": \"free\"}, {\"slot\": 19, \"state\": \"free\"}, {\"slot\": 20, \"state\": \"free\"}, {\"slot\": 21, \"state\": \"free\"}, {\"slot\": 22, \"state\": \"free\"}, {\"slot\": 23, \"state\": \"free\"}, {\"slot\": 24, \"state\": \"free\"}, {\"slot\": 25, \"state\": \"free\"}, {\"slot\": 26, \"state\": \"free\"}, {\"slot\": 27, \"state\": \"free\"}, {\"slot\": 28, \"state\": \"free\"}, {\"slot\": 29, \"state\": \"free\"}, {\"slot\": 30, \"state\": \"free\"}, {\"slot\": 31, \"state\": \"free\"}, {\"slot\": 32, \"state\": \"free\"}, {\"slot\": 33, \"state\": \"free\"}, {\"slot\": 34, \"state\": \"free\"}, {\"slot\": 35, \"state\": \"free\"}, {\"slot\": 36, \"state\": \"free\"}, {\"slot\": 37, \"state\": \"free\"}, {\"slot\": 38, \"state\": \"free\"}, {\"slot\": 39, \"state\": \"free\"}, {\"slot\": 40, \"state\": \"free\"}, {\"slot\": 41, \"state\": \"free\"}, {\"slot\": 42, \"state\": \"free\"}, {\"slot\": 43, \"state\": \"free\"}, {\"slot\": 44, \"state\": \"free\"}, {\"slot\": 45, \"state\": \"free\"}, {\"slot\": 46, \"state\": \"free\"}, {\"slot\": 47, \"state\": \"free\"}, {\"slot\": 48, \"state\": \"free\"}, {\"slot\": 49, \"state\": \"free\"}, {\"slot\": 50, \"state\": \"free\"}, {\"slot\": 51, \"state\": \"free\"}, {\"slot\": 52, \"state\": \"free\"}, {\"slot\": 53, \"state\": \"free\"}, {\"slot\": 54, \"state\": \"free\"}, {\"slot\": 55, \"state\": \"free\"}, {\"slot\": 56, \"state\": \"free\"}, {\"slot\": 57, \"state\": \"free\"}, {\"slot\": 58, \"state\": \"free\"}, {\"slot\": 59, \"state\": \"free\"}, {\"slot\": 60, \"state\": \"free\"}, {\"slot\": 61, \"state\": \"free\"}, {\"slot\": 62, \"state\": \"free\"}, {\"slot\": 63, \"vm\": \"blocked\", \"state\": \"blocked\", \"action\": \"release\", \"reason\": \"export failed\"}]\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "0",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "[{\"slot\": 0, \"vm\": \"legacy\", \"state\": \"assigned\"}]\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "slot",
+      "status",
+      "63",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "[{\"slot\": 63, \"vm\": \"blocked\", \"state\": \"blocked\", \"action\": \"release\", \"reason\": \"export failed\"}]\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "health",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "[{\"name\": \"blocked\", \"phase\": \"saving\", \"health\": \"transitioning\", \"last_probe\": null, \"probe_age_seconds\": null}, {\"name\": \"pending\", \"phase\": \"stopped\", \"health\": \"inactive\", \"last_probe\": null, \"probe_age_seconds\": null}]\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "status",
+      "pending",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "{\"name\": \"pending\", \"class\": \"member\", \"network_slot\": null, \"disk\": \"/srv/ssd/vms/pending/rootfs.ext4\", \"phase\": \"stopped\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"pending\", \"reason\": \"interrupted\", \"step\": \"guest\"}, \"queued\": 0, \"request\": null, \"last_probe\": null, \"probe_age_seconds\": null, \"health\": \"inactive\", \"guest_ip\": null, \"gateway_url\": null, \"model\": null}\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "status",
+      "blocked"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "blocked \u00b7 service\n\nState          saving\nSnapshot       \u2014\nPower          inactive\nNetwork slot   63\nSlot state     blocked\nGuest IP       \u2014\nGateway URL    \u2014\nModel          \u2014\nEnrolled       no\nHealth         transitioning\nLast probe     \u2014\nQueued work    0\nRequest        uncertain\nDisk           /srv/ssd/vms/blocked/rootfs.ext4\n\nSlot 63 blocked during release. export failed\n  Retry with sudo vmnook slot reconcile 63\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "health",
+      "--nfs",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "{\"checks\": [{\"check\": \"storage-mount\", \"ok\": true, \"detail\": \"/srv/ssd is mounted\"}, {\"check\": \"nfs-service\", \"ok\": true, \"detail\": \"nfs-kernel-server is active\"}, {\"check\": \"nfs-port\", \"ok\": true, \"detail\": \"TCP 2049 is listening\"}, {\"check\": \"nfs-exports\", \"ok\": true, \"detail\": \"0 expected exports match\"}], \"ok\": true}\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "versions",
+      "pending",
+      "--preflight",
+      "--json"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "{\n  \"firecracker\": {\n    \"reason\": \"firecracker binary not on PATH\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"harness\": {\n    \"reason\": \"Harness package.json not found\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"kernel\": {\n    \"reason\": \"no kernel version in template versions.txt\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"name\": \"pending\",\n  \"os\": {\n    \"reason\": \"no /etc/os-release in the disk\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"preflight\": {\n    \"backup\": {\n      \"reason\": \"no backup directory\",\n      \"state\": \"missing\"\n    },\n    \"ready\": false,\n    \"restore\": \"blocked: no restorable backup generation\",\n    \"resume\": \"no active snapshot\",\n    \"snapshot_present\": false\n  },\n  \"recorded\": null,\n  \"snapshot\": null,\n  \"state\": \"stopped\",\n  \"template\": null\n}\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "versions",
+      "pending",
+      "--preflight"
+    ],
+    "root": true,
+    "code": 1,
+    "stdout": "pending: stopped\n  os: unknown (unknown)\n    no /etc/os-release in the disk\n  kernel: unknown (unknown)\n    no kernel version in template versions.txt\n  harness: unknown (unknown)\n    Harness package.json not found\n  firecracker: unknown (unknown)\n    firecracker binary not on PATH\n  recorded: unknown (no .lifecycle/versions.json)\n  backup: missing (no backup directory)\n  snapshot: none\n  resume: no active snapshot\n  restore: blocked: no restorable backup generation\n  preflight: blocked\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "policy",
+      "check",
+      "pending"
+    ],
+    "root": true,
+    "code": 3,
+    "stdout": "",
+    "stderr": "pending: policy is not initialized; run sudo vmnook policy init pending\n"
+  },
+  {
+    "argv": [
+      "audit",
+      "log",
+      "--vm",
+      "pending",
+      "--since",
+      "2h"
+    ],
+    "root": true,
+    "code": 0,
+    "stdout": "No audit events for pending since 2h.\n",
+    "stderr": ""
+  }
+]

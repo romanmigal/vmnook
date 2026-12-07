@@ -1,0 +1,17 @@
+# Managed by vmnook host install-vmnook-entry
+[Unit]
+Description=VM lifecycle watcher
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=@SSD@
+ConditionPathIsMountPoint=@SSD@
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vmnook host vm-lifecycle --config @CONFIG@ watch
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

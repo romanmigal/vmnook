@@ -1,0 +1,12 @@
+[Unit]
+Description=Default route for the assigned Firecracker subnet
+Requires=fcnet.service
+After=fcnet.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vmnook guest guest-default-route
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
