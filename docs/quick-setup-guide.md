@@ -43,7 +43,7 @@ Use `df -h` on the chosen data filesystem and on `/usr/local/lib` to check the a
 
 ## 1. Install
 
-The command below requires the first [published binary release](https://github.com/romanmigal/vmnook/releases), which is pending. Run it from the host or an interactive SSH session. If `curl` is missing, run `sudo apt-get update && sudo apt-get install -y curl ca-certificates` first. Omit `sudo` in a root shell.
+Run the command below from the host or an interactive SSH session. It downloads the installer from the [latest published release](https://github.com/romanmigal/vmnook/releases/latest). If `curl` is missing, run `sudo apt-get update && sudo apt-get install -y curl ca-certificates` first. Omit `sudo` in a root shell.
 
 ```sh
 curl -fsSL https://github.com/romanmigal/vmnook/releases/latest/download/install.sh -o vmnook-install.sh && sh ./vmnook-install.sh
