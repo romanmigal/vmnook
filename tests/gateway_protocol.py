@@ -47,6 +47,7 @@ def accept(key):
 def check_gateway(root, public, vm, password):
     deliveries = []
     simultaneous_assets = threading.Barrier(2, timeout=3)
+    created_sessions = root / "tmp/rpc-created-sessions"
 
     class Upstream(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -65,6 +66,9 @@ def check_gateway(root, public, vm, password):
 
         def do_POST(self):
             deliveries.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            if self.path == "/api/session/list" and created_sessions.exists():
+                self.reply(json.dumps({"sessions": created_sessions.read_text().splitlines()}).encode())
+                return
             self.reply(b'{"passive":true}')
 
         def do_GET(self):
@@ -201,8 +205,28 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         assert first.result()[2] == second.result()[2] == b"asset"
                     assert request("POST", "/api/session/list", rpc("session/list"), common)[2] == b'{"passive":true}'
                     assert request("POST", "/api/terminal/create", rpc("terminal/create"), common)[0] == 403
+                    not_sent = root / "tmp/rpc-not-sent"
+                    not_sent.touch()
+                    status, _, text = request("POST", "/api/session/prompt", rpc("session/prompt"), common)
+                    assert status == 503 and b"The request was not sent" in text, (status, text)
+                    not_sent.unlink()
                     assert request("POST", "/api/session/prompt", rpc("session/prompt"), common)[2] == b'{"fixture":true}'
                     assert request("POST", "/api/session/prompt?extra=1", rpc("session/prompt"), common)[0] == 403
+                    drop_reply = root / "tmp/rpc-drop-create-reply"
+                    create_session = rpc("session/create")
+                    drop_reply.touch()
+                    try:
+                        status, _, text = request("POST", "/api/session/create", create_session, common)
+                        assert status == 502 and b"could not confirm" in text, (status, text)
+                    finally:
+                        drop_reply.unlink()
+                    host_status = subprocess.check_output([*public, "status", vm, "--json"])
+                    assert json.loads(host_status)["request"] == "uncertain", host_status
+                    status, _, listing = request("POST", "/api/session/list", rpc("session/list"), common)
+                    assert status == 200 and json.loads(listing) == {"sessions": ["fixture-created-session"]}
+                    status, _, text = request("POST", "/api/session/create", create_session, common)
+                    assert status == 409 and b"earlier request" in text, (status, text)
+                    assert created_sessions.read_text().splitlines() == ["fixture-created-session"]
 
                     with tls.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5),
                                          server_hostname="localhost") as ws, ws.makefile("rb") as stream:
@@ -242,7 +266,7 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     last_token = headers["set-cookie"].split(";", 1)[0]
                 with server():
                     assert request(path="/assets/example.js", headers={"Cookie":last_token})[0] == 401
-                assert [path for path, _ in deliveries] == ["/api/session/list", "ws"], deliveries
+                assert [path for path, _ in deliveries] == ["/api/session/list", "/api/session/list", "ws"], deliveries
             finally:
                 upstream.shutdown()
                 thread.join()

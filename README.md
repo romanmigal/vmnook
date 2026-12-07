@@ -25,7 +25,6 @@ Uninstall preserves VM data and recovery settings.
 
 - [LAN Gateway](docs/lan-gateway.md) — browser accounts, HTTPS and allowed operations.
 - [Permissions](docs/permissions.md) — what each VM class can access.
-- [OpenCode Go](docs/opencode-go.md) — direct and host-managed provider access.
 - [Model proxy](docs/model-proxy.md) — provider credentials, budgets and usage reports.
 - [Audit](docs/audit.md) — host events, retention and forwarding.
 

@@ -366,7 +366,7 @@ fn prepare(
     fs::write(root.join("etc/machine-id"), [])?;
     fs::write(root.join("etc/hostname"), "localhost\n")?;
     fs::remove_file(&resolver)?;
-    fs::write(&resolver, "nameserver 1.1.1.1\n")?;
+    fs::write(&resolver, install::managed::GUEST_RESOLVER)?;
 
     println!("== 5/8 Agent runtime ==");
     fs::create_dir_all(root.join("usr/local/bin"))?;

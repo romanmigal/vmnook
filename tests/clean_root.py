@@ -398,6 +398,9 @@ fi""",
     result = subprocess.run(net, capture_output=True, text=True)
     assert result.returncode == 0 and result.stdout.startswith("Applied egress policy for netfixture (member):"), result
     commands = trace.read_text().splitlines()
+    dns_refusal = ("iptables -w 5 -A FC_netfixture_FWD -i tap13 -s 172.16.0.54/32 "
+                   "-p udp --dport 53 -j REJECT --reject-with icmp-port-unreachable")
+    assert commands.index(dns_refusal) < commands.index("iptables -w 5 -A FC_netfixture_FWD -j DROP"), commands
     assert commands.index("iptables -w 5 -t nat -A POSTROUTING -s 172.16.0.54/32 -o eth0 -j MASQUERADE") < next(
         index for index, command in enumerate(commands)
         if command.startswith("iptables -w 5 -C INPUT") and "guard" in command

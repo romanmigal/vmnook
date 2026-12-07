@@ -1,7 +1,9 @@
 use super::{Power, Vm};
 use crate::{
     cli::{Failure, Result},
-    enrollment, inspect, platform,
+    enrollment,
+    guest::access::RPC_NOT_SENT,
+    inspect, platform,
     platform::Host,
 };
 use serde_json::{Value, json};
@@ -15,6 +17,18 @@ const INSPECTION: &[&str] = &[
     "session/state",
     "terminal/list",
 ];
+
+pub(crate) enum SubmissionError {
+    Blocked,
+    NotSent,
+    Failed(Failure),
+}
+
+impl From<Failure> for SubmissionError {
+    fn from(error: Failure) -> Self {
+        Self::Failed(error)
+    }
+}
 
 fn unresolved(state: &Value) -> bool {
     matches!(
@@ -36,7 +50,18 @@ pub fn rpc(host: &Host, name: &str) -> Result<u8> {
     if !envelope["method"].is_string() {
         return Err(invalid());
     }
-    let reply = submit(host, name, &request, &envelope, "rpc", |_, _| Ok(()))?;
+    let reply =
+        submit(host, name, &request, &envelope, "rpc", |_, _| Ok(())).map_err(
+            |error| match error {
+                SubmissionError::Blocked => {
+                    Failure::failed(format!("{name}: earlier request has an uncertain outcome"))
+                }
+                SubmissionError::NotSent => {
+                    Failure::failed(format!("{name}: Harness is not ready"))
+                }
+                SubmissionError::Failed(error) => error,
+            },
+        )?;
     io::stdout().write_all(&reply)?;
     Ok(0)
 }
@@ -48,7 +73,7 @@ pub(super) fn submit(
     envelope: &Value,
     operation: &str,
     authorize: impl Fn(&Vm, bool) -> Result<()>,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, SubmissionError> {
     let vm = Vm::open(host, name)?;
     authorize(&vm, false)?;
     super::make_private(&vm.state)?;
@@ -86,17 +111,15 @@ pub(super) fn submit(
         }
         Ok(())
     };
-    let run = (|| {
+    let run = (|| -> std::result::Result<Vec<u8>, SubmissionError> {
         let _gate = platform::lifecycle_lock(&vm.state)?;
         dequeue()?;
         authorize(&vm, true)?;
         let package = crate::install::release::vm_start_lock(host)?;
         let state = vm.reconcile()?;
-        let inspecting = unresolved(&state);
-        if inspecting && (!INSPECTION.contains(&method) || state["phase"] != "running") {
-            return Err(Failure::failed(format!(
-                "{name}: earlier request has an uncertain outcome"
-            )));
+        let inspection = INSPECTION.contains(&method);
+        if unresolved(&state) && (!inspection || state["phase"] != "running") {
+            return Err(SubmissionError::Blocked);
         }
         if state["phase"] != "running" {
             let result = vm.start();
@@ -105,9 +128,7 @@ pub(super) fn submit(
             let deadline = Instant::now() + Duration::from_secs(120);
             while !vm.guest("ready", None, 25)?.status.success() {
                 if Instant::now() >= deadline {
-                    return Err(Failure::failed(format!(
-                        "{name}: Harness did not become ready"
-                    )));
+                    return Err(SubmissionError::NotSent);
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -116,11 +137,11 @@ pub(super) fn submit(
         authorize(&vm, true)?;
         let mut entry =
             json!({"pid":process,"method":method,"rpc_id":envelope["rpcId"],"status":"in-flight"});
-        if !inspecting {
+        if !inspection {
             vm.record(json!({"request":entry,"idle_since":null}))?;
         }
         let mut update = |status: &str, code: Option<u16>| -> Result<()> {
-            if !inspecting {
+            if !inspection {
                 entry["status"] = json!(status);
                 if let Some(code) = code {
                     entry["http_status"] = json!(code);
@@ -133,14 +154,26 @@ pub(super) fn submit(
             Ok(response) => response,
             Err(error) => {
                 update("uncertain", None)?;
-                return Err(error);
+                eprintln!("{name}: RPC {method:?} failed while running managed SSH");
+                return Err(error.into());
             }
         };
+        let transport = match response.stderr.as_slice() {
+            b"Harness access failed: TimeoutError\n" => "Harness HTTP timeout",
+            b"Harness access failed: ConnectionError\n" => "Harness HTTP connection failure",
+            _ => "no valid reply from managed SSH",
+        };
+        if response.status.code() == Some(i32::from(RPC_NOT_SENT)) {
+            update("rejected", None)?;
+            eprintln!("{name}: RPC {method:?} was not sent: {transport}");
+            return Err(SubmissionError::NotSent);
+        }
         if response.status.code() == Some(64) {
             update("rejected", None)?;
             return Err(Failure::failed(format!(
                 "{name}: request was rejected by the managed guest"
-            )));
+            ))
+            .into());
         }
         let text = response
             .stdout
@@ -165,22 +198,25 @@ pub(super) fn submit(
                 update("rejected", Some(code))?;
                 return Err(Failure::failed(format!(
                     "{name}: Harness rejected the request with HTTP {code}"
-                )));
+                ))
+                .into());
             }
             update("uncertain", Some(code))?;
+            eprintln!("{name}: RPC {method:?} received Harness HTTP {code}");
             return Err(Failure::failed(format!(
                 "{name}: Harness replied HTTP {code}; inspect the earlier request"
-            )));
+            ))
+            .into());
         }
         update("uncertain", None)?;
-        Err(Failure::failed(format!(
-            "{name}: RPC transport failed; inspect the earlier request"
-        )))
+        eprintln!("{name}: RPC {method:?} failed: {transport}");
+        Err(Failure::failed(format!("{name}: RPC transport failed")).into())
     })();
     let cleanup = dequeue();
     match (run, cleanup) {
         (Ok(data), Ok(())) => Ok(data),
-        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Err(error), _) => Err(error),
+        (_, Err(error)) => Err(error.into()),
     }
 }
 

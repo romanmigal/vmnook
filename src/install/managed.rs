@@ -15,6 +15,9 @@ use super::{guest_directory, install_guest_elf};
 
 const SHELL: &str = "/usr/local/bin/harness-lifecycle-access";
 const DROP_IN: &[u8] = b"[Service]\nProtectControlGroups=yes\nNoNewPrivileges=yes\nSystemCallFilter=~ptrace process_vm_readv process_vm_writev\nEnvironment=SHELL=/bin/bash\n";
+const LEGACY_GUEST_RESOLVER: &[u8] = b"nameserver 1.1.1.1\n";
+// Model endpoints use /etc/hosts. Loopback refuses other lookups without a host ICMP rate limit.
+pub(crate) const GUEST_RESOLVER: &[u8] = b"nameserver 127.0.0.1\n";
 
 pub fn command() -> Command {
     Command::new("install-managed-harness")
@@ -174,6 +177,20 @@ pub fn install(
         include_bytes!("../guest/harness-web@.service"),
         0o644,
     )?;
+    let resolver = etc.join("resolv.conf");
+    match resolver.symlink_metadata() {
+        Ok(info) if info.is_file() && info.len() == LEGACY_GUEST_RESOLVER.len() as u64 => {
+            let file = platform::open_owned(&resolver, 0o022, true)?;
+            if platform::read_bounded(file, LEGACY_GUEST_RESOLVER.len() as u64)?
+                == LEGACY_GUEST_RESOLVER
+            {
+                platform::write_atomic(&resolver, GUEST_RESOLVER, 0o644)?;
+            }
+        }
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
     if next != input {
         platform::write_atomic(&passwd, next.as_bytes(), mode)?;
     }

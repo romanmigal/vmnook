@@ -98,6 +98,7 @@ with tempfile.TemporaryDirectory() as temporary:
     (root / "guest/dev").mkdir(parents=True)
     os.mknod(root / "guest/dev/null", stat.S_IFCHR | 0o666, os.makedev(1, 3))
     put(root, "guest/etc/hosts", b"127.0.0.1 localhost\n")
+    put(root, "guest/etc/resolv.conf", b"nameserver 1.1.1.1\n")
     put(root, "guest/etc/fstab", b"")
     put(root, "guest/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
     put(root, "guest/opt/harness/bin/dsh", b"", 0o755)
@@ -248,8 +249,17 @@ probe) if test -f /tmp/unknown-probe; then exit 2; fi
 flush) exit 0 ;;
 web-cookie) printf 'guest-fixture=trusted\n' ;;
 web-tunnel) exec /bin/busybox nc 127.0.0.1 "$(/bin/busybox cat /tmp/gateway-upstream-port)" ;;
-rpc|web-rpc) /bin/busybox cat >> /tmp/rpc-deliveries
+rpc|web-rpc) if test -f /tmp/rpc-not-sent; then
+       printf 'Harness access failed: TimeoutError\\n' >&2
+       exit 69
+     fi
+     /bin/busybox cat >> /tmp/rpc-deliveries
      printf '\\n' >> /tmp/rpc-deliveries
+     if test -f /tmp/rpc-drop-create-reply; then
+       printf 'fixture-created-session\\n' >> /tmp/rpc-created-sessions
+       printf 'Harness access failed: CalledProcessError\\n' >&2
+       exit 2
+     fi
      if test -f /tmp/uncertain-rpc; then printf '{}\\n503\\n'; else printf '{"fixture":true}\\n200\\n'; fi ;;
 *) exit 7 ;;
 esac""",
@@ -414,6 +424,7 @@ esac""",
     assert json.loads(record.read_text())["inputs"]["helper_version"] == 2
     assert (root / "etc/vm-lifecycle/known_hosts").read_bytes() == b"vmnook-detached " + host_key
     guest = next((root / "tmp").glob("enrolled-*"))
+    assert (guest / "etc/resolv.conf").read_bytes() == b"nameserver 127.0.0.1\n"
     assert b":/usr/local/bin/harness-lifecycle-access\n" in (guest / "etc/passwd").read_bytes()
     assert (guest / "usr/local/bin/harness-lifecycle-access").read_bytes() == release.read_bytes()
     binary = guest / "usr/local/bin/vmnook"
@@ -739,6 +750,11 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 os.close(master)
                 os.close(slave)
             assert result.returncode == 0 and "acknowledged" in result.stdout, result
+            transport_failure.touch()
+            result = rpc("session/list")
+            assert result.returncode == 1 and "Harness replied HTTP 503" in result.stderr, result
+            assert json.loads(registry.read_text())["request"]["status"] == "acknowledged"
+            transport_failure.unlink()
 
             unit_active.unlink()
             state = json.loads(registry.read_text())
@@ -805,8 +821,12 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert json.loads(registry.read_text())["phase"] == "stopped"
 
             check_gateway(root, public, assigned, password)
-            assert [json.loads(line)["method"] for line in (root / "tmp/rpc-deliveries").read_text().splitlines()].count(
-                "session/prompt") == 1
+            delivery_log = root / "tmp/rpc-deliveries"
+            before_acknowledgement = delivery_log.read_bytes()
+            methods = [json.loads(line)["method"] for line in before_acknowledgement.splitlines()]
+            assert methods.count("session/prompt") == 1 and methods.count("session/create") == 1, methods
+            assert run("host", "vm-lifecycle", "acknowledge", assigned).returncode == 0
+            assert delivery_log.read_bytes() == before_acknowledgement
             assert run("stop", assigned).returncode == 0
         finally:
             server.shutdown()

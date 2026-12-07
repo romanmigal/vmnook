@@ -814,11 +814,19 @@ async fn rpc(
     .await
     .map_err(|_| Error::Backend)?;
     gateway.authenticate(&authorized.client)?;
-    let body = result.map_err(|_| {
-        Error::Http(
+    let body = result.map_err(|error| match error {
+        web::SubmissionError::Blocked => Error::Http(
+            StatusCode::CONFLICT,
+            "An earlier request has an uncertain outcome. Check the session before acknowledging it.",
+        ),
+        web::SubmissionError::NotSent => Error::Http(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Harness is not ready. The request was not sent.",
+        ),
+        web::SubmissionError::Failed(_) => Error::Http(
             StatusCode::BAD_GATEWAY,
             "Harness could not confirm the request. Check the session before retrying.",
-        )
+        ),
     })?;
     Ok(response(
         StatusCode::OK,

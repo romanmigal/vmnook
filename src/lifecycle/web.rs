@@ -1,3 +1,4 @@
+pub(crate) use super::control::SubmissionError;
 use super::{Vm, control};
 use crate::{
     cli::{Failure, Result},
@@ -123,14 +124,14 @@ pub fn wake(
     }
 }
 
-pub fn submit(
+pub(crate) fn submit(
     host: &Host,
     name: &str,
     generation: &str,
     raw: &[u8],
     envelope: &Value,
     authorize: impl Fn() -> Result<()>,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, SubmissionError> {
     control::submit(host, name, raw, envelope, "web-rpc", |vm, _| {
         authorize()?;
         require_assignment(vm, generation)

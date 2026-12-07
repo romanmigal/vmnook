@@ -116,7 +116,7 @@ sudo journalctl -u vm-lifecycle.service -n 40 --no-pager
 | --- | --- |
 | 503 while waking | If the progress page stops refreshing, check `vmnook status demo` and the Gateway journal. Retry once the VM is available. |
 | Browser closed after submission | Reopen the session and check the transcript. A submitted turn can still finish. |
-| 502 after submission or `Request: uncertain` | Check the transcript, tool activity and side effects before acknowledging. Resend only if the turn did not run. |
+| 502 after submission, 409 due to an earlier request, or `Request: uncertain` | Check the transcript, tool activity and side effects before acknowledging. Resend only if the turn did not run. |
 | Provider error appears in the session | Check the configured model, credential, quota and route. Retry after fixing the provider issue. |
 
 To clear an uncertain request after checking the session:

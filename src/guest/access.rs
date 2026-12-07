@@ -42,6 +42,7 @@ pub(crate) const WEB_RPC_METHODS: &[&str] = &[
     "workspace/create",
     "workspace/update",
 ];
+pub(crate) const RPC_NOT_SENT: u8 = 69;
 
 pub struct Error(&'static str);
 pub type AccessResult<T> = std::result::Result<T, Error>;
@@ -64,8 +65,14 @@ impl From<io::Error> for Error {
 }
 
 impl From<reqwest::Error> for Error {
-    fn from(_: reqwest::Error) -> Self {
-        Self("CalledProcessError")
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self("TimeoutError")
+        } else if error.is_connect() {
+            Self("ConnectionError")
+        } else {
+            Self("CalledProcessError")
+        }
     }
 }
 
@@ -199,7 +206,13 @@ pub fn run(argv: &[OsString]) -> AccessResult<u8> {
                 eprintln!("RPC method is outside the managed ingress allowlist");
                 return Ok(64);
             }
-            let cookie = cookies(&owner_cookie(&runtime)?)?;
+            let cookie = match owner_cookie(&runtime).and_then(|jar| cookies(&jar)) {
+                Ok(cookie) => cookie,
+                Err(error) => {
+                    eprintln!("Harness access failed: {}", error.kind());
+                    return Ok(RPC_NOT_SENT);
+                }
+            };
             let client = client(Duration::from_secs(10))?;
             let mut response = client
                 .post(format!("{ORIGIN}/api/{method}"))

@@ -37,6 +37,9 @@ class Harness(BaseHTTPRequestHandler):
         assert self.headers["Origin"] == "http://127.0.0.1:8765"
         payload = self.rfile.read(int(self.headers["Content-Length"]))
         REQUESTS.append((self.path, json.loads(payload)))
+        if self.path == "/api/session/create":
+            self.close_connection = True
+            return
         self.send_response(200)
         self.send_header("Content-Length", str(len(BODY)))
         self.end_headers()
@@ -86,6 +89,11 @@ with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1
     request = run("rpc", b'{"method":"session/list"}')
     assert (request.returncode, request.stdout) == (0, BODY + b"\n200\n"), request
     assert REQUESTS == [("/api/session/list", {"method": "session/list"})]
+    lost_reply = run("web-rpc", b'{"method":"session/create"}')
+    assert (lost_reply.returncode, lost_reply.stdout, lost_reply.stderr) == (
+        2, b"", b"Harness access failed: CalledProcessError\n"
+    ), lost_reply
+    assert REQUESTS[1:] == [("/api/session/create", {"method": "session/create"})]
     probe = run("probe", b'{"budget":1}')
     assert (probe.returncode, json.loads(probe.stdout)) == (2, {"result": "unknown", "sessions": None}), probe
 

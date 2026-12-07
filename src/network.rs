@@ -454,6 +454,22 @@ fn apply(host: &Host, record: &Record, entries: &[Egress]) -> Result<()> {
             ])?,
         };
     }
+    // Fail blocked DNS immediately so synchronous lookups cannot stall guest services.
+    append(&[
+        &forward,
+        "-i",
+        tap,
+        "-s",
+        &guest,
+        "-p",
+        "udp",
+        "--dport",
+        "53",
+        "-j",
+        "REJECT",
+        "--reject-with",
+        "icmp-port-unreachable",
+    ])?;
     for chain in [&incoming, &forward] {
         append(&[chain, "-j", "DROP"])?;
     }

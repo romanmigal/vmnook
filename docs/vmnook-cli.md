@@ -189,6 +189,8 @@ sudo vmnook console console-demo
 
 `model set` supports `deepseek` (default model `deepseek-flash`) and `opencode-go` (default model `deepseek-v4.1-flash`). If a host model allowlist is configured, the CLI checks OpenCode Go selections against it. Use one `--allow-ip` per approved provider IPv4 address to set hostname pins and HTTPS egress. Omit it when the route is already configured. The command prompts for a missing key. Use `--replace-key` to rotate it, then revoke the old credential at the provider. See [model proxy setup](model-proxy.md#configuration) for deployments that use host-held upstream credentials.
 
+For direct OpenCode Go access, use a restricted key with permission to request models. VMNook stores the key in the guest at `~/.config/dsh/opencode-go-api-key` with mode `0600`.
+
 ```sh
 # Set PROVIDER_IP to the approved IPv4 address for api.deepseek.com.
 sudo vmnook model set demo --provider deepseek --allow-ip "${PROVIDER_IP:?set the approved provider IPv4 address}"
