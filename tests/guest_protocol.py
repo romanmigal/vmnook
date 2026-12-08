@@ -94,6 +94,14 @@ with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1
         2, b"", b"Harness access failed: CalledProcessError\n"
     ), lost_reply
     assert REQUESTS[1:] == [("/api/session/create", {"method": "session/create"})]
+    denied = run("web-terminal-rpc", b'{"method":"session/create"}')
+    assert denied.returncode == 64 and len(REQUESTS) == 2, denied
+    terminal = run("web-terminal-rpc", b'{"method":"terminal/create"}')
+    assert (terminal.returncode, terminal.stdout) == (0, BODY + b"\n200\n"), terminal
+    assert REQUESTS[-1] == ("/api/terminal/create", {"method": "terminal/create"})
+    answer = run("web-rpc", b'{"method":"userQuestions/answer"}')
+    assert (answer.returncode, answer.stdout) == (0, BODY + b"\n200\n"), answer
+    assert REQUESTS[-1] == ("/api/userQuestions/answer", {"method": "userQuestions/answer"})
     probe = run("probe", b'{"budget":1}')
     assert (probe.returncode, json.loads(probe.stdout)) == (2, {"result": "unknown", "sessions": None}), probe
 

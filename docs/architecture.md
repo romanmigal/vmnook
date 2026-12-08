@@ -2,27 +2,7 @@
 
 VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux host with KVM and systemd. Each VM has its own Linux user, writable disk and Harness sessions. Members open Harness in a browser. The operator manages VMs from the host with [the VMNook CLI](vmnook-cli.md).
 
-```mermaid
-flowchart LR
-    Browser[Member browser] -->|HTTPS| Gateway[Per-VM Gateway]
-    CLI[Operator CLI] --> Lifecycle
-    subgraph Host[VMNook host]
-        Watcher[Idle watcher] --> Lifecycle
-        Gateway --> Lifecycle[Lifecycle controller]
-        Lifecycle -->|Unix socket| FC[Firecracker]
-        FC -->|runs| VM[Guest VM]
-        Lifecycle -->|Managed SSH| VM
-        VM -->|NFS, member only| Share[Shared storage]
-        VM -->|HTTPS, if configured| Proxy[Model proxy]
-        FC --> Disk[VM disk and snapshots]
-        Disk --> Backup[Disk backups]
-    end
-
-    Laptop[Member file client] -->|SMB| Share
-    Proxy -->|HTTPS| Provider[Model provider]
-    VM -.->|Approved direct route| Provider
-    Backup --> External[External backup store]
-```
+![VMNook architecture and alert delivery to Synology Web Station](images/architecture.svg)
 
 ## Host and storage
 
@@ -65,4 +45,6 @@ The controller reserves runtime capacity from the beginning of a start or restor
 
 A VM can use an approved direct provider route or the optional host model proxy. The proxy checks the guest token and source IP, calls the provider with a host-held credential and streams the response. It can enforce a model allowlist and monthly budget. TLS protects transport to the proxy, which can read request and response content in memory. The proxy records usage metadata for reports. See [model proxy setup](model-proxy.md#enable-automatic-setup).
 
-Gateway and lifecycle audit records go to the host journal. A post-stop hook can queue disk backups, and a separate alert timer can report VM failures and stale backups through a webhook. Configure [backups](runbook.md#back-up-and-restore-vm-disks), [alerts](runbook.md#owner-alerts) and [audit retention](audit.md#5-retention-and-storage) on each deployment.
+Gateway and lifecycle audit records go to the host journal. A post-stop hook can queue disk backups. On a separate timer, the alert service checks for VM failures, repeated `unknown` activity probe results and stale or missing backups. It sends alerts by webhook. In the Synology example, Web Station receives the JSON payload and appends it to `alerts.jsonl` outside the web document root. See the [Synology Web Station receiver](runbook.md#synology-web-station-receiver).
+
+Configure [backups](runbook.md#back-up-and-restore-vm-disks), [alerts](runbook.md#owner-alerts) and [audit retention](audit.md#5-retention-and-storage) on each deployment.

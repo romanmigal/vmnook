@@ -146,6 +146,7 @@ pub fn check(host: &Host) -> Result<u8> {
     let mut ports = BTreeMap::new();
     let mut duplicates = Vec::new();
     let mut configured = BTreeSet::new();
+    let mut terminal_users = Vec::new();
     for path in paths {
         let name = path
             .file_stem()
@@ -156,6 +157,9 @@ pub fn check(host: &Host) -> Result<u8> {
         let Some(config) = load_config(&path, &name, &mut errors) else {
             continue;
         };
+        if let Some(user) = config.get("terminal_user").and_then(Value::as_str) {
+            terminal_users.push((name.clone(), user.to_owned()));
+        }
         match lifecycle.get(&name) {
             None => errors.push(format!(
                 "{name}.json: VM '{name}' is not in the lifecycle config"
@@ -192,6 +196,16 @@ pub fn check(host: &Host) -> Result<u8> {
     let users_path = host.gateway.join("users.yaml");
     let users = identity::read_users(&users_path);
     if let Some(users) = &users {
+        for (vm, user) in terminal_users {
+            if !users
+                .iter()
+                .any(|(name, account)| *name == user && account.vms[0] == vm)
+            {
+                errors.push(format!(
+                    "{vm}.json: terminal_user {user:?} is not assigned to {vm}"
+                ));
+            }
+        }
         for (name, account) in users {
             let vm = &account.vms[0];
             if !configured.contains(vm) {
@@ -236,19 +250,15 @@ pub fn check(host: &Host) -> Result<u8> {
     Ok(0)
 }
 
+pub(crate) fn read_config(file: File) -> io::Result<Map<String, Value>> {
+    let contents = platform::read_bounded(file, 64 << 10)?;
+    let Object(config) = serde_json::from_slice(&contents)?;
+    Ok(config)
+}
+
 fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<String, Value>> {
-    let contents = regular(path).and_then(|file| platform::read_bounded(file, 64 << 10));
-    let config = match contents {
-        Ok(data) => match serde_json::from_slice::<Object>(&data) {
-            Ok(Object(config)) => config,
-            Err(error) => {
-                errors.push(format!(
-                    "{name}.json: invalid JSON in {}: {error}",
-                    path.display()
-                ));
-                return None;
-            }
-        },
+    let config = match regular(path).and_then(read_config) {
+        Ok(config) => config,
         Err(error) => {
             errors.push(format!(
                 "{name}.json: cannot read {}: {error}",
@@ -272,6 +282,13 @@ fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<
     {
         errors.push(format!(
             "{name}.json: origin must be https://host[:port] without a path, query or fragment"
+        ));
+    }
+    if let Some(value) = config.get("terminal_user")
+        && !value.as_str().is_some_and(identity::valid_name)
+    {
+        errors.push(format!(
+            "{name}.json: terminal_user must be a Gateway username"
         ));
     }
     let mut open = |field: &str| {

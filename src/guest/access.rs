@@ -34,6 +34,7 @@ pub(crate) const WEB_RPC_METHODS: &[&str] = &[
     "session/cancel",
     "session/selectModel",
     "session/initializeDefaultModel",
+    "userQuestions/answer",
     "workspace/archiveSession",
     "workspace/initializeDefault",
     "settings/mutate",
@@ -41,7 +42,10 @@ pub(crate) const WEB_RPC_METHODS: &[&str] = &[
     "directoryPicker/createFile",
     "workspace/create",
     "workspace/update",
+    "workspace/delete",
 ];
+pub(crate) const WEB_TERMINAL_RPC_METHODS: &[&str] =
+    &["terminal/create", "terminal/rename", "terminal/close"];
 pub(crate) const RPC_NOT_SENT: u8 = 69;
 
 pub struct Error(&'static str);
@@ -190,7 +194,7 @@ pub fn run(argv: &[OsString]) -> AccessResult<u8> {
                 .map_err(|_| Error("ValueError"))?;
             super::activity::emit(8765, &jar, pid, budget, true).map_err(|_| Error("OSError"))
         }
-        Some(operation @ ("rpc" | "web-rpc")) => {
+        Some(operation @ ("rpc" | "web-rpc" | "web-terminal-rpc")) => {
             let raw = input(MAX_REQUEST)?;
             if raw.len() as u64 > MAX_REQUEST {
                 return Ok(64);
@@ -202,7 +206,12 @@ pub fn run(argv: &[OsString]) -> AccessResult<u8> {
                 .ok_or(Error("KeyError"))?
                 .as_str()
                 .ok_or(Error("TypeError"))?;
-            if !approved(method, &request, operation == "web-rpc") {
+            let allowed = if operation == "web-terminal-rpc" {
+                WEB_TERMINAL_RPC_METHODS.contains(&method)
+            } else {
+                approved(method, &request, operation == "web-rpc")
+            };
+            if !allowed {
                 eprintln!("RPC method is outside the managed ingress allowlist");
                 return Ok(64);
             }
@@ -455,6 +464,8 @@ mod tests {
         assert!(approved("terminal/create", &Value::Null, false));
         assert!(!approved("terminal/create", &Value::Null, true));
         assert!(!approved("vmnook-admin-shell", &Value::Null, false));
+        assert!(approved("workspace/delete", &Value::Null, true));
+        assert!(!approved("workspace/delete", &Value::Null, false));
         let mut request = json!({"payload": {"args": {
             "ns": "ui-settings-general",
             "ops": [{"op": "set", "path": ["welcomeNoticeVersion"], "value": "2026-09-28.1"}],

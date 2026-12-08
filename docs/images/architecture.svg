@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="652" viewBox="0 0 1120 652" role="img" aria-labelledby="title description">
+  <title id="title">VMNook architecture</title>
+  <desc id="description">Amber marks VMNook code, including the example alert.php receiver. A per-VM HTTPS Gateway connects the member browser to DeepSeek Harness inside a Firecracker guest through the lifecycle controller. Guests use shared storage and optional model routes. The host internet proxy forwards HTTP and HTTPS to public websites allowed by an --only grant. The host checks VM health and backups and sends JSON alerts to Synology Web Station, which appends them to alerts.jsonl.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <marker id="alert-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0f766e"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #17233c; }
+    .zone-title { font-size: 15px; font-weight: 700; }
+    .node-box { fill: #fff; stroke: #94a3b8; stroke-width: 1.4; }
+    .host-box { fill: #fff; stroke: #6b89ad; stroke-width: 1.4; }
+    .project-box { fill: #fff1d2; stroke: #9c5e19; stroke-width: 1.6; }
+    .alert-box { fill: #fff; stroke: #0f766e; stroke-width: 1.4; }
+    .node-label { font-size: 16px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
+    .detail { font-size: 13px; font-weight: 400; }
+    .edge { fill: none; stroke: #475569; stroke-width: 1.6; stroke-linejoin: round; marker-end: url(#arrow); }
+    .alert-edge { stroke: #0f766e; marker-end: url(#alert-arrow); }
+    .dashed { stroke-dasharray: 6 4; }
+    .edge-label { font-size: 14px; fill: #334155; }
+    .alert-label { fill: #115e59; }
+  </style>
+
+  <rect width="1120" height="652" rx="14" fill="#f8fafc"/>
+  <rect x="24" y="111" width="1072" height="378" rx="12" fill="#eef4fb" stroke="#b4c6de"/>
+  <text class="zone-title" x="36" y="135">VMNook host</text>
+  <rect x="24" y="512" width="198" height="128" rx="12" fill="#eaf7f4" stroke="#8ac4bc"/>
+  <text class="zone-title" x="67" y="534">Synology NAS</text>
+
+  <!-- Browser and lifecycle -->
+  <g class="edge">
+    <path d="M 139 72 V 156"/>
+    <path d="M 444 72 V 156"/>
+    <path d="M 220 181 H 349"/>
+    <path d="M 757 181 H 539"/>
+    <path d="M 444 206 V 265"/>
+    <path d="M 512 206 V 226 H 780 V 250"/>
+    <path d="M 524 290 H 702"/>
+  </g>
+  <g class="edge-label">
+    <text x="152" y="98">HTTPS</text>
+    <text x="456" y="249">Unix socket</text>
+    <text x="650" y="217" text-anchor="middle">Managed SSH</text>
+    <text x="613" y="281" text-anchor="middle">runs</text>
+  </g>
+
+  <!-- Backup and storage -->
+  <g class="edge">
+    <path d="M 444 315 V 392"/>
+    <path d="M 344 417 H 277"/>
+    <path d="M 239 440 V 570 H 258"/>
+    <path d="M 843 315 V 340 H 992 V 392"/>
+    <path d="M 992 547 V 442"/>
+  </g>
+  <g class="edge-label">
+    <text x="921" y="331" text-anchor="middle">NFS, member only</text>
+    <text x="1004" y="502">SMB</text>
+  </g>
+
+  <!-- Model traffic -->
+  <g class="edge">
+    <path d="M 778 315 V 392"/>
+    <path d="M 778 442 V 547"/>
+    <path class="dashed" d="M 720 315 V 337 H 631 V 570 H 690"/>
+  </g>
+  <g class="edge-label">
+    <text x="790" y="349">HTTPS,<tspan x="790" dy="17">if configured</tspan></text>
+    <text x="790" y="502">HTTPS</text>
+    <text x="618" y="354" text-anchor="end">Approved<tspan x="618" dy="17">direct route</tspan></text>
+  </g>
+
+  <!-- Internet access under an allowlist grant -->
+  <g class="edge">
+    <path class="dashed" d="M 858 290 H 907"/>
+    <path d="M 992 265 V 72"/>
+  </g>
+  <text class="edge-label" x="1004" y="131">HTTP / HTTPS</text>
+
+  <!-- Alert checks and webhook -->
+  <g class="edge alert-edge">
+    <path class="dashed" d="M 368 206 V 234 H 167 V 265"/>
+    <path class="dashed" d="M 167 392 V 315"/>
+    <path d="M 70 290 H 50 V 564 H 67"/>
+    <path d="M 136 584 V 610"/>
+  </g>
+  <g class="edge-label alert-label">
+    <text x="264" y="226" text-anchor="middle">VM state and activity</text>
+    <text x="180" y="358">Backup status</text>
+    <text x="61" y="462">HTTP POST<tspan x="61" dy="17">with JSON</tspan></text>
+    <text x="148" y="604">Appends</text>
+  </g>
+
+  <!-- External clients and services -->
+  <g class="node-box">
+    <rect x="58" y="24" width="162" height="48" rx="8"/>
+    <rect class="project-box" x="362" y="24" width="164" height="48" rx="8"/>
+    <rect x="907" y="24" width="170" height="48" rx="8"/>
+    <rect x="690" y="547" width="174" height="47" rx="8"/>
+    <rect x="905" y="547" width="174" height="47" rx="8"/>
+    <path d="M 258 556 V 585 A 97 9 0 0 0 452 585 V 556 A 97 9 0 0 0 258 556 Z"/>
+    <path d="M 258 556 A 97 9 0 0 0 452 556" fill="none"/>
+  </g>
+  <g class="node-label">
+    <text x="139" y="48">Member browser</text>
+    <text x="444" y="48">Operator CLI</text>
+    <text x="992" y="48">Public websites</text>
+    <text x="355" y="576">External backup store</text>
+    <text x="777" y="570">Model provider</text>
+    <text x="992" y="570">Member file client</text>
+  </g>
+
+  <!-- Host services and resources -->
+  <g class="host-box">
+    <rect class="project-box" x="58" y="156" width="162" height="50" rx="8"/>
+    <rect class="project-box" x="349" y="156" width="190" height="50" rx="8"/>
+    <rect class="project-box" x="757" y="156" width="153" height="50" rx="8"/>
+    <rect x="364" y="265" width="160" height="50" rx="8"/>
+    <rect class="project-box" x="907" y="265" width="170" height="50" rx="8"/>
+    <rect class="project-box" x="700" y="392" width="153" height="50" rx="8"/>
+  </g>
+  <!-- Storage cylinders -->
+  <g class="host-box">
+    <path d="M 90 402 V 432 A 93.5 10 0 0 0 277 432 V 402 A 93.5 10 0 0 0 90 402 Z"/>
+    <path d="M 344 402 V 432 A 100 10 0 0 0 544 432 V 402 A 100 10 0 0 0 344 402 Z"/>
+    <path d="M 908 402 V 432 A 84.5 10 0 0 0 1077 432 V 402 A 84.5 10 0 0 0 908 402 Z"/>
+    <g fill="none">
+      <path d="M 90 402 A 93.5 10 0 0 0 277 402"/>
+      <path d="M 344 402 A 100 10 0 0 0 544 402"/>
+      <path d="M 908 402 A 84.5 10 0 0 0 1077 402"/>
+    </g>
+  </g>
+  <g class="node-label">
+    <text x="139" y="181">Per-VM Gateway</text>
+    <text x="444" y="181">Lifecycle controller</text>
+    <text x="834" y="181">Idle watcher</text>
+    <text x="444" y="290">Firecracker</text>
+    <text x="992" y="282">Internet proxy</text>
+    <text class="detail" x="992" y="302">Per-VM --only grant</text>
+    <text x="184" y="424">Disk backups</text>
+    <text x="444" y="424">VM disk and snapshots</text>
+    <text x="777" y="417">Model proxy</text>
+    <text x="993" y="424">Shared storage</text>
+  </g>
+
+  <g id="guest-vm" role="group" aria-labelledby="guest-vm-label">
+    <rect x="702" y="250" width="156" height="65" rx="8" fill="#f1ecfc" stroke="#7457a5" stroke-width="2"/>
+    <g aria-hidden="true" fill="#f1ecfc" stroke="#7457a5" stroke-width="1.5">
+      <rect x="727" y="258" width="15" height="11" rx="2"/>
+      <rect x="731" y="262" width="15" height="11" rx="2"/>
+    </g>
+    <text id="guest-vm-label" class="node-label" x="790" y="267">Guest VM</text>
+    <rect class="node-box" x="712" y="281" width="136" height="25" rx="5"/>
+    <text class="node-label detail" x="780" y="294">DeepSeek Harness</text>
+  </g>
+
+  <!-- Alert delivery -->
+  <g class="alert-box">
+    <rect class="project-box" x="70" y="265" width="194" height="50" rx="8"/>
+    <rect x="67" y="544" width="138" height="40" rx="8"/>
+    <rect class="project-box" x="95" y="565" width="82" height="16" rx="4"/>
+    <path d="M 67 610 H 193 L 205 622 V 634 H 67 Z"/>
+    <path d="M 193 610 V 622 H 205" fill="none"/>
+  </g>
+  <g class="node-label">
+    <text x="167" y="290">Alert timer and check</text>
+    <text x="136" y="556">Web Station</text>
+    <text class="detail" x="136" y="573">alert.php</text>
+    <text class="detail" x="136" y="622">alerts.jsonl</text>
+  </g>
+
+  <!-- Legend -->
+  <rect class="project-box" x="868" y="615" width="25" height="20" rx="4"/>
+  <text class="zone-title" x="903" y="630">VMNook code and scripts</text>
+</svg>

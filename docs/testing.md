@@ -80,10 +80,11 @@ Guest template builds download packages and run npm lifecycle scripts as an unpr
 
 ## Preparing a release
 
-1. Push a version tag such as `v0.1.0` to run the [release workflow](../.github/workflows/release.yml). It tests a native guest build on both architectures and uploads the host archives, their SHA-256 manifests and the tag-specific installer to a draft release.
-2. Verify that both archives contain the VMNook and Firecracker executables, the VMNook license and Firecracker notices. The installer builds the guest disk and fetches its kernel on the target host. Check the [Firecracker source](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0) and the [ARM64 patch](firecracker-gicv2-build.md) against the shipped binaries.
-3. Complete [release installation acceptance](#release-installation-acceptance) from the draft assets. Publish the release with the tested host configurations and known limits.
-4. From a clean host without GitHub credentials, repeat the [quick setup](quick-setup-guide.md#1-install) from the public download URL. Verify the installer and that the browser workspace returns a model response.
+1. Check the latest public release and choose the next version. Set it in `Cargo.toml` and update the VMNook entry in `Cargo.lock`. Add the user-facing changes and any known limits to [Release notes](../RELEASE-NOTES.md).
+2. Push the matching version tag to run the [release workflow](../.github/workflows/release.yml). It tests a native guest build on both architectures and uploads the host archives, their SHA-256 manifests and the tag-specific installer to a draft release.
+3. Verify that both archives contain the VMNook and Firecracker executables, the VMNook license and Firecracker notices. The installer builds the guest disk and fetches its kernel on the target host. Check the [Firecracker source](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0) and the [ARM64 patch](firecracker-gicv2-build.md) against the shipped binaries.
+4. Complete [release installation acceptance](#release-installation-acceptance) from the draft assets. Use the matching entry from [Release notes](../RELEASE-NOTES.md) for the GitHub release and include the tested host configurations and known limits. Record the publication date and link in the release history when you publish.
+5. From a clean host without GitHub credentials, repeat the [quick setup](quick-setup-guide.md#1-install) from the public download URL. Verify the installer and that the browser workspace returns a model response.
 
 ## Update acceptance
 

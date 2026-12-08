@@ -6,7 +6,7 @@ use crate::{
     platform::{self, Host},
     policy,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -58,6 +58,38 @@ fn find<'a>(users: &'a Store, user: &str) -> Result<&'a User> {
                 "{user}: Gateway user not found; run sudo vmnook access list"
             ))
         })
+}
+
+fn gateway_config(path: &Path) -> Result<Option<Map<String, Value>>> {
+    match platform::open_owned(path, 0o022, false) {
+        Ok(file) => Ok(Some(crate::gateway::read_config(file)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn check_new_account_terminal_grant(
+    terminal_user: Option<&str>,
+    name: &str,
+    user: &str,
+) -> Result<()> {
+    if terminal_user == Some(user) {
+        return Err(Failure::refused(format!(
+            "{name}: remove the stale terminal_user grant for {user} before creating the account"
+        )));
+    }
+    Ok(())
+}
+
+fn clear_terminal_grant(host: &Host, name: &str, user: &str) -> Result<()> {
+    let path = host.gateway.join(format!("{name}.json"));
+    if let Some(mut config) = gateway_config(&path)?
+        && config.get("terminal_user").and_then(Value::as_str) == Some(user)
+    {
+        config.remove("terminal_user");
+        platform::write_json(&path, &Value::Object(config))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn policy_dir(host: &Host) -> PathBuf {
@@ -116,21 +148,22 @@ pub fn grant(host: &Host, name: &str, user: &str) -> Result<u8> {
                 error
             }
         })?;
-        match host.gateway.join(format!("{name}.json")).symlink_metadata() {
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Failure::refused(format!(
-                    "configure the Gateway first with sudo vmnook gateway setup {name} --user {user} --port PORT"
-                )));
-            }
-            Err(error) => return Err(error.into()),
-        }
+        let config = gateway_config(&host.gateway.join(format!("{name}.json")))?.ok_or_else(|| {
+            Failure::refused(format!(
+                "configure the Gateway first with sudo vmnook gateway setup {name} --user {user} --port PORT"
+            ))
+        })?;
         let mut users = accounts(host)?;
         if find(&users, user).is_ok() {
             return Err(Failure::refused(format!(
                 "account {user} already exists; choose a different user name"
             )));
         }
+        check_new_account_terminal_grant(
+            config.get("terminal_user").and_then(Value::as_str),
+            name,
+            user,
+        )?;
         let report = policy::report(host, &vm, name)?;
         if report.is_mismatch()
             || report
@@ -226,6 +259,7 @@ pub fn revoke(host: &Host, user: &str) -> Result<u8> {
         }
         users.retain(|(entry, _)| entry != user);
         replace(host, &users)?;
+        let terminal = clear_terminal_grant(host, &name, user);
         rotation = Some("none");
         if managed {
             rotation = Some("pending");
@@ -251,7 +285,13 @@ pub fn revoke(host: &Host, user: &str) -> Result<u8> {
                 reason = Some("policy_update_failed");
             }
         }
-        Ok(())
+        terminal.map_err(|error| {
+            reason = Some("terminal_access_cleanup_failed");
+            Failure::failed(format!(
+                "{user}: access revoked, but could not clean up terminal_user in {name}.json: {}",
+                error.message
+            ))
+        })
     })();
     event(&name, "revoke", user, &result, reason, rotation);
     result?;

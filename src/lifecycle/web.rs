@@ -130,12 +130,47 @@ pub(crate) fn submit(
     generation: &str,
     raw: &[u8],
     envelope: &Value,
+    terminal: bool,
     authorize: impl Fn() -> Result<()>,
 ) -> std::result::Result<Vec<u8>, SubmissionError> {
-    control::submit(host, name, raw, envelope, "web-rpc", |vm, _| {
+    let operation = if terminal {
+        "web-terminal-rpc"
+    } else {
+        "web-rpc"
+    };
+    control::submit(host, name, raw, envelope, operation, |vm, _| {
         authorize()?;
         require_assignment(vm, generation)
     })
+}
+
+pub(crate) fn force_suspend(
+    host: &Host,
+    name: &str,
+    generation: &str,
+    actor: &str,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let vm = Vm::open(host, name)?;
+    let result = control::force_suspend_vm(&vm, || {
+        authorize()?;
+        require_assignment(&vm, generation)
+    });
+    let (outcome, reason) = match &result {
+        Ok(true) => ("ok", None),
+        Ok(false) => ("refused", Some("precondition")),
+        Err(error) if error.is_refused() => ("refused", Some("precondition")),
+        Err(_) => ("failed", Some("operation_failed")),
+    };
+    crate::audit::emit_as(
+        "lifecycle.stop",
+        name,
+        actor,
+        outcome,
+        reason,
+        json!({"mode":"suspend","force":true,"source":"gateway"}),
+    );
+    result
 }
 
 pub async fn tunnel(host: &Host, name: &str, socket: UnixStream) -> io::Result<()> {

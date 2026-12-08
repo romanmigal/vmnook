@@ -25,6 +25,7 @@ The permissions below apply to the bundled Harness **0.2.2-rc.5**. A `read` or `
 | `session/list` | read | Summaries of saved sessions: id, update time, running flag, blank flag. |
 | `session/page` | read | A page of messages from one session. |
 | `session/events` | read | Recorded events of a session. |
+| `session/attachment` | read | Image bytes for a stored chat attachment. |
 | `session/state` | read | Running flag, active turn, queue and pending input for one session. |
 | `session/projections` | read | Cached projections such as user questions and token usage. |
 | `session/modelCatalog` | read | Providers and models available to the session. |
@@ -36,16 +37,20 @@ The permissions below apply to the bundled Harness **0.2.2-rc.5**. A `read` or `
 | `agentPresets/list` | read | Agent presets. |
 | `permissionPresets/catalog` | read | Permission presets. |
 | `commands/list` | read | Commands available in the UI. |
+| `commands/execute` | mutation | Run the Gateway's `/force-suspend confirm` command. |
 | `directoryPicker/list` | read | Directories offered by the workspace picker. |
 | `session/create` | mutation | Create a new session. |
 | `session/prompt` | mutation | Submit a user turn; the normal chat path. |
 | `session/cancel` | mutation | Cancel the running turn. |
 | `session/selectModel` | mutation | Choose the model for a session. |
 | `session/initializeDefaultModel` | mutation | Set the default model for a new session. |
+| `$events/result` | mutation | Submit or skip a model question, or answer a tool approval with Allow once or Reject. The request must have been delivered to this Gateway login on its active `$events` stream. Tool approvals require the web terminal grant. |
+| `userQuestions/answer` | mutation | Answer a model question after its foreground wait ends. Any Gateway account assigned to the VM can answer it in the shared Harness session, including after reconnecting. |
 | `workspace/archiveSession` | mutation | Hide a session in the UI; its data is kept. |
 | `workspace/initializeDefault` | mutation | Create and initialize the default workspace. |
 | `workspace/create` | mutation | Create a workspace at a path. |
 | `workspace/update` | mutation | Change workspace settings such as its name or metadata. |
+| `workspace/delete` | mutation | Remove a workspace from the list while keeping its directory and sessions. |
 | `directoryPicker/createDirectory` | mutation | Create a directory from the workspace picker. |
 | `directoryPicker/createFile` | mutation | Create a file from the workspace picker. |
 | `settings/mutate` | mutation | Change settings; only the Preview Notice acknowledgment is allowed. |
@@ -58,8 +63,23 @@ The permissions below apply to the bundled Harness **0.2.2-rc.5**. A `read` or `
 | `session/observeEvent` | observe | Observe session events. |
 | `session/observeProjections` | observe | Observe session projections. |
 | `session/observeState` | observe | Observe session state changes. |
+| `userQuestions/attachWait` | observe | Attach the question card to its live countdown. |
 
-The Gateway forces `session/follow` into passive mode and rejects WebSocket uplink. A turn admitted during the final idle probe cancels the stop. After the controller commits to stopping, a turn waits through the stop and is forwarded once after wake. Configure credentials and defaults through host administration. Before updating Harness, review this profile against the new version and repeat the acceptance checks.
+The Gateway forces `session/follow` into passive mode and rejects WebSocket uplink by default. A turn admitted during the final idle probe cancels the stop. After the controller commits to stopping, a turn waits through the stop and is forwarded once after wake. Configure credentials and defaults through host administration. Before updating Harness, review this profile against the new version and repeat the acceptance checks.
+
+To stage a chat image, the browser sends `POST /api/session/uploadFileBinary` with an `application/octet-stream` body of up to 50 MiB, a `sessionId`, an image `mediaType` (PNG, JPEG, WebP or GIF), and an optional `name` in the query. The running guest validates and normalizes the image and returns a receipt for the subsequent prompt.
+
+## Suspend your VM from Harness
+
+In the chat, select `/force-suspend`, type `confirm`, and submit. The Gateway reserves this command name and runs it against the VM assigned to your Gateway account. The host saves a snapshot and frees a running slot. Active work can be interrupted. Queued work, an unresolved request or an active owner SSH guard can prevent suspension. Open the workspace again to resume. On a shared VM, suspension affects everyone using it.
+
+## Web terminal access
+
+To grant shell access to one Gateway account, set `terminal_user` to its username in `/etc/harness-gateway/<vm>.json`, run `sudo vmnook access check`, and restart that Gateway. Update the VM's managed guest helper to the same release. The account must be assigned to that VM. The shell runs as the VM's shared Harness user and can access every file and mounted share available to that user, including workspaces opened by other Gateway accounts on the same VM. Terminal input is accepted only on an open `terminal/attach` stream.
+
+To revoke terminal access alone, remove `terminal_user` and restart the Gateway. `vmnook access revoke` removes the account and clears its terminal grant. Use the updated CLI for account management when deploying a staged binary to a single VM.
+
+That account can also use the Files panel to list directories, preview text, and watch for changes. Preview and metadata requests can reach files outside the workspace if the Harness filesystem can read them. File watches are observation-only.
 
 ## Acceptance on a dedicated guest
 

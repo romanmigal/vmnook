@@ -1,0 +1,29 @@
+# VMNook release notes
+
+## v0.2.1 · 2026-12-08
+
+- Added workspace deletion to the restricted Harness browser profile. Deletion removes the workspace from the list and keeps its folder and session logs.
+- Added opt-in browser terminal access and file previews for one Gateway account per VM. Revoking the account also removes its terminal grant.
+- Fixed Harness image uploads, attachment viewing and model question handling. The account with the terminal grant can also respond to tool approvals.
+- Added `/force-suspend confirm` in Harness to suspend the VM assigned to the signed-in account. Suspension can interrupt active work and affects everyone using the VM.
+- Updated the architecture diagram to show alert delivery to Synology Web Station, the internet proxy and DeepSeek Harness inside the guest.
+
+CI verified the static VMNook binary, factory protocol and native guest template on ARM64 and x86_64. Full installation and browser acceptance on clean KVM hosts remain pending.
+
+[Published v0.2.1 release](https://github.com/romanmigal/vmnook/releases/tag/v0.2.1)
+
+## v0.2.0 · 2026-12-08
+
+- Added per-VM public IPv4 grants. `--all` opens public IPv4, `--only` allows HTTP and HTTPS to exact DNS names, and `--except` blocks the IPv4 addresses for the listed names. LAN and guest isolation still apply.
+- A legacy guest needs a cold boot after its first grant to prepare DNS and HTTPS trust. Later changes apply live. Changing a grant invalidates the active snapshot of a suspended VM.
+- Added automatic model proxy setup for managed guests. Release bundles include example model proxy and alert configurations.
+- Tested the internet controls on Raspberry Pi 4 with ARM64 Firecracker guests, including live revocation, DNS changes and failures, snapshot compatibility and network-slot reuse. Snapshot creation in that test used Firecracker directly because Harness could not confirm guest idleness. Full VPS acceptance was pending at release.
+
+[Published v0.2.0 release](https://github.com/romanmigal/vmnook/releases/tag/v0.2.0)
+
+## v0.1.0 · 2026-12-07
+
+- First public release. The installer builds an Ubuntu guest template with DeepSeek Harness on the VMNook host. Uninstall preserves VM disks and recovery settings.
+- Shipped ARM64 and x86_64 bundles. Tested installation, VM creation, data retention after reinstall, browser workspaces, model responses and snapshot resume with session history on Raspberry Pi 4. The Firecracker GICv2 regression passed. End-to-end VPS acceptance was pending at release.
+
+[Published v0.1.0 release](https://github.com/romanmigal/vmnook/releases/tag/v0.1.0)

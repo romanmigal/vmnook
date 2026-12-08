@@ -36,6 +36,8 @@ struct Config {
     listen: String,
     certificate: PathBuf,
     key: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_user: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -163,6 +165,11 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         listen: listen.clone(),
         certificate,
         key,
+        terminal_user: old
+            .as_ref()
+            .and_then(|config| config.get("terminal_user"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     };
     let data = serde_json::to_value(&config)?;
     if pending
@@ -205,6 +212,9 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         .map(|(_, record)| record);
     if existing.is_some_and(|record| record.vms[0] != *name) {
         return Err(Failure::refused("Gateway username is bound to another VM"));
+    }
+    if existing.is_none() {
+        accounts::check_new_account_terminal_grant(config.terminal_user.as_deref(), name, user)?;
     }
     let policy_dir = accounts::policy_dir(host);
     let policy_file = policy_dir.join(format!("{name}.json"));

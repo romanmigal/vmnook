@@ -32,6 +32,7 @@ Uninstall preserves VM data and recovery settings.
 
 - [Architecture](docs/architecture.md) — host, guests, storage, network and lifecycle.
 - [Testing and acceptance](docs/testing.md) — what to verify on a deployment.
+- [Release notes](RELEASE-NOTES.md) — changes and verification by version.
 - [Firecracker GICv2 patch](docs/firecracker-gicv2-build.md) — build instructions for affected hosts.
 - [Contributing](CONTRIBUTING.md) — issue workflow and development checks.
 

@@ -21,6 +21,7 @@ const INSPECTION: &[&str] = &[
 pub(crate) enum SubmissionError {
     Blocked,
     NotSent,
+    Rejected(Failure),
     Failed(Failure),
 }
 
@@ -59,7 +60,7 @@ pub fn rpc(host: &Host, name: &str) -> Result<u8> {
                 SubmissionError::NotSent => {
                     Failure::failed(format!("{name}: Harness is not ready"))
                 }
-                SubmissionError::Failed(error) => error,
+                SubmissionError::Rejected(error) | SubmissionError::Failed(error) => error,
             },
         )?;
     io::stdout().write_all(&reply)?;
@@ -170,10 +171,9 @@ pub(super) fn submit(
         }
         if response.status.code() == Some(64) {
             update("rejected", None)?;
-            return Err(Failure::failed(format!(
+            return Err(SubmissionError::Rejected(Failure::failed(format!(
                 "{name}: request was rejected by the managed guest"
-            ))
-            .into());
+            ))));
         }
         let text = response
             .stdout
@@ -392,19 +392,11 @@ pub fn force_suspend(host: &Host, below: i64, standalone: bool) -> Result<u8> {
     let detail = json!({"mode":"suspend","force":true,"below_priority":below});
     for (_, name) in candidates {
         let vm = Vm::open(host, name)?;
-        super::make_private(&vm.state)?;
-        let Some(_gate) = acquire(&vm, "admission.lock")? else {
-            continue;
-        };
-        let state = vm.reconcile()?;
-        let _queue = vm.queue()?;
-        if state["phase"] != "running" || unresolved(&state) || vm.waiting()? {
+        let result = force_suspend_vm(&vm, || Ok(()));
+        if matches!(result, Ok(false)) {
             continue;
         }
-        if vm.actual(false)? != (Power::Running, state["process"].clone()) {
-            continue;
-        }
-        let result = vm.finish_stop(&state, true);
+        let result = result.map(|_| ());
         super::audit("lifecycle.stop", name, &result, detail);
         result?;
         if standalone {
@@ -430,6 +422,27 @@ pub fn force_suspend(host: &Host, below: i64, standalone: bool) -> Result<u8> {
             "no running VM below priority {below}; check sudo vmnook list"
         )))
     }
+}
+
+pub(super) fn force_suspend_vm(
+    vm: &Vm<'_>,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    super::make_private(&vm.state)?;
+    let Some(_gate) = acquire(vm, "admission.lock")? else {
+        return Ok(false);
+    };
+    authorize()?;
+    let state = vm.reconcile()?;
+    let _queue = vm.queue()?;
+    if state["phase"] != "running" || unresolved(&state) || vm.waiting()? {
+        return Ok(false);
+    }
+    if vm.actual(false)? != (Power::Running, state["process"].clone()) {
+        return Ok(false);
+    }
+    vm.finish_stop(&state, true)?;
+    Ok(true)
 }
 
 fn probe_state(vm: &Vm<'_>, state: &Value) -> Result<(Value, Value)> {

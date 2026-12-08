@@ -21,12 +21,12 @@ use clap::{Arg, ArgMatches, Command, value_parser};
 use futures_util::{SinkExt, StreamExt};
 use ring::hmac;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, symlink_metadata};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_tungstenite::tungstenite::{
@@ -35,8 +35,14 @@ use tokio_tungstenite::tungstenite::{
 
 const MAX_REQUEST: usize = 1 << 20;
 const MAX_RESPONSE: usize = 64 << 20;
+const MAX_IMAGE_UPLOAD: usize = 50 << 20;
 const UPSTREAM: &str = "http://127.0.0.1:8765";
 const MUX: &str = "/api/remote.mux";
+const UPLOAD: &str = "/api/session/uploadFileBinary";
+const OCTET_STREAM: &str = "application/octet-stream";
+const JSON: &str = "application/json";
+const EVENT_RESULT: &str = "$events/result";
+const SUSPEND_COMMAND: &str = "force-suspend";
 const RESTRICTED: &str = "This route is disabled in the restricted Harness profile.";
 const LOGIN: &str = concat!(
     "<form method=\"post\" action=\"/login\">",
@@ -49,6 +55,7 @@ const READ: &[&str] = &[
     "session/list",
     "session/page",
     "session/events",
+    "session/attachment",
     "session/state",
     "session/projections",
     "session/modelCatalog",
@@ -72,6 +79,21 @@ const OBSERVE: &[&str] = &[
     "workspace/follow",
     "remoteAccess/follow",
     "account/watch",
+    "userQuestions/attachWait",
+];
+const TERMINAL_USER_READ: &[&str] = &[
+    "terminal/environment",
+    "terminal/list",
+    "terminal/shells",
+    "workspaceFiles/list",
+    "workspaceFiles/read",
+    "workspaceFiles/stat",
+];
+const TERMINAL_USER_STREAMS: &[&str] = &[
+    "terminal/attach",
+    "terminal/retain",
+    "terminal/watch",
+    "workspaceFiles/changes",
 ];
 
 pub fn command() -> Command {
@@ -150,6 +172,15 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
             )));
         }
     };
+    let terminal_user = config
+        .get("terminal_user")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if terminal_user.is_some() && !matches!(auth, Auth::Accounts(_)) {
+        return Err(Failure::refused(
+            "Web terminal access requires Gateway accounts",
+        ));
+    }
     let directory = tempfile::Builder::new()
         .prefix("harness-")
         .tempdir_in("/run")?;
@@ -167,11 +198,15 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         host,
         origin: endpoint.to_owned(),
         auth,
+        terminal_user,
+        config_path: path.clone(),
         client,
         socket,
         web_cookie: tokio::sync::Mutex::new(None),
+        event_clients: Mutex::new(HashMap::new()),
         startup: Mutex::new(None),
         login_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        upload_slots: tokio::sync::Semaphore::new(2),
         invalid_audit: Mutex::new(HashMap::new()),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -205,11 +240,15 @@ struct Gateway {
     host: Host,
     origin: String,
     auth: Auth,
+    terminal_user: Option<String>,
+    config_path: PathBuf,
     client: reqwest::Client,
     socket: PathBuf,
     web_cookie: tokio::sync::Mutex<Option<(Value, String)>>,
+    event_clients: Mutex<HashMap<String, Weak<EventClient>>>,
     startup: Mutex<Option<Startup>>,
     login_slots: Arc<tokio::sync::Semaphore>,
+    upload_slots: tokio::sync::Semaphore,
     invalid_audit: Mutex<HashMap<(std::net::IpAddr, Option<String>), Instant>>,
 }
 
@@ -237,6 +276,17 @@ struct Authorized {
     generation: String,
 }
 
+struct EventClient {
+    authorized: Arc<Authorized>,
+    pending: Mutex<HashMap<String, PendingEvent>>,
+}
+
+#[derive(Clone, Copy)]
+enum PendingEvent {
+    Question,
+    Approval,
+}
+
 enum Error {
     Http(StatusCode, &'static str),
     Denied(Denied),
@@ -254,6 +304,45 @@ impl From<Denied> for Error {
 }
 
 impl Gateway {
+    fn event_client(
+        &self,
+        authorized: &Authorized,
+        client_id: &str,
+        event_id: &str,
+        outcome: &Value,
+    ) -> Option<Arc<EventClient>> {
+        let client = self
+            .event_clients
+            .lock()
+            .unwrap()
+            .get(client_id)?
+            .upgrade()?;
+        if client.authorized.client.credential != authorized.client.credential
+            || client.authorized.generation != authorized.generation
+        {
+            return None;
+        }
+        let event = client.pending.lock().unwrap().get(event_id).copied()?;
+        match event {
+            PendingEvent::Question => Some(client),
+            PendingEvent::Approval => Some(client).filter(|_| {
+                outcome["kind"] == "result"
+                    && matches!(outcome["value"].as_str(), Some("allowed-once" | "rejected"))
+                    && self.terminal_allowed(&authorized.principal)
+            }),
+        }
+    }
+
+    fn terminal_allowed(&self, user: &str) -> bool {
+        // Account revocation can remove the grant while this Gateway is running.
+        self.terminal_user.as_deref() == Some(user)
+            && regular(&self.config_path)
+                .and_then(super::read_config)
+                .is_ok_and(|config| {
+                    config.get("terminal_user").and_then(Value::as_str) == Some(user)
+                })
+    }
+
     fn authenticate(&self, client: &Client) -> std::result::Result<String, Denied> {
         match &self.auth {
             Auth::Accounts(identity) => identity.require(&client.credential),
@@ -325,6 +414,15 @@ impl Gateway {
         );
     }
 
+    fn running_state(&self, request: &Authorized) -> WebResult<Value> {
+        self.validate(request)?;
+        let vm = web::state(&self.host, &self.name).map_err(|_| Error::Backend)?;
+        if vm["phase"] != "running" {
+            return Err(Error::Sleeping);
+        }
+        Ok(vm)
+    }
+
     async fn running(&self, request: &Authorized, wait: bool) -> WebResult<(File, String)> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let gate = loop {
@@ -338,11 +436,7 @@ impl Gateway {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        self.validate(request)?;
-        let vm = web::state(&self.host, &self.name).map_err(|_| Error::Backend)?;
-        if vm["phase"] != "running" {
-            return Err(Error::Sleeping);
-        }
+        let vm = self.running_state(request)?;
         let mut cache = self.web_cookie.lock().await;
         let Some((process, value)) = cache.as_ref() else {
             return Err(Error::Sleeping);
@@ -372,11 +466,11 @@ impl Gateway {
         Ok((gate, value))
     }
 
-    async fn read(
+    async fn proxy_running(
         &self,
         request: &Authorized,
         target: &str,
-        body: Option<Bytes>,
+        body: Option<(&'static str, Bytes)>,
         wait: bool,
     ) -> WebResult<Response> {
         let (_gate, cookie) = self.running(request, wait).await?;
@@ -385,10 +479,8 @@ impl Gateway {
             .request(request.client.method.clone(), format!("{UPSTREAM}{target}"))
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, UPSTREAM);
-        if let Some(body) = body {
-            call = call
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body);
+        if let Some((content_type, body)) = body {
+            call = call.header(header::CONTENT_TYPE, content_type).body(body);
         }
         let reply = call.send().await.map_err(|_| Error::Backend)?;
         let status = reply.status();
@@ -399,7 +491,7 @@ impl Gateway {
             .headers()
             .get(header::CONTENT_TYPE)
             .cloned()
-            .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+            .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
         let mut stream = reply;
         let mut output = Vec::new();
         while let Some(chunk) = stream.chunk().await.map_err(|_| Error::Backend)? {
@@ -435,7 +527,7 @@ impl Gateway {
                 _ => *startup = None,
             }
         }
-        match self.read(&request, "/", None, false).await {
+        match self.proxy_running(&request, "/", None, false).await {
             Ok(reply) => return Ok(reply),
             Err(Error::Sleeping | Error::Busy) => (),
             Err(Error::Backend) => {
@@ -668,7 +760,12 @@ async fn route(
         } else {
             path
         };
-        return gateway.read(&authorized, &target, None, true).await;
+        return gateway
+            .proxy_running(&authorized, &target, None, true)
+            .await;
+    }
+    if client.method == Method::POST && path == UPLOAD {
+        return upload_image(gateway, &authorized, &query, request).await;
     }
     if client.method == Method::POST
         && let Some(method) = path.strip_prefix("/api/")
@@ -684,6 +781,50 @@ async fn route(
         .await;
     }
     Err(Error::Http(StatusCode::FORBIDDEN, RESTRICTED))
+}
+
+async fn upload_image(
+    gateway: &Gateway,
+    authorized: &Authorized,
+    query: &str,
+    request: Request,
+) -> WebResult<Response> {
+    let target = format!("{UPLOAD}?{query}");
+    let url = reqwest::Url::parse(&format!("{UPSTREAM}{target}"))
+        .map_err(|_| Error::Http(StatusCode::BAD_REQUEST, "Invalid image upload URL"))?;
+    let (mut session, mut image, mut name) = (false, false, false);
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "sessionId" if !session && !value.is_empty() => session = true,
+            "mediaType"
+                if !image
+                    && matches!(
+                        value.as_ref(),
+                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                    ) =>
+            {
+                image = true
+            }
+            "name" if !name => name = true,
+            _ => return Err(Error::Http(StatusCode::FORBIDDEN, RESTRICTED)),
+        }
+    }
+    if !session || !image {
+        return Err(Error::Http(StatusCode::FORBIDDEN, RESTRICTED));
+    }
+    require_type(request.headers(), OCTET_STREAM)?;
+    let _slot = gateway
+        .upload_slots
+        .acquire()
+        .await
+        .map_err(|_| Error::Backend)?;
+    gateway.running_state(authorized)?;
+    let data = tokio::time::timeout(Duration::from_secs(60), body(request, MAX_IMAGE_UPLOAD))
+        .await
+        .map_err(|_| Error::Http(StatusCode::REQUEST_TIMEOUT, "Image upload timed out"))??;
+    gateway
+        .proxy_running(authorized, &target, Some((OCTET_STREAM, data)), true)
+        .await
 }
 
 async fn account_route(
@@ -713,7 +854,7 @@ async fn account_route(
         (String::new(), 0, "/login")
     } else {
         require_type(request.headers(), "application/x-www-form-urlencoded")?;
-        let body = body(request).await?;
+        let body = body(request, MAX_REQUEST).await?;
         let mut pairs = reqwest::Url::parse("http://localhost").unwrap();
         pairs.set_query(std::str::from_utf8(&body).ok());
         let fields = pairs.query_pairs().collect::<Vec<_>>();
@@ -767,14 +908,32 @@ async fn rpc(
     no_query: bool,
     request: Request,
 ) -> WebResult<Response> {
-    if !no_query || (!READ.contains(&method) && !access::WEB_RPC_METHODS.contains(&method)) {
-        return Err(Error::Http(
+    let terminal_read = TERMINAL_USER_READ.contains(&method);
+    let terminal_mutation = access::WEB_TERMINAL_RPC_METHODS.contains(&method);
+    let terminal_allowed =
+        (terminal_read || terminal_mutation) && gateway.terminal_allowed(&authorized.principal);
+    let read = READ.contains(&method) || (terminal_allowed && terminal_read);
+    let terminal_rpc = terminal_allowed && terminal_mutation;
+    let event_result = method == EVENT_RESULT;
+    let account_commands = matches!(gateway.auth, Auth::Accounts(_));
+    let execute_command = account_commands && method == "commands/execute";
+    let restricted = || {
+        Error::Http(
             StatusCode::FORBIDDEN,
             "This RPC is disabled in the restricted Harness profile.",
-        ));
+        )
+    };
+    if !no_query
+        || !(read
+            || terminal_rpc
+            || event_result
+            || execute_command
+            || access::WEB_RPC_METHODS.contains(&method))
+    {
+        return Err(restricted());
     }
-    require_type(request.headers(), "application/json")?;
-    let body = body(request).await?;
+    require_type(request.headers(), JSON)?;
+    let body = body(request, MAX_REQUEST).await?;
     let envelope: Value = serde_json::from_slice(&body)
         .map_err(|_| Error::Http(StatusCode::BAD_REQUEST, "Expected a Harness RPC envelope."))?;
     if envelope["type"] != "client-request"
@@ -786,10 +945,45 @@ async fn rpc(
             "Expected a Harness RPC envelope matching the route.",
         ));
     }
-    if READ.contains(&method) {
-        return gateway.read(&authorized, path, Some(body), true).await;
+    if event_result {
+        let args = &envelope["payload"]["args"];
+        let client_id = args["clientId"].as_str().ok_or_else(restricted)?;
+        let event_id = args["eventId"].as_str().ok_or_else(restricted)?;
+        let client = gateway
+            .event_client(&authorized, client_id, event_id, &args["outcome"])
+            .ok_or_else(restricted)?;
+        let reply = gateway
+            .proxy_running(&authorized, path, Some((JSON, body)), true)
+            .await?;
+        if !reply.status().is_success() {
+            return Ok(reply);
+        }
+        let (parts, output) = reply.into_parts();
+        let output = to_bytes(output, MAX_RESPONSE)
+            .await
+            .map_err(|_| Error::Backend)?;
+        if let Ok(ack) = serde_json::from_slice::<Value>(&output)
+            && ack["type"] == "server-response"
+            && ack["rpcId"] == envelope["rpcId"]
+            && ack["result"]["ok"] == true
+        {
+            client.pending.lock().unwrap().remove(event_id);
+        }
+        return Ok(Response::from_parts(parts, Body::from(output)));
     }
-    if !access::approved(method, &envelope, true) {
+    if execute_command {
+        return force_suspend_command(gateway, authorized, &envelope).await;
+    }
+    if read {
+        let reply = gateway
+            .proxy_running(&authorized, path, Some((JSON, body)), true)
+            .await?;
+        if account_commands && method == "commands/list" && reply.status().is_success() {
+            return add_suspend_command(reply, &envelope["rpcId"]).await;
+        }
+        return Ok(reply);
+    }
+    if !terminal_rpc && !access::approved(method, &envelope, true) {
         return Err(Error::Http(
             StatusCode::FORBIDDEN,
             "Only the Preview Notice can be changed in settings.",
@@ -804,6 +998,7 @@ async fn rpc(
             &admitted.generation,
             &body,
             &envelope,
+            terminal_rpc,
             || {
                 app.authenticate(&admitted.client)
                     .map(|_| ())
@@ -823,6 +1018,10 @@ async fn rpc(
             StatusCode::SERVICE_UNAVAILABLE,
             "Harness is not ready. The request was not sent.",
         ),
+        web::SubmissionError::Rejected(_) => Error::Http(
+            StatusCode::BAD_GATEWAY,
+            "The managed guest rejected the request. Check that the guest helper supports this operation.",
+        ),
         web::SubmissionError::Failed(_) => Error::Http(
             StatusCode::BAD_GATEWAY,
             "Harness could not confirm the request. Check the session before retrying.",
@@ -830,8 +1029,108 @@ async fn rpc(
     })?;
     Ok(response(
         StatusCode::OK,
-        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static(JSON),
         body,
+    ))
+}
+
+async fn add_suspend_command(reply: Response, rpc_id: &Value) -> WebResult<Response> {
+    let (parts, original) = reply.into_parts();
+    let original = to_bytes(original, MAX_RESPONSE)
+        .await
+        .map_err(|_| Error::Backend)?;
+    let mut body = original.clone();
+    if let Ok(mut envelope) = serde_json::from_slice::<Value>(&original)
+        && envelope["type"] == "server-response"
+        && envelope["rpcId"] == *rpc_id
+        && envelope["result"]["ok"] == true
+        && let Some(commands) = envelope["result"]["value"].as_array_mut()
+    {
+        commands.retain(|entry| entry["name"] != SUSPEND_COMMAND);
+        let index = commands.partition_point(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| name < SUSPEND_COMMAND)
+        });
+        commands.insert(
+            index,
+            json!({
+                "name": SUSPEND_COMMAND,
+                "description": "Suspend this VM. Active work may be interrupted.",
+                "input": {"hint": "Type confirm to suspend this VM"},
+            }),
+        );
+        body = envelope.to_string().into();
+    }
+    Ok(Response::from_parts(parts, Body::from(body)))
+}
+
+async fn force_suspend_command(
+    gateway: &Arc<Gateway>,
+    authorized: Arc<Authorized>,
+    envelope: &Value,
+) -> WebResult<Response> {
+    let args = &envelope["payload"]["args"];
+    let Some(line) = args["line"].as_str() else {
+        return Err(Error::Http(StatusCode::FORBIDDEN, RESTRICTED));
+    };
+    let mut words = line.split_ascii_whitespace();
+    if words.next().and_then(|word| word.strip_prefix('/')) != Some(SUSPEND_COMMAND)
+        || !args.as_object().is_some_and(|fields| fields.len() == 3)
+        || args["agentId"].as_str().is_none_or(str::is_empty)
+        || !args["submittedAttachments"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return Err(Error::Http(StatusCode::FORBIDDEN, RESTRICTED));
+    }
+    let fail = |code: &str, message: &str| json!({"ok":false,"error":{"code":code,"message":message,"details":{}}});
+    let result = if words.next() != Some("confirm") || words.next().is_some() {
+        fail(
+            "vmnook/confirmation-required",
+            "Type /force-suspend confirm to suspend this VM. Active work may be interrupted.",
+        )
+    } else {
+        let app = gateway.clone();
+        let admitted = authorized.clone();
+        let suspended = tokio::task::spawn_blocking(move || {
+            web::force_suspend(
+                &app.host,
+                &app.name,
+                &admitted.generation,
+                &admitted.principal,
+                || {
+                    app.authenticate(&admitted.client)
+                        .map(|_| ())
+                        .map_err(|_| Failure::refused("Gateway access changed"))
+                },
+            )
+        })
+        .await
+        .map_err(|_| Error::Backend)?;
+        gateway.authenticate(&authorized.client)?;
+        match suspended {
+            Ok(true) => {
+                json!({"ok":true,"value":{"commandId":envelope["rpcId"],"result":{"kind":"success","text":"VM suspended. Reopen the workspace to resume."}}})
+            }
+            Ok(false) => fail(
+                "vmnook/suspend-refused",
+                "VM cannot be suspended in its current state. It may have queued work or an unresolved request.",
+            ),
+            Err(error) if error.is_refused() => fail(
+                "vmnook/suspend-refused",
+                "VMNook refused the suspend. Check the VM status with the host operator.",
+            ),
+            Err(_) => fail(
+                "vmnook/suspend-failed",
+                "VMNook could not complete the suspend. Check the VM status with the host operator.",
+            ),
+        }
+    };
+    Ok(response(
+        StatusCode::OK,
+        HeaderValue::from_static(JSON),
+        json!({"type":"server-response","rpcId":envelope["rpcId"],"result":result}).to_string(),
     ))
 }
 
@@ -893,12 +1192,16 @@ async fn observe(
 
 async fn observe_frames(
     gateway: &Gateway,
-    authorized: &Authorized,
+    authorized: &Arc<Authorized>,
     browser: &mut WebSocket,
     mut upstream: tokio_tungstenite::WebSocketStream<UnixStream>,
 ) -> WebResult<()> {
     let mut recheck = tokio::time::interval(Duration::from_secs(1));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    let mut terminal_streams = gateway
+        .terminal_allowed(&authorized.principal)
+        .then(HashSet::new);
+    let mut event_streams = HashMap::new();
     loop {
         tokio::select! {
             _ = recheck.tick() => gateway.validate(authorized)?,
@@ -911,9 +1214,15 @@ async fn observe_frames(
                 let Some(message) = incoming else { return Ok(()); };
                 match message.map_err(|_| Error::Backend)? {
                     Message::Text(raw) => {
-                        if let Some(frame) = observation_frame(gateway, authorized, browser, &raw).await? {
+                        if let Some(frame) = observation_frame(gateway, authorized, browser, &raw, terminal_streams.as_mut()).await? {
+                            let id = frame["streamId"].as_str().expect("validated stream id");
+                            if frame["type"] == "open" && frame["endpoint"] == "$events" {
+                                event_streams.entry(id.to_owned()).or_insert(None);
+                            } else if frame["type"] == "cancel" {
+                                event_streams.remove(id);
+                            }
                             let (_gate, _cookie) = gateway.running(authorized, true).await?;
-                            upstream.send(UpstreamMessage::Text(frame.into())).await.map_err(|_| Error::Backend)?;
+                            upstream.send(UpstreamMessage::Text(frame.to_string().into())).await.map_err(|_| Error::Backend)?;
                         }
                     }
                     Message::Close(_) => return Ok(()),
@@ -927,7 +1236,28 @@ async fn observe_frames(
             incoming = upstream.next() => {
                 gateway.validate(authorized)?;
                 match incoming {
-                    Some(Ok(UpstreamMessage::Text(raw))) => browser.send(Message::Text(raw.as_str().into())).await.map_err(|_| Error::Backend)?,
+                    Some(Ok(UpstreamMessage::Text(raw))) => {
+                        if (!event_streams.is_empty() || terminal_streams.as_ref().is_some_and(|streams| !streams.is_empty()))
+                            && let Ok(frame) = serde_json::from_str::<Value>(&raw)
+                            && let Some(id) = frame["streamId"].as_str()
+                        {
+                            match frame["type"].as_str() {
+                                Some("end" | "error") => {
+                                    event_streams.remove(id);
+                                    if let Some(streams) = terminal_streams.as_mut() {
+                                        streams.remove(id);
+                                    }
+                                }
+                                Some("item") => {
+                                    if let Some(stream) = event_streams.get_mut(id) {
+                                        observe_event(gateway, authorized, stream, &frame["value"]);
+                                    }
+                                }
+                                _ => (),
+                            }
+                        }
+                        browser.send(Message::Text(raw.as_str().into())).await.map_err(|_| Error::Backend)?;
+                    }
                     Some(Ok(UpstreamMessage::Ping(_) | UpstreamMessage::Pong(_))) => (),
                     Some(Err(_)) => return Err(Error::Backend),
                     _ => return Ok(()),
@@ -937,12 +1267,66 @@ async fn observe_frames(
     }
 }
 
+fn observe_event(
+    gateway: &Gateway,
+    authorized: &Arc<Authorized>,
+    stream: &mut Option<Arc<EventClient>>,
+    value: &Value,
+) {
+    if stream.is_none()
+        && value["type"] == "ready"
+        && let Some(client_id) = value["clientId"].as_str()
+    {
+        let client = Arc::new(EventClient {
+            authorized: authorized.clone(),
+            pending: Mutex::new(HashMap::new()),
+        });
+        let mut clients = gateway.event_clients.lock().unwrap();
+        clients.retain(|_, client| client.strong_count() > 0);
+        clients.insert(client_id.to_owned(), Arc::downgrade(&client));
+        *stream = Some(client);
+    }
+    let (Some(client), Some(event_id)) = (stream, value["eventId"].as_str()) else {
+        return;
+    };
+    match (value["type"].as_str(), value["event"].as_str()) {
+        (Some("cancel"), _) => {
+            client.pending.lock().unwrap().remove(event_id);
+        }
+        (Some("waterfall"), Some("approval/request")) => {
+            client
+                .pending
+                .lock()
+                .unwrap()
+                .insert(event_id.to_owned(), PendingEvent::Approval);
+        }
+        (Some("waterfall"), Some("user-questions/request"))
+            if value["request"]["questions"]
+                .as_array()
+                .is_some_and(|questions| {
+                    !questions.is_empty()
+                        && questions
+                            .iter()
+                            .all(|question| question.get("intent").is_none())
+                }) =>
+        {
+            client
+                .pending
+                .lock()
+                .unwrap()
+                .insert(event_id.to_owned(), PendingEvent::Question);
+        }
+        _ => (),
+    }
+}
+
 async fn observation_frame(
     gateway: &Gateway,
     authorized: &Authorized,
     browser: &mut WebSocket,
     raw: &str,
-) -> WebResult<Option<String>> {
+    terminal_streams: Option<&mut HashSet<String>>,
+) -> WebResult<Option<Value>> {
     let invalid = || {
         gateway.audit(
             &authorized.client,
@@ -956,22 +1340,20 @@ async fn observation_frame(
     };
     let mut frame: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
     let stream_id = frame["streamId"].as_str().ok_or_else(invalid)?;
-    let object = frame.as_object().ok_or_else(invalid)?;
-    let opening = frame["type"] == "open"
-        && object.len() == 4
-        && object.contains_key("payload")
-        && frame["endpoint"]
-            .as_str()
-            .is_some_and(|endpoint| OBSERVE.contains(&endpoint));
-    let cancelling = frame["type"] == "cancel" && object.len() == 2;
-    if !opening && !cancelling {
+    let terminal_end = terminal_streams.is_some()
+        && frame["type"] == "end"
+        && frame.as_object().is_some_and(|fields| fields.len() == 2);
+    if !stream_allowed(&frame, stream_id, terminal_streams) {
+        if terminal_end {
+            return Ok(None);
+        }
         gateway.audit(
             &authorized.client,
             "restricted_stream",
             Some(&authorized.principal),
         );
         let reply = json!({"type":"error","streamId":stream_id,"error":{
-            "code":"RESTRICTED_PROFILE","message":"Only observation streams are allowed. Uplink is disabled.","details":{}
+            "code":"RESTRICTED_PROFILE","message":"This stream or input is not allowed in the restricted profile.","details":{}
         }});
         browser
             .send(Message::Text(reply.to_string().into()))
@@ -996,7 +1378,98 @@ async fn observation_frame(
         };
         follow.insert("activate".into(), Value::Bool(false));
     }
-    Ok(Some(frame.to_string()))
+    Ok(Some(frame))
+}
+
+fn stream_allowed(frame: &Value, id: &str, terminal_streams: Option<&mut HashSet<String>>) -> bool {
+    let Some(fields) = frame.as_object() else {
+        return false;
+    };
+    match frame["type"].as_str() {
+        Some("open") if fields.len() == 4 && fields.contains_key("payload") => {
+            let Some(endpoint) = frame["endpoint"].as_str() else {
+                return false;
+            };
+            if terminal_streams
+                .as_ref()
+                .is_some_and(|streams| streams.contains(id))
+            {
+                return false;
+            }
+            if OBSERVE.contains(&endpoint) {
+                return true;
+            }
+            terminal_streams.is_some_and(|streams| {
+                TERMINAL_USER_STREAMS.contains(&endpoint)
+                    && (endpoint != "terminal/attach"
+                        || (!id.is_empty() && streams.insert(id.to_owned())))
+            })
+        }
+        Some("cancel") if fields.len() == 2 => {
+            if let Some(streams) = terminal_streams {
+                streams.remove(id);
+            }
+            true
+        }
+        Some("end") if fields.len() == 2 => {
+            terminal_streams.is_some_and(|streams| streams.remove(id))
+        }
+        Some("item") if fields.len() == 3 && fields.contains_key("value") => {
+            terminal_streams.is_some_and(|streams| streams.contains(id))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_uplink_requires_an_open_attachment() {
+        let open =
+            |id, endpoint| json!({"type":"open","streamId":id,"endpoint":endpoint,"payload":{}});
+        let item = |id| json!({"type":"item","streamId":id,"value":{"type":"write","sequence":1,"data":"test"}});
+        let end = json!({"type":"end","streamId":"1"});
+        let mut streams = HashSet::new();
+        assert!(!stream_allowed(&open("1", "terminal/attach"), "1", None));
+        assert!(stream_allowed(
+            &open("2", "terminal/watch"),
+            "2",
+            Some(&mut streams)
+        ));
+        assert!(!stream_allowed(&item("2"), "2", Some(&mut streams)));
+        assert!(!stream_allowed(
+            &open("3", "workspaceFiles/changes"),
+            "3",
+            None
+        ));
+        assert!(stream_allowed(
+            &open("3", "workspaceFiles/changes"),
+            "3",
+            Some(&mut streams)
+        ));
+        assert!(!stream_allowed(&item("3"), "3", Some(&mut streams)));
+        assert!(stream_allowed(
+            &open("1", "terminal/attach"),
+            "1",
+            Some(&mut streams)
+        ));
+        assert!(!stream_allowed(
+            &open("1", "session/follow"),
+            "1",
+            Some(&mut streams)
+        ));
+        assert!(!stream_allowed(&item("2"), "2", Some(&mut streams)));
+        assert!(stream_allowed(&item("1"), "1", Some(&mut streams)));
+        assert!(stream_allowed(&end, "1", Some(&mut streams)));
+        assert!(!stream_allowed(&item("1"), "1", Some(&mut streams)));
+        assert!(!stream_allowed(
+            &open("1", "terminal/other"),
+            "1",
+            Some(&mut streams)
+        ));
+    }
 }
 
 fn asset(path: &str) -> bool {
@@ -1042,15 +1515,13 @@ fn store_exists(store: &Path) -> std::result::Result<bool, Denied> {
     }
 }
 
-async fn body(request: Request) -> WebResult<Bytes> {
-    to_bytes(request.into_body(), MAX_REQUEST)
-        .await
-        .map_err(|_| {
-            Error::Http(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Maximum request body size exceeded",
-            )
-        })
+async fn body(request: Request, limit: usize) -> WebResult<Bytes> {
+    to_bytes(request.into_body(), limit).await.map_err(|_| {
+        Error::Http(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Maximum request body size exceeded",
+        )
+    })
 }
 
 fn require_type(headers: &HeaderMap, expected: &str) -> WebResult<()> {

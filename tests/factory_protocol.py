@@ -252,7 +252,8 @@ probe) if test -f /tmp/unknown-probe; then exit 2; fi
 flush) exit 0 ;;
 web-cookie) printf 'guest-fixture=trusted\n' ;;
 web-tunnel) exec /bin/busybox nc 127.0.0.1 "$(/bin/busybox cat /tmp/gateway-upstream-port)" ;;
-rpc|web-rpc) if test -f /tmp/rpc-not-sent; then
+rpc|web-rpc|web-terminal-rpc) if [ "$operation" = web-terminal-rpc ] && test -f /tmp/legacy-web-helper; then exit 64; fi
+     if test -f /tmp/rpc-not-sent; then
        printf 'Harness access failed: TimeoutError\\n' >&2
        exit 69
      fi
@@ -631,6 +632,23 @@ esac""",
         assert result.returncode == 0 and assigned_config.stat().st_ino == ident, result
         result = run("access", "check")
         assert result.returncode == 0 and "access check: ok" in result.stdout, result
+        original_config = assigned_config.read_bytes()
+        try:
+            config = json.loads(original_config)
+            config["terminal_user"] = "fixture"
+            assigned_config.write_text(json.dumps(config))
+            result = run(*setup)
+            assert result.returncode == 0 and json.loads(assigned_config.read_bytes()) == config, result
+            assert run("access", "check").returncode == 0
+            config["terminal_user"] = "missing-fixture"
+            assigned_config.write_text(json.dumps(config))
+            result = run("access", "check")
+            assert result.returncode == 3 and 'terminal_user "missing-fixture" is not assigned' in result.stderr, result
+            rejected = password_pty([*public, "access", "grant", "missing-fixture", "--vm", assigned],
+                                    b"Gateway password: ", password, code=3)
+            assert b"remove the stale terminal_user grant" in rejected, rejected
+        finally:
+            assigned_config.write_bytes(original_config)
     finally:
         subprocess.run([*public[:-1], "/usr/bin/systemctl", "stop", unit], check=True)
     runtime = root / "run" / f"firecracker-{assigned}"
@@ -851,11 +869,11 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
 
             check_gateway(root, public, assigned, password)
             delivery_log = root / "tmp/rpc-deliveries"
-            before_acknowledgement = delivery_log.read_bytes()
-            methods = [json.loads(line)["method"] for line in before_acknowledgement.splitlines()]
+            methods = [json.loads(line)["method"] for line in delivery_log.read_bytes().splitlines()]
             assert methods.count("session/prompt") == 1 and methods.count("session/create") == 1, methods
-            assert run("host", "vm-lifecycle", "acknowledge", assigned).returncode == 0
-            assert delivery_log.read_bytes() == before_acknowledgement
+            assert methods.count("workspace/delete") == 1 and methods.count("terminal/create") == 1, methods
+            power[0] = "Not started"
+            assert run("start", assigned).returncode == 0
             assert run("stop", assigned).returncode == 0
         finally:
             server.shutdown()
