@@ -40,3 +40,40 @@ fn public_help_parsing_and_non_root_contract() {
     }
     assert!(discrepancies.is_empty(), "{}", discrepancies.join("\n"));
 }
+
+#[test]
+fn internet_requires_one_mode_and_exact_dns_names() {
+    let check = |args: &[&str], code, message: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vmnook"));
+        command.args(["internet", "grant", "demo"]).args(args);
+        if unsafe { libc::geteuid() } == 0 {
+            command.uid(65534).gid(65534);
+        }
+        let output = command.output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {error}");
+        assert!(error.contains(message), "{error}");
+    };
+    check(&[], 2, "--all --only --except is required");
+    check(&["--all", "--except", "example.org"], 2, "not allowed");
+    for bad in [
+        "https://example.org",
+        "example.org:443",
+        "127.1",
+        "*.example.org",
+    ] {
+        check(&["--only", bad], 2, "expected an exact DNS name");
+    }
+    check(
+        &[
+            "--only",
+            "Example.ORG.",
+            "--only",
+            "files.example.org",
+            "--only",
+            "example.org",
+        ],
+        1,
+        "Run vmnook through sudo on the host",
+    );
+}

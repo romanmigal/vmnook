@@ -6,6 +6,7 @@ use crate::{
     policy, proxy,
 };
 use clap::ArgMatches;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_yaml_ng::{Mapping, Value as Yaml};
 use std::collections::{BTreeSet, HashSet};
@@ -16,6 +17,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+pub(crate) mod proxy_change;
+pub(crate) const DIRECT_MODEL_FILENAME: &str = ".vmnook-direct-model.json";
 
 #[derive(Clone, Copy)]
 struct Provider {
@@ -35,6 +39,7 @@ const OPENCODE: Provider = Provider {
     hostname: "opencode.ai",
     key_file: "opencode-go-api-key",
 };
+pub(crate) const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const DEEPSEEK: Provider = Provider {
     name: "deepseek",
     entry: "llm-deepseek",
@@ -60,8 +65,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         .get(name)
         .ok_or_else(|| Failure::refused(format!("{name}: run sudo vmnook enroll {name} first")))?;
     if provider.name == OPENCODE.name
-        && let Some((_, rules)) =
-            proxy::load_model_policy(Path::new("/etc/vmnook-model-proxy.json"))?
+        && let Some((_, rules)) = proxy::load_model_policy(&proxy::managed::policy_config(host)?)?
         && !rules
             .get(requested)
             .and_then(Value::as_array)
@@ -78,6 +82,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     let root = host.vms.join(name);
     let state = root.join(".lifecycle");
     let _admission = platform::lifecycle_lock(&state)?;
+    network::internet::require_no_transaction(&state)?;
     let record = enrollment::status(host, &state, name, Some(options));
     if record["state"] != "complete" {
         return Err(Failure::refused(format!(
@@ -86,6 +91,17 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         )));
     }
     enrollment::require_stopped(host, &state, name)?;
+    proxy_change::require_no_transaction(&state)?;
+    if proxy_change::pending(&state)? == Some("attach") {
+        return Err(Failure::refused(format!(
+            "{name}: cancel the scheduled attachment with sudo vmnook model proxy detach {name} before configuring direct access"
+        )));
+    }
+    if proxy_change::using_proxy(&root)? {
+        return Err(Failure::refused(format!(
+            "{name}: detach the model proxy before configuring direct provider access"
+        )));
+    }
     let allowed = args
         .get_many::<String>("allow_ip")
         .into_iter()
@@ -93,28 +109,11 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         .map(String::as_str);
     let replace_key = args.get_flag("replace_key");
     enrollment::with_guest_disk(host, &root, &state, name, |disk| {
-        let bundle = disk.join("opt/harness/lib/node_modules/@deepseek-ai");
-        let harness =
-            read_guest(disk, &bundle.join("dsh/package.json"), 1 << 20)?.unwrap_or_default();
-        let package: Value = serde_json::from_slice(&harness).unwrap_or(Value::Null);
-        let plugin = bundle.join(format!("dsh-{}/package.json", provider.entry));
-        if package["version"] != "0.2.2-rc.5" || open_guest(disk, &plugin)?.is_none() {
-            return Err(Failure::refused(
-                "Use the supported Harness release with the selected provider plugin installed",
-            ));
-        }
+        require_harness(disk, provider)?;
         let account = GuestAccount::read(disk, name)?;
-        let profile_path = account.home.join(".dsh/profiles/web/cordis.patch.yml");
+        let (profile_path, profile) = account.web_profile()?;
         let key_path = account.home.join(".config/dsh").join(provider.key_file);
-        let profile = account
-            .open(&profile_path, false)?
-            .map(|file| {
-                platform::read_bounded(file, 1 << 20)
-                    .map_err(|_| Failure::refused("Harness web profile is too large"))
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let new_profile = configure_profile(&profile, provider, requested)?;
+        let new_profile = configure_profile(&profile, provider, requested, None)?;
         let key = account.open(&key_path, true)?;
         let policy_directory = crate::identity::accounts::policy_dir(host);
         let policy_file = policy_directory.join(format!("{name}.json"));
@@ -206,6 +205,187 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     Ok(0)
 }
 
+fn require_harness(disk: &Path, provider: Provider) -> Result<()> {
+    let bundle = disk.join("opt/harness/lib/node_modules/@deepseek-ai");
+    let harness = read_guest(disk, &bundle.join("dsh/package.json"), 1 << 20)?.unwrap_or_default();
+    let package: Value = serde_json::from_slice(&harness).unwrap_or(Value::Null);
+    let plugin = bundle.join(format!("dsh-{}/package.json", provider.entry));
+    if package["version"] != "0.2.2-rc.5" || open_guest(disk, &plugin)?.is_none() {
+        return Err(Failure::refused(
+            "Use the supported Harness release with the selected provider plugin installed",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn configure_proxy_guest(
+    disk: &Path,
+    name: &str,
+    gateway: &str,
+    trusted_ca: &[u8],
+    token: &str,
+) -> Result<()> {
+    let guest = prepare_proxy_guest(disk, name, gateway)?;
+    if let Some(direct) = guest.direct {
+        guest
+            .account
+            .write(&guest.saved, &serde_json::to_vec(&direct)?, false)?;
+    }
+    guest.account.write(&guest.ca, trusted_ca, true)?;
+    guest.account.write(&guest.key, token.as_bytes(), true)?;
+    guest.account.write(&guest.path, &guest.profile, true)
+}
+
+pub(crate) fn check_proxy_guest(disk: &Path, name: &str, gateway: &str) -> Result<()> {
+    prepare_proxy_guest(disk, name, gateway).map(|_| ())
+}
+
+struct ProxyGuest {
+    account: GuestAccount,
+    path: PathBuf,
+    profile: Vec<u8>,
+    ca: PathBuf,
+    key: PathBuf,
+    saved: PathBuf,
+    direct: Option<DirectModel>,
+}
+
+fn prepare_proxy_guest(disk: &Path, name: &str, gateway: &str) -> Result<ProxyGuest> {
+    require_harness(disk, OPENCODE)?;
+    let account = GuestAccount::read(disk, name)?;
+    let (path, profile) = account.web_profile()?;
+    let base = format!(
+        "https://{gateway}:{}{}",
+        proxy::managed::PORT,
+        proxy::managed::PREFIX
+    );
+    let profile = configure_profile(&profile, OPENCODE, OPENCODE.default, Some(&base))?;
+    let config = account.home.join(".config/dsh");
+    let ca = config.join("model-proxy-ca.pem");
+    let key = config.join(OPENCODE.key_file);
+    let saved = config.join(DIRECT_MODEL_FILENAME);
+    let prior_key = account.read_file(&key, true, 8192)?;
+    let prior_ca = account.read_file(&ca, false, 64 << 10)?;
+    let direct =
+        if account.open(&saved, true)?.is_none() && !proxy_token(name, prior_key.as_deref()) {
+            Some(DirectModel {
+                profile: account.read_file(&path, false, 1 << 20)?,
+                key: prior_key,
+                ca: prior_ca,
+            })
+        } else {
+            None
+        };
+    Ok(ProxyGuest {
+        account,
+        path,
+        profile,
+        ca,
+        key,
+        saved,
+        direct,
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+struct DirectModel {
+    profile: Option<Vec<u8>>,
+    key: Option<Vec<u8>>,
+    ca: Option<Vec<u8>>,
+}
+
+fn proxy_token(name: &str, value: Option<&[u8]>) -> bool {
+    value
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|token| token.split_once('.'))
+        .is_some_and(|(owner, secret)| owner == name && crate::identity::lower_hex(secret, 64))
+}
+
+pub(crate) fn restore_direct_guest(disk: &Path, name: &str) -> Result<()> {
+    let account = GuestAccount::read(disk, name)?;
+    let path = account.home.join(".dsh/profiles/web/cordis.patch.yml");
+    let config = account.home.join(".config/dsh");
+    let ca = config.join("model-proxy-ca.pem");
+    let key = config.join(OPENCODE.key_file);
+    let saved = config.join(DIRECT_MODEL_FILENAME);
+    let direct = if let Some(bytes) = account.read_file(&saved, true, 6 << 20)? {
+        serde_json::from_slice(&bytes)?
+    } else if proxy_token(name, account.read_file(&key, true, 8192)?.as_deref()) {
+        // The first automatic proxy release had no saved profile for new VMs.
+        DirectModel {
+            profile: None,
+            key: None,
+            ca: None,
+        }
+    } else {
+        return Ok(());
+    };
+    let input = account.read_file(&path, false, 1 << 20)?;
+    let profile = restore_model_profile(
+        input.as_deref().unwrap_or_default(),
+        direct.profile.as_deref(),
+    )?;
+    account.restore(&path, profile.as_deref(), false)?;
+    account.restore(&ca, direct.ca.as_deref(), false)?;
+    account.restore(&key, direct.key.as_deref(), true)?;
+    account.restore(&saved, None, true)?;
+    Ok(())
+}
+
+fn restore_model_profile(current: &[u8], original: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    const DEFAULT: &str = "agent-default-model";
+    let mut rows = profile_entries(current)?;
+    let saved = profile_entries(original.unwrap_or_default())?;
+    let settings = [
+        (DEFAULT, &["config", "provider"][..]),
+        (DEFAULT, &["config", "model"][..]),
+        (OPENCODE.entry, &["config", "providers", OPENCODE.name][..]),
+    ];
+    let selected_proxy = rows
+        .iter()
+        .any(|row| row["id"] == DEFAULT && row["config"]["provider"] == OPENCODE.route);
+    for (id, path) in settings {
+        let previous = saved.iter().find(|row| row["id"] == id);
+        if id == DEFAULT && previous.is_none() && !selected_proxy {
+            continue;
+        }
+        let row = entry(&mut rows, id);
+        restore_profile_field(row, previous.and_then(Yaml::as_mapping), path)?;
+        if previous.is_none() && row.len() == 1 {
+            rows.retain(|entry| entry["id"] != id);
+        }
+    }
+    if rows == saved {
+        return Ok(original.map(<[u8]>::to_vec));
+    }
+    serde_yaml_ng::to_string(&rows)
+        .map(|yaml| Some(yaml.into_bytes()))
+        .map_err(|_| Failure::failed("Could not restore the Harness web profile"))
+}
+
+fn restore_profile_field(
+    current: &mut Mapping,
+    original: Option<&Mapping>,
+    path: &[&str],
+) -> Result<()> {
+    let (name, rest) = path.split_first().unwrap();
+    let previous = original.and_then(|map| map.get(*name));
+    if rest.is_empty() {
+        if let Some(value) = previous {
+            current.insert(yaml_str(name), value.clone());
+        } else {
+            current.remove(*name);
+        }
+    } else if previous.is_some() || current.contains_key(*name) {
+        let branch = mapping(current, name, "Invalid Harness model settings")?;
+        restore_profile_field(branch, previous.and_then(Yaml::as_mapping), rest)?;
+        if branch.is_empty() && previous.is_none() {
+            current.remove(*name);
+        }
+    }
+    Ok(())
+}
+
 fn new_policy(host: &Host, metadata: &Value, name: &str) -> Result<Value> {
     let epoch = policy::new_epoch()?;
     let digest = policy::digest_metadata(host, metadata, name, &epoch)?;
@@ -278,6 +458,37 @@ struct GuestAccount {
 }
 
 impl GuestAccount {
+    fn read_file(&self, path: &Path, private: bool, limit: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .open(path, private)?
+            .map(|file| platform::read_bounded(file, limit))
+            .transpose()?)
+    }
+
+    fn restore(&self, path: &Path, bytes: Option<&[u8]>, private: bool) -> Result<()> {
+        let exists = self.open(path, private)?.is_some();
+        if let Some(bytes) = bytes {
+            self.write(path, bytes, true)?;
+        } else if exists {
+            fs::remove_file(path)?;
+            File::open(path.parent().unwrap())?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn web_profile(&self) -> Result<(PathBuf, Vec<u8>)> {
+        let path = self.home.join(".dsh/profiles/web/cordis.patch.yml");
+        let contents = self
+            .open(&path, false)?
+            .map(|file| {
+                platform::read_bounded(file, 1 << 20)
+                    .map_err(|_| Failure::refused("Harness web profile is too large"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok((path, contents))
+    }
+
     fn read(root: &Path, name: &str) -> Result<Self> {
         let raw = read_guest(root, &root.join("etc/passwd"), 1 << 20)?.unwrap_or_default();
         let data = String::from_utf8_lossy(&raw);
@@ -633,13 +844,13 @@ impl Route {
     }
 }
 
-fn configure_profile(bytes: &[u8], provider: Provider, requested: &str) -> Result<Vec<u8>> {
+fn profile_entries(bytes: &[u8]) -> Result<Vec<Yaml>> {
     let bad_yaml = || Failure::refused("Unsupported Harness profile YAML, tags or duplicate keys");
     if !plain_yaml(bytes) {
         return Err(bad_yaml());
     }
     let raw: Yaml = serde_yaml_ng::from_slice(bytes).map_err(|_| bad_yaml())?;
-    let mut entries = match raw {
+    let entries = match raw {
         Yaml::Null
             if bytes.split(|byte| *byte == b'\n').all(|line| {
                 line.iter()
@@ -665,6 +876,19 @@ fn configure_profile(bytes: &[u8], provider: Provider, requested: &str) -> Resul
         if !ids.insert(id) {
             return Err(Failure::refused("Duplicate Harness web profile entry IDs"));
         }
+    }
+    Ok(entries)
+}
+
+fn configure_profile(
+    bytes: &[u8],
+    provider: Provider,
+    requested: &str,
+    proxy_base_url: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut entries = profile_entries(bytes)?;
+    for row in &entries {
+        let id = row["id"].as_str().unwrap();
         if [provider.entry, "agent-default-model"].contains(&id)
             && row.get("disabled").is_some_and(yaml_truthy)
         {
@@ -690,15 +914,22 @@ fn configure_profile(bytes: &[u8], provider: Provider, requested: &str) -> Resul
         let routes = mapping(options, "providers", "Invalid llm-pi-ai providers mapping")?;
         let route = mapping(routes, provider.name, "Invalid OpenCode Go provider config")?;
         let fixed = [
-            ("baseURL", "https://opencode.ai/inference/go/openai/v1"),
+            ("baseURL", proxy_base_url.unwrap_or(OPENCODE_GO_BASE_URL)),
             ("api", "openai-completions"),
             ("apiKeyEnv", "OPENCODE_GO_API_KEY"),
         ];
         if route.contains_key("apiKey")
             || fixed.iter().any(|(key, value)| {
-                route
-                    .get(*key)
-                    .is_some_and(|existing| existing.as_str() != Some(value))
+                route.get(*key).is_some_and(|existing| {
+                    if existing.as_str() == Some(value) {
+                        return false;
+                    }
+                    !(*key == "baseURL"
+                        && proxy_base_url.is_some()
+                        && existing.as_str().is_some_and(|url| {
+                            url == OPENCODE_GO_BASE_URL || proxy_base_url_for_slot(url)
+                        }))
+                })
             })
         {
             return Err(Failure::refused(
@@ -793,6 +1024,14 @@ fn configure_profile(bytes: &[u8], provider: Provider, requested: &str) -> Resul
         .map_err(|_| Failure::refused("Cannot safely serialize the Harness web profile"))
 }
 
+fn proxy_base_url_for_slot(url: &str) -> bool {
+    let suffix = format!(":{}{}", proxy::managed::PORT, proxy::managed::PREFIX);
+    url.strip_prefix("https://172.16.0.")
+        .and_then(|value| value.strip_suffix(&suffix))
+        .and_then(|octet| octet.parse::<u8>().ok())
+        .is_some_and(|octet| octet % 4 == 1)
+}
+
 fn yaml_str(value: &str) -> Yaml {
     Yaml::String(value.to_owned())
 }
@@ -878,10 +1117,103 @@ pub(crate) fn plain_yaml(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_changes_restore_a_guest_profile_and_credential() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let disk = tempfile::tempdir().unwrap();
+        let root = disk.path();
+        let home = root.join("home/user");
+        fs::create_dir_all(&home).unwrap();
+        change_owner(&File::open(&home).unwrap(), 1000, 1000).unwrap();
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(
+            root.join("etc/passwd"),
+            "demo:x:1000:1000::/home/user:/bin/sh\n",
+        )
+        .unwrap();
+        let packages = root.join("opt/harness/lib/node_modules/@deepseek-ai");
+        fs::create_dir_all(packages.join("dsh")).unwrap();
+        fs::create_dir_all(packages.join("dsh-llm-pi-ai")).unwrap();
+        fs::write(
+            packages.join("dsh/package.json"),
+            br#"{"version":"0.2.2-rc.5"}"#,
+        )
+        .unwrap();
+        fs::write(packages.join("dsh-llm-pi-ai/package.json"), b"{}").unwrap();
+        let account = GuestAccount::read(root, "demo").unwrap();
+        let path = home.join(".dsh/profiles/web/cordis.patch.yml");
+        let key = home.join(".config/dsh/opencode-go-api-key");
+        let ca = home.join(".config/dsh/model-proxy-ca.pem");
+        let direct = configure_profile(b"", OPENCODE, OPENCODE.default, None).unwrap();
+        account.write(&path, &direct, false).unwrap();
+        account.write(&key, b"fixture-direct-key", false).unwrap();
+        for gateway in ["172.16.0.1", "172.16.0.5"] {
+            let token = proxy::managed::token("demo").unwrap();
+            configure_proxy_guest(root, "demo", gateway, b"fixture-ca", &token).unwrap();
+            assert_ne!(fs::read(&path).unwrap(), direct);
+            assert_eq!(fs::read(&key).unwrap(), token.as_bytes());
+        }
+        let current = fs::read(&path).unwrap();
+        let mut rows = profile_entries(&current).unwrap();
+        let navigation = entry(&mut rows, "navigation");
+        navigation.insert(
+            yaml_str("config"),
+            serde_yaml_ng::from_str("{mode: compact}").unwrap(),
+        );
+        let routes = entry(&mut rows, OPENCODE.entry);
+        let config = mapping(routes, "config", "").unwrap();
+        let providers = mapping(config, "providers", "").unwrap();
+        providers.insert(
+            yaml_str("other"),
+            serde_yaml_ng::from_str("{displayName: Other}").unwrap(),
+        );
+        account
+            .write(
+                &path,
+                serde_yaml_ng::to_string(&rows).unwrap().as_bytes(),
+                true,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            restore_direct_guest(root, "demo").unwrap();
+            let rows = profile_entries(&fs::read(&path).unwrap()).unwrap();
+            let original = profile_entries(&direct).unwrap();
+            assert_eq!(rows[0], original[0]);
+            assert_eq!(
+                rows[1]["config"]["providers"][OPENCODE.name],
+                original[1]["config"]["providers"][OPENCODE.name]
+            );
+            assert_eq!(
+                rows[1]["config"]["providers"]["other"]["displayName"].as_str(),
+                Some("Other")
+            );
+            assert_eq!(rows[2]["config"]["mode"].as_str(), Some("compact"));
+            assert_eq!(fs::read(&key).unwrap(), b"fixture-direct-key");
+            assert!(!ca.exists());
+        }
+    }
+
+    #[test]
+    fn opens_proxy_profile_on_both_initial_assignment_and_slot_move() {
+        let first = "https://172.16.0.1:18443/go/v1";
+        let next = "https://172.16.0.253:18443/go/v1";
+        let profile = configure_profile(b"", OPENCODE, OPENCODE.default, Some(first)).unwrap();
+        let profile = configure_profile(&profile, OPENCODE, OPENCODE.default, Some(next)).unwrap();
+        let data: Yaml = serde_yaml_ng::from_slice(&profile).unwrap();
+        assert_eq!(
+            data[1]["config"]["providers"]["opencode-go"]["baseURL"].as_str(),
+            Some(next)
+        );
+        assert!(configure_profile(&profile, OPENCODE, OPENCODE.default, None).is_err());
+    }
+
     #[test]
     fn profile_preserves_existing_entries_and_refuses_unsafe_overrides() {
         let input = b"- id: navigation\n  config:\n    mode: regular\n";
-        let result = configure_profile(input, OPENCODE, OPENCODE.default).unwrap();
+        let result = configure_profile(input, OPENCODE, OPENCODE.default, None).unwrap();
         let data: Yaml = serde_yaml_ng::from_slice(&result).unwrap();
         assert_eq!(data[0]["config"]["mode"].as_str(), Some("regular"));
         assert_eq!(data[1]["config"]["model"].as_str(), Some(OPENCODE.default));
@@ -899,7 +1231,7 @@ mod tests {
             "- id: agent-default-model\n  disabled: true\n",
         ] {
             assert!(
-                configure_profile(bad.as_bytes(), DEEPSEEK, DEEPSEEK.default).is_err(),
+                configure_profile(bad.as_bytes(), DEEPSEEK, DEEPSEEK.default, None).is_err(),
                 "{bad}"
             );
         }

@@ -1,5 +1,6 @@
 mod budget;
 pub mod install;
+pub(crate) mod managed;
 pub mod report;
 mod server;
 
@@ -86,7 +87,30 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
     require(data.is_object(), "configuration must be a JSON object")?;
     let (host, port) = parse_listen(&data["listen"])?;
     let log = Path::new(text(&data["log"]).ok_or("log must be a non-empty path")?);
-    let vms = object(&data["vms"]).ok_or("vms must be a non-empty object")?;
+    let managed_vms = match data.get("managed_vms") {
+        None => false,
+        Some(path) => {
+            require(
+                path.as_str().is_some_and(|path| {
+                    let path = Path::new(path);
+                    path.is_absolute()
+                        && path
+                            .components()
+                            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+                }),
+                "managed_vms must be an absolute VM storage path",
+            )?;
+            true
+        }
+    };
+    let vms = data["vms"]
+        .as_object()
+        .filter(|vms| managed_vms || !vms.is_empty())
+        .ok_or(if managed_vms {
+            "vms must be an object"
+        } else {
+            "vms must be a non-empty object"
+        })?;
     let mut hashes = HashSet::new();
     for (name, vm) in vms {
         require(!name.is_empty(), "VM names must be non-empty strings")?;
@@ -120,6 +144,17 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
             paths.insert(path),
             format!("route {name} repeats path {path}"),
         )?;
+        if let Some(model) = route.get("managed_default_model") {
+            require(
+                managed_vms
+                    && path == format!("{}/chat/completions", managed::PREFIX)
+                    && matches!(
+                        model.as_str(),
+                        Some("deepseek-v4.1-flash" | "deepseek-flash")
+                    ),
+                "managed_default_model is only supported for the managed chat route",
+            )?;
+        }
         let method = route.get("method").map_or(Some("POST"), Value::as_str);
         require(
             method.is_some_and(|method| {
@@ -196,7 +231,9 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
                 let name = text(name)
                     .ok_or_else(|| format!("models.allow.{model} has an invalid VM name"))?;
                 require(
-                    name == "*" || vms.contains_key(name),
+                    name == "*"
+                        || vms.contains_key(name)
+                        || managed_vms && crate::inspect::vm_name(name),
                     format!("models.allow.{model} names an unknown VM: {name}"),
                 )?;
             }

@@ -225,6 +225,7 @@ fn snapshot(
         )));
     }
     let _admission = platform::lifecycle_lock(&vm_root.join(".lifecycle"))?;
+    crate::model::proxy_change::require_no_transaction(&vm_root.join(".lifecycle"))?;
     private_directory(store)?;
     let store = store.canonicalize()?;
     let root = store.join(vm);

@@ -134,7 +134,9 @@ base=${1%/mount}
 base=${base##*/}
 if [ "$base" = enroll-root ]; then
     base=$(/bin/busybox mktemp -d /tmp/enrolled-XXXXXX)
-    exec /bin/mv "$1"/* "$base/"
+    /bin/mv "$1"/* "$base/"
+    test ! -f /tmp/fail-enroll-unmount
+    exit
 fi
 /bin/busybox mkdir "/tmp/$base"
 /bin/mv "$1"/* "/tmp/$base/"
@@ -193,6 +195,7 @@ elif [ "$1" = stop ]; then
     /bin/busybox rm -f "/tmp/active-$2"
     /bin/busybox rm -f /proc/9/stat
 elif [ "$1" = start ]; then
+    if [ "$2" = firecracker-proxy-guest.service ] && [ -f /tmp/fail-proxy-guest-start ]; then exit 1; fi
     /bin/busybox touch "/tmp/active-$2"
     /bin/busybox mkdir -p /proc/9
     printf '9 (firecracker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99\\n' > /proc/9/stat
@@ -294,7 +297,18 @@ case "$*" in
 esac""",
         "usr/sbin/ip6tables": """printf 'ip6tables %s\\n' "$*" >> /tmp/factory-actions""",
         "usr/sbin/conntrack": """printf 'conntrack %s\\n' "$*" >> /tmp/factory-actions""",
-        "usr/sbin/losetup": 'test "$1" = -j',
+        "usr/sbin/losetup": """test "$1" = -j || exit 1
+if [ -f /tmp/enroll-disk-busy ]; then printf '/dev/loop9\\n'; fi""",
+        "usr/sbin/chpasswd": """set -e
+if [ "$1" = --help ]; then
+    printf '%s\\n' '-P, --prefix PREFIX_DIR'
+    exit 0
+fi
+/bin/test "$1 $3 $4" = "-P -c YESCRYPT"
+IFS= read -r line
+/bin/test "$line" = 'detached:fixture-console-password'
+printf 'detached:$y$fixture:1:0:99999:7:::\\n' > "$2/etc/shadow"
+""",
         "usr/sbin/chroot": """case "$2" in
 /usr/sbin/useradd)
     printf '%s:x:1000:1000::/home/%s:/bin/bash\\n' "$6" "$6" >> "$1/etc/passwd"
@@ -434,6 +448,21 @@ esac""",
 
     def run(*args, **kwargs):
         return subprocess.run([*public, *args], capture_output=True, text=True, timeout=40, **kwargs)
+
+    [guest_disk] = (root / "tmp").glob(".creating-detached-*")
+    put(guest_disk, "etc/shadow", b"detached:!:1:0:99999:7:::\n", 0o600)
+    state = put(vm, ".lifecycle/registry.json", b'{"phase":"suspended","snapshot":"active"}', 0o600)
+    blocked = run("guest-password", "set", "detached")
+    assert blocked.returncode == 3 and "retire its active snapshot" in blocked.stderr, blocked
+    state.write_text('{"phase":"stopped"}')
+    mounts = set((root / "tmp").glob("enrolled-*"))
+    enrolled = record.read_bytes()
+    result = password_pty([*public, "guest-password", "set", "detached"],
+                          b"Console password for detached: ", b"fixture-console-password")
+    assert b"detached: guest console password set" in result, result
+    [changed] = set((root / "tmp").glob("enrolled-*")) - mounts
+    assert (changed / "etc/shadow").read_bytes().startswith(b"detached:$y$")
+    assert record.read_bytes() == enrolled
 
     owner_key = put(root, "owner.pub", b"ssh-ed25519 " + base64.b64encode(
         b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))) + b" fixture owner\n")
@@ -986,6 +1015,125 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
     assert result.returncode == 0 and proxy_unit.is_file(), result
     result = run(*proxy, "--remove")
     assert result.returncode == 0 and not proxy_unit.exists() and proxy_config.is_file(), result
+
+    managed = root / "etc/vmnook-model-proxy-managed"
+    managed.mkdir(mode=0o700)
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-noenc", "-days", "1", "-subj", "/CN=Fixture Model Proxy",
+        "-keyout", str(managed / "server.key"), "-out", str(managed / "ca.pem"),
+    ], check=True, capture_output=True)
+    (managed / "ca.pem").chmod(0o600)
+    config = json.loads(proxy_config.read_text())
+    config.update({
+        "listen": "0.0.0.0:18443", "vms": {}, "managed_vms": "/srv/ssd/vms",
+        "tls": {"cert": "/etc/vmnook-model-proxy-managed/ca.pem",
+                "key": "/etc/vmnook-model-proxy-managed/server.key"},
+        "models": {"default": "deepseek-v4.1-flash",
+                   "allow": {"deepseek-v4.1-flash": ["proxy-guest"], "deepseek-flash": ["another-guest"]}},
+    })
+    managed_config = put(root, "etc/vmnook-model-proxy-managed/config.json", json.dumps(config).encode(), 0o600)
+    model_proxy = ("model", "proxy")
+    result = run(*model_proxy, "enable")
+    assert result.returncode == 0 and "Service: active" in result.stdout, result
+    result = run(*model_proxy, "provider", "deepseek")
+    assert result.returncode == 3 and "models.allow.deepseek-flash" in result.stderr, result
+    assert json.loads(managed_config.read_text()) == config
+    config["models"]["allow"]["deepseek-flash"] = ["proxy-guest"]
+    managed_config.write_text(json.dumps(config))
+    transcript = password_pty([*public, *model_proxy, "provider", "deepseek"],
+                              b"deepseek API key: ", b"fixture-deepseek-key", repeat=False)
+    assert b"Model proxy provider: deepseek (deepseek-flash)" in transcript, transcript
+    route = json.loads((managed / "config.json").read_text())["routes"]["go"]
+    assert route["upstream"] == "https://api.deepseek.com/chat/completions"
+    assert route["managed_default_model"] == "deepseek-flash"
+    result = subprocess.run([*public, "create", "proxy-guest", "--class", "test", "--template", image_path],
+                            capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0 and "assigning a slot will configure the model proxy" in result.stdout, result
+    metadata_file = root / "srv/ssd/vms/proxy-guest/vm.json"
+    [mock_disk] = (root / "tmp").glob(".creating-proxy-guest-*")
+    manifest = mock_disk / "opt/harness/lib/node_modules/@deepseek-ai/dsh/package.json"
+    supported = manifest.read_bytes()
+    before_assign = metadata_file.read_bytes()
+    manifest.write_text('{"version":"unsupported"}')
+    result = run("slot", "assign", "1", "proxy-guest")
+    assert result.returncode == 3 and "supported Harness release" in result.stderr, result
+    assert metadata_file.read_bytes() == before_assign
+    manifest.write_bytes(supported)
+    mounts = set((root / "tmp").glob("enrolled-*"))
+    actions = root / "tmp/factory-actions"
+    restarts = actions.read_text().count("restart vmnook-model-proxy.service")
+    result = run("slot", "assign", "1", "proxy-guest")
+    assert result.returncode == 0, result
+    [guest] = [disk for disk in set((root / "tmp").glob("enrolled-*")) - mounts
+               if (disk / "home/proxy-guest/.config/dsh/opencode-go-api-key").exists()]
+    home = guest / "home/proxy-guest"
+    profile = (home / ".dsh/profiles/web/cordis.patch.yml").read_text()
+    assert "https://172.16.0.5:18443/go/v1" in profile, profile
+    assert (home / ".config/dsh/model-proxy-ca.pem").read_bytes() == (managed / "ca.pem").read_bytes()
+    token_file = home / ".config/dsh/opencode-go-api-key"
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+    token = token_file.read_bytes()
+    metadata = json.loads(metadata_file.read_text())
+    assert metadata["model_proxy_token_sha256"] == hashlib.sha256(token).hexdigest()
+    assert metadata["egress"] == [{"type": "model-proxy", "destination": "172.16.0.5", "port": 18443,
+                                   "reason": "Managed Harness model proxy"}]
+    assert run("policy", "check", "proxy-guest").returncode == 0
+    registry = put(metadata_file.parent, ".lifecycle/registry.json",
+                   b'{"phase":"suspended","snapshot":"fixture-memory"}', 0o600)
+    result = run(*model_proxy, "detach", "proxy-guest")
+    assert result.returncode == 0 and "scheduled" in result.stdout, result
+    assert json.loads(run("status", "proxy-guest", "--json").stdout)["pending_model_proxy"] == "detach"
+    assert json.loads(metadata_file.read_text()) == metadata
+    assert json.loads(registry.read_text())["snapshot"] == "fixture-memory"
+    registry.write_text('{"phase":"stopped"}')
+    subprocess.run(["cp", "-a", f"{home}/.", str(mock_disk / "home/proxy-guest")], check=True)
+    mounts = set((root / "tmp").glob("enrolled-*"))
+    failed_start = root / "tmp/fail-proxy-guest-start"
+    failed_start.touch()
+    result = run("start", "proxy-guest")
+    assert result.returncode != 0 and "systemctl start" in result.stderr, result
+    failed_start.unlink()
+    assert not (metadata_file.parent / ".lifecycle/model-proxy-change.json").exists()
+    [detached_guest] = set((root / "tmp").glob("enrolled-*")) - mounts
+    assert not (detached_guest / "home/proxy-guest/.config/dsh/opencode-go-api-key").exists()
+    assert "model_proxy_token_sha256" not in json.loads(metadata_file.read_text())
+    assert json.loads(metadata_file.read_text())["egress"] == []
+
+    registry.write_text('{"phase":"suspended","snapshot":"fixture-memory"}')
+    result = run(*model_proxy, "attach", "proxy-guest")
+    assert result.returncode == 0 and "scheduled" in result.stdout, result
+    registry.write_text('{"phase":"stopped"}')
+    result = run("model", "set", "proxy-guest", "--provider", "opencode-go")
+    assert result.returncode == 3 and "cancel the scheduled attachment" in result.stderr, result
+    fail_unmount = root / "tmp/fail-enroll-unmount"
+    fail_unmount.touch()
+    result = run(*model_proxy, "attach", "proxy-guest")
+    assert result.returncode == 1 and "umount" in result.stderr, result
+    fail_unmount.unlink()
+    journal = metadata_file.parent / ".lifecycle/model-proxy-change.json"
+    unfinished = journal.read_bytes()
+    assert "before" in json.loads(unfinished)
+    disk_busy = root / "tmp/enroll-disk-busy"
+    disk_busy.touch()
+    result = run(*model_proxy, "attach", "proxy-guest")
+    assert result.returncode == 3 and "disk is already attached" in result.stderr, result
+    disk_busy.unlink()
+    assert journal.read_bytes() == unfinished
+    result = run(*model_proxy, "detach", "proxy-guest")
+    assert result.returncode == 3 and "Finish the current model proxy change" in result.stderr, result
+    assert journal.read_bytes() == unfinished
+    result = run(*model_proxy, "attach", "proxy-guest")
+    assert result.returncode == 0 and "applied" in result.stdout, result
+    assert json.loads(metadata_file.read_text())["model_proxy_token_sha256"] != hashlib.sha256(token).hexdigest()
+    assert run("slot", "release", "proxy-guest").returncode == 0
+    metadata = json.loads(metadata_file.read_text())
+    assert "model_proxy_token_sha256" not in metadata and metadata["egress"] == []
+    assert actions.read_text().count("restart vmnook-model-proxy.service") == restarts
+    assert run(*model_proxy, "disable").returncode == 0
+    assert (managed / "config.json").is_file()
+    assert run(*proxy, "--remove").returncode == 0
+
     audit = ("host", "install-harness-audit-rsyslog")
     audit_conf = root / "etc/rsyslog.d/40-harness-audit.conf"
     result = run(*audit, "invalid.example;name")

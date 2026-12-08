@@ -115,14 +115,19 @@ with tempfile.TemporaryDirectory() as temporary:
             "wrong-source": {"token_sha256": hashlib.sha256(other_token.encode()).hexdigest(),
                              "source_ip": "127.0.0.2"},
         },
+        "managed_vms": str(root / "vms"),
         "routes": {
             "generation": {"path": "/v1/chat/completions", "method": "POST", "upstream": f"{addr}/synthetic",
                            "auth": "bearer", "forward": ["Content-Type", "Cookie", "X-Api-Key", "Authorization"],
                            "headers": {"Authorization": f"Bearer {provider_key}"}},
+            "deepseek": {"path": "/go/v1/chat/completions", "upstream": f"{addr}/synthetic", "auth": "bearer",
+                         "headers": {"Authorization": f"Bearer {provider_key}"},
+                         "managed_default_model": "deepseek-flash"},
         },
-        "models": {"default": "fixture-model", "allow": {"fixture-model": ["fixture"]}},
+        "models": {"default": "fixture-model", "allow": {"fixture-model": ["fixture"], "deepseek-flash": ["fixture"]}},
         "budget": {"monthly_usd": 1.0, "max_input_tokens": 5000, "max_output_tokens": 900,
-                   "prices": {"fixture-model": {"input": 1.0, "output": 2000.0}}, "state": str(ledger)},
+                   "prices": {"fixture-model": {"input": 1.0, "output": 2000.0},
+                              "deepseek-flash": {"input": 1.0, "output": 2000.0}}, "state": str(ledger)},
     }
     config_path.write_text(json.dumps(config))
     config_path.chmod(0o600)
@@ -164,6 +169,20 @@ with tempfile.TemporaryDirectory() as temporary:
         process = run_proxy()
         assert request(secret="invalid-token")[0] == 401
         assert request(secret=other_token)[0] == 403
+        managed_token = "workspace." + "a" * 64
+        assert request(secret=managed_token)[0] == 401
+        workspace = root / "vms/workspace"
+        workspace.mkdir(parents=True)
+        registration = workspace / "vm.json"
+        registration.write_text(json.dumps({
+            "name": "workspace", "class": "member", "slot": 0, "guest": "172.16.0.2",
+            "gateway": "172.16.0.1", "assignment_generation": "fixture",
+            "managed_model_proxy": True,
+            "model_proxy_token_sha256": hashlib.sha256(managed_token.encode()).hexdigest(),
+        }))
+        assert request(secret=managed_token)[0] == 403  # Live registration, wrong source.
+        registration.unlink()
+        assert request(secret=managed_token)[0] == 401
         assert request(method="GET")[1]["allow"] == "POST"
         assert request(payload={})[0] == 400
         assert request(payload={"model": "unlisted-model"})[0] == 403
@@ -177,6 +196,9 @@ with tempfile.TemporaryDirectory() as temporary:
         assert sent == body and forwarded["authorization"] == "Bearer " + provider_key
         assert forwarded["x-provider-session"] == "fixture-local-session" and "cookie" not in forwarded
         assert "x-api-key" not in forwarded
+        assert request(path="/go/v1/chat/completions",
+                       payload={**body, "model": "deepseek-v4.1-flash"})[0] == 200
+        assert all_requests[-1][1]["model"] == "deepseek-flash"
         wait_for(lambda: json.loads(ledger.read_text())["spent_usd"] > 0)
 
         assert request(payload={**body, "fixture": "client_error"})[0] == 400
@@ -209,7 +231,7 @@ with tempfile.TemporaryDirectory() as temporary:
         _, later = process.communicate(timeout=10)
         assert process.returncode == 0
         data = "\n".join([metadata.read_text(), events.read_text(), stderr.decode(), later.decode()])
-        for secret in [token, provider_key, "fixture-request-content", "fixture-local-session",
+        for secret in [token, managed_token, provider_key, "fixture-request-content", "fixture-local-session",
                        "guest-header-secret", "guest-cookie-secret"]:
             assert secret not in data, secret
         ledger.write_text("invalid ledger")

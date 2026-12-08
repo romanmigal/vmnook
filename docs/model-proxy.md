@@ -1,83 +1,83 @@
 # Host model proxy
 
-The proxy keeps the upstream credential on the host. A member or test guest uses its own token over HTTPS from its configured source IP. The proxy checks both, adds the upstream credential and streams the response. TLS terminates on the host, so the proxy can read the request and response while forwarding.
+Run these commands on the VMNook host. The proxy stores the provider API key on the host and gives each connected VM its own token.
 
-## Configuration
+## Enable automatic setup
 
-Copy the [example config](../scripts/vmnook-model-proxy.json.example) and replace its synthetic settings. The installer expects a regular file owned by the installing user, mode `0600`. The usual path is `/etc/vmnook-model-proxy.json`.
-
-| Field | What to set |
-| --- | --- |
-| `listen` | Literal IP and port, as a string or a `host`/`port` object. Guest access uses TCP/18443. A non-loopback listener requires TLS. |
-| `tls` | Absolute paths `cert` and `key`. The key must be mode `0600`. Include each guest gateway IP used by clients in the certificate's subject alternative names. Keep the files outside temporary directories because the service has a private temporary directory. |
-| `vms` | One entry per VM with `source_ip` and `token_sha256`. Optional VM `headers` override route headers. Install only that VM's token in its Harness profile. |
-| `routes` | Guest `path`, provider `upstream` URL, `auth` (`bearer` or `x-api-key`), and optional `method` (`POST` by default, or `GET`). Set a nonempty `headers` object with the upstream credential, and list allowed incoming headers in `forward`. |
-| `log` | Metadata file directly inside `/var/log/vmnook-model-proxy` for the installed unit. |
-| `timeouts` | Optional `connect` and `total` timeouts in seconds. |
-
-A nonmatching token gets HTTP 401. A valid token from the wrong address gets 403. Use a unique random token for each VM and a lowercase SHA-256 digest of the exact token bytes. Configure only approved upstream routes.
-
-## Install, status, stop
-
-Install VMNook on the host using the [quick setup guide](quick-setup-guide.md#1-install). Use the example configuration from the checkout as a starting point.
+The first activation defaults to **OpenCode Go** and prompts for its API key with hidden input.
 
 ```bash
-sudo install -m 0600 scripts/vmnook-model-proxy.json.example /etc/vmnook-model-proxy.json
-sudoedit /etc/vmnook-model-proxy.json
-sudo vmnook host model-proxy --config /etc/vmnook-model-proxy.json --check
-sudo vmnook host install-model-proxy --dry-run
-sudo vmnook host install-model-proxy
-systemctl status vmnook-model-proxy.service --no-pager
-sudo journalctl -u vmnook-model-proxy.service -n 50 --no-pager
+sudo vmnook model proxy enable
 ```
 
-The installer validates the TLS files, enables the proxy and configures a host firewall guard for guest traffic on TCP/18443. For OpenCode Go, include `x-opencode-session` in the route's `forward` list if the guest supplies it. The proxy drops incoming credentials, cookies and the `Host` header before forwarding.
-
-Use the [runbook](runbook.md#host-model-proxy) to add the per-VM egress rule, trust the CA, change the Harness profile and verify the cutover. To switch back to direct access after revocation, issue a fresh provider key and set the direct profile and egress while the VM is stopped. Stop the proxy service only after switching or stopping its clients.
+To start with the official DeepSeek API, select it on first activation and enter a DeepSeek API key.
 
 ```bash
-sudo systemctl stop vmnook-model-proxy.service
+sudo vmnook model proxy enable --provider deepseek
 ```
 
-## Monthly budget
+VMNook creates the TLS certificate and enables the service at boot. Running `enable` again reuses the saved provider and key.
 
-The optional `budget` block sets a shared `monthly_usd` limit, `warn_at` fraction, `timezone`, absolute `state` and `event_log` paths, token ceilings (`max_input_tokens` and `max_output_tokens`), and `prices` by model with `input` and `output` in USD per million tokens. Use the operator-approved price table for the configured provider and preserve the existing ledger when reinstalling.
+The managed route allows only the configured default model unless an explicit host model policy permits other models.
 
-Before each call, the proxy reserves an upper bound based on the request size and the output cap. Unknown prices, oversized requests and insufficient balance are refused before contacting the provider. A response with usage settles the reservation. Missing usage, failed calls, or reservations left active at restart leave funds held. Put the state and event log files in the service log directory. Spent, reserved and held amounts count against the cap. A corrupt ledger prevents startup. The warning is a ledger event, and the next month starts a new period in the configured time zone.
-
-## Model policy
-
-The optional `models` block limits each guest to specified model IDs.
-
-```json
-{
-  "models": {
-    "default": "deepseek-v4.1-flash",
-    "allow": { "deepseek-v4.1-flash": ["*"] }
-  }
-}
-```
-
-Use `["*"]` for every configured VM, a list of VM names for a subset, and `[]` to deny a model. An absent model ID is denied. `default` documents the intended model. Set the actual default in the Harness profile. A denied request returns `403 model_not_allowed` before budget reservation and provider access. Restart the proxy after editing policy and inspect it with `sudo vmnook model policy --vm demo`.
-
-## Monthly report
-
-Use the reporting command for proxy-derived usage by VM, model and day. Optionally pass provider export data with `--provider-csv PATH`. That export is a separate account total. It may include other routes, traffic or pricing.
+New `member` and `test` VMs created while the proxy is running connect automatically when you assign a network slot. This example uses slot 2. Check that the slot is free before assigning it.
 
 ```bash
-sudo vmnook host model-usage-report \
-  --proxy-log /var/log/vmnook-model-proxy/requests.jsonl \
-  --month 2026-01 --tz UTC --json-out report.json --markdown-out report.md
+vmnook create model-demo
+sudo vmnook slot status
+sudo vmnook slot assign 2 model-demo
 ```
 
-The report deduplicates request IDs and flags missing usage, unknown prices, uncertain outcomes and invalid lines. It estimates cost from the versioned price table.
+If the guest template or Harness profile is incompatible with the proxy, slot assignment stops before reserving the slot. Fix the profile or detach the VM before assigning a slot for direct access.
 
-## Metadata schema
+## Stop or disable the proxy
 
-The proxy writes JSONL with UTC `ts`, `request_id`, `vm`, `route`, `model`, `upstream_status`, `duration_ms`, `usage` and `uncertain`. Policy decisions add `policy`. Failures add an `error` code. If an outcome is uncertain, the provider may have processed the call. The proxy does not retry it. The log contains no request or response bodies, headers or credentials.
+Stop the proxy and disable its start at boot.
 
 ```bash
-sudo tail -n 5 /var/log/vmnook-model-proxy/requests.jsonl
+sudo vmnook model proxy disable
 ```
 
-Host access and administrative events are in the [audit log](audit.md).
+All attached VMs lose access to the proxy while it is off. Their registrations are kept. Run `sudo vmnook model proxy enable` to restore access. To restore direct access for one VM, use the detach command below.
+
+## Change the upstream provider
+
+To switch to the official DeepSeek API, run this command and enter a DeepSeek API key. The proxy sends the model ID `deepseek-flash`.
+
+```bash
+sudo vmnook model proxy provider deepseek
+```
+
+To switch back to OpenCode Go, choose `opencode-go` and enter its API key. The proxy sends `deepseek-v4.1-flash`.
+
+```bash
+sudo vmnook model proxy provider opencode-go
+```
+
+VMNook applies the change to attached VMs. If the proxy is running, it restarts, so let active requests finish first.
+
+If the host has an explicit model allowlist, the new default model must already allow the VMs that could use the previous default. VMNook refuses the switch if the policy would cut off those VMs.
+
+## Add a VM to an existing proxy
+
+Enable the host proxy, then attach an existing `member` or `test` VM. VMNook saves the guest's prior direct profile and credentials on its disk and records its direct model egress rules. The VM gets a proxy token and a rule to reach the proxy through its gateway.
+
+```bash
+sudo vmnook model proxy attach prompt-demo
+```
+
+Detach one VM from the proxy and restore its previous direct settings. Edits to unrelated entries in the Harness profile are preserved. A VM created with the proxy and no prior direct settings needs a [separate provider setup](quick-setup-guide.md#32-configure-the-provider-in-the-vm) before it can make model requests directly.
+
+```bash
+sudo vmnook model proxy detach prompt-demo
+```
+
+For a stopped VM, the command applies the change immediately. For a running or suspended VM, the change is scheduled. A resume keeps the current route. Finish any work, shut the VM down normally, and start it from disk to apply the change. Use `vmnook status` to see a scheduled change.
+
+An attachment stays scheduled while the proxy is disabled. To configure direct access instead, cancel the scheduled attachment with `model proxy detach` before using `model set`.
+
+```bash
+sudo vmnook status prompt-demo
+```
+
+`Model proxy attached` means the managed proxy is selected for the VM. An `attach` or `detach` status with `on next boot from disk` shows a scheduled change. For direct connections and scheduled changes, see [Check how a VM reaches its model](runbook.md#check-how-a-vm-reaches-its-model). Send a test prompt in Harness to verify model access.

@@ -55,7 +55,7 @@ impl From<serde_json::Error> for Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
-// Generated from the legacy argparse tree by tests/capture_reference.py.
+// Based on the legacy argparse tree captured by tests/capture_reference.py.
 const CLI: &str = include_str!("cli-schema.json");
 
 #[derive(Deserialize)]
@@ -107,6 +107,9 @@ impl Schema {
             let child: Self = serde_json::from_value(child.clone()).expect("valid embedded CLI");
             command = command.subcommand(child.command(name));
         }
+        if name == "model" {
+            command = command.subcommand(proxy::managed::command());
+        }
         command
     }
 }
@@ -125,6 +128,9 @@ impl Argument {
         match self.kind.as_str() {
             "flag" => argument.action(ArgAction::SetTrue),
             "repeat" => argument.action(ArgAction::Append),
+            "dns_names" => argument
+                .action(ArgAction::Append)
+                .value_parser(ValueParser::new(crate::network::internet::dns_name)),
             "duration_seconds" => argument.value_parser(ValueParser::new(duration)),
             "int" if self.choices.is_some() => argument.value_parser(ValueParser::new(slot)),
             "int" => argument.value_parser(ValueParser::new(integer)),
@@ -357,6 +363,7 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             args.get_one::<String>("name").unwrap(),
             args.get_flag("invalidate"),
         ),
+        Some(("internet", args)) => crate::network::internet::dispatch(&host, args),
         Some((verb @ ("start" | "cold-boot"), args)) => crate::lifecycle::start(
             &host,
             args.get_one::<String>("name").unwrap(),
@@ -391,6 +398,10 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             )
         }
         Some(("console", args)) => console::public(args.get_one::<String>("name").unwrap()),
+        Some(("guest-password", args)) => {
+            let (_, args) = args.subcommand().expect("guest-password set");
+            crate::lifecycle::set_guest_password(&host, args.get_one::<String>("name").unwrap())
+        }
         Some(("gateway", args)) => {
             let (_, args) = args.subcommand().expect("gateway setup");
             crate::gateway::setup::dispatch(&host, args)
@@ -508,11 +519,14 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
                 _ => unreachable!("access action"),
             }
         }
+        Some(("model", args)) if args.subcommand_name() == Some("proxy") => {
+            proxy::managed::dispatch(&host, args.subcommand_matches("proxy").unwrap())
+        }
         Some(("model", args)) if args.subcommand_name() == Some("policy") => {
             let (_, args) = args.subcommand().expect("model policy");
             inspect::config(&host)?;
             proxy::model_policy(
-                Path::new("/etc/vmnook-model-proxy.json"),
+                &proxy::managed::policy_config(&host)?,
                 args.get_one::<String>("vm").map(String::as_str),
                 args.get_flag("json"),
             )
@@ -594,6 +608,7 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
                 .subcommand(crate::factory::capture::command())
                 .subcommand(install::web_command())
                 .subcommand(install::managed::command())
+                .subcommand(crate::network::internet::worker_command())
                 .subcommand(crate::factory::command())
                 .subcommand(install::upgrade::command())
                 .subcommand(Command::new("refresh-installed-storage"))
@@ -719,6 +734,7 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
             "vmnook-template" => crate::factory::capture::dispatch(&Host::default(), args),
             "install-harness-web" => install::install_web(&Host::default(), args),
             "install-managed-harness" => install::managed::dispatch(&Host::default(), args),
+            "internet-worker" => crate::network::internet::run_worker(args),
             "create-personal-vm" => crate::factory::dispatch(&Host::default(), args),
             "install-vmnook-entry" => install::upgrade::dispatch(args),
             "refresh-installed-storage" if unsafe { libc::geteuid() } == 0 => {

@@ -76,6 +76,8 @@ The following protocol test runs in a disposable container. It uses real bind an
 docker run --rm --privileged -v "$PWD:/source:ro" ubuntu:24.04 sh /source/tests/install_protocol.sh
 ```
 
+Guest template builds download packages and run npm lifecycle scripts as an unprivileged user in the guest root. npm runs in a separate process and mount namespace, with access to the build host's network. Use a disposable build host or container with network access limited to the required package sources if it can reach private services.
+
 ## Preparing a release
 
 1. Push a version tag such as `v0.1.0` to run the [release workflow](../.github/workflows/release.yml). It tests a native guest build on both architectures and uploads the host archives, their SHA-256 manifests and the tag-specific installer to a draft release.
@@ -200,6 +202,33 @@ Use an authorized guest and repeat after changes to networking, SSH or shared fo
 | Start another VM, change host policy or use owner SSH features through managed access | Access is denied. |
 
 See the [permissions matrix](permissions.md) for the intended policy.
+
+### Internet grants
+
+The Linux namespace test runs two guest interfaces and a routed upstream with a controlled DNS server. Run it in a disposable Linux container with its own mount and network namespaces.
+
+```sh
+docker run --rm --privileged -v "$PWD:/source:ro" -w /source rust:1.88.0-alpine3.22 sh -ec '
+  apk add --no-cache conntrack-tools curl iproute2 iptables musl-dev nftables openssh openssl python3
+  mkdir -p /etc/netns
+  ssh-keygen -A
+  export CARGO_TARGET_DIR=/tmp/vmnook-target
+  cargo test --locked
+  unshare --mount --net cargo test --locked isolated_linux_internet -- --ignored --nocapture
+'
+```
+
+On an isolated KVM host, repeat with two managed Firecracker VMs and a controlled upstream. Record the VM class and the result of each check.
+
+| Action | Expected result |
+| --- | --- |
+| Start a legacy VM with no internet grant. Set the first grant while stopped and cold-boot it. | The baseline denies unapproved traffic. After the cold boot, a regular process resolves names through the VMNook DNS path. |
+| Grant `--all` to one VM. Try HTTPS, SSH and UDP on both VMs, then probe the LAN, host and peer guest. | The granted VM reaches the upstream services. Its peer keeps its independent policy. Local isolation and IPv6 blocking remain in effect. |
+| Point two names at one IP. Grant `--only` for one name, then test direct IP, a redirect and a TLS connection with a different HTTP Host. | Only HTTP and HTTPS to the listed name succeed. |
+| Exclude one of the shared names with `--except`. Change its DNS answer and then let the TTL expire while DNS is down. | All current A records are blocked on every protocol. Other public IPv4 works until the DNS set expires. Status reports the block and the remaining extra access resumes after recovery. |
+| Switch from `--all` to a restricted mode and revoke during traffic in both directions. Keep a member NFS or approved model-proxy connection open. | Forbidden traffic stops. The locally approved connection continues and baseline direct rules return after revocation. |
+| Suspend a prepared VM, change its grant, and attempt resume. Reboot the host and repeat after revocation. Release the slot and assign it to the other VM. | The old snapshot is rejected. Cold boot applies the persisted policy. The replacement VM keeps its own policy. |
+| Repeat the same grant, then send a grant with a URL, IP literal or mixed modes. | The repeated grant keeps the epoch. Invalid input leaves metadata and firewall policy intact. |
 
 ## Rust ARM64 development checks
 

@@ -114,7 +114,7 @@ fn verify_inputs(
     check_units(host, name, false)
 }
 
-fn check_units(
+pub(crate) fn check_units(
     host: &Host,
     name: &str,
     native_only: bool,

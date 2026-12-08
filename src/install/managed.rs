@@ -18,6 +18,45 @@ const DROP_IN: &[u8] = b"[Service]\nProtectControlGroups=yes\nNoNewPrivileges=ye
 const LEGACY_GUEST_RESOLVER: &[u8] = b"nameserver 1.1.1.1\n";
 // Model endpoints use /etc/hosts. Loopback refuses other lookups without a host ICMP rate limit.
 pub(crate) const GUEST_RESOLVER: &[u8] = b"nameserver 127.0.0.1\n";
+pub(crate) const INTERNET_CERT: &str = "usr/local/share/ca-certificates/vmnook-internet.crt";
+pub(crate) const INTERNET_CA_HOOK: &str =
+    "etc/systemd/system/fcnet.service.d/90-vmnook-internet.conf";
+
+pub(crate) fn install_internet(root: &Path, ca: &[u8]) -> Result<()> {
+    let etc = crate::install::guest_directory(root, &["etc"])?;
+    let resolver = etc.join("resolv.conf");
+    let current = platform::read_bounded(platform::open_owned(&resolver, 0o022, true)?, 64 << 10)?;
+    let desired = crate::network::internet::guest_resolver();
+    if current != GUEST_RESOLVER
+        && current != LEGACY_GUEST_RESOLVER
+        && current != desired.as_bytes()
+    {
+        return Err(Failure::refused(
+            "The guest has a custom /etc/resolv.conf; restore the managed resolver before cold boot",
+        ));
+    }
+    guest_directory(root, &["usr", "local", "share", "ca-certificates"])?;
+    let cert = root.join(INTERNET_CERT);
+    safe_existing(&cert, true)?;
+    let units = crate::install::guest_directory(root, &["etc", "systemd", "system"])?;
+    let drop_in = units.join("fcnet.service.d");
+    match fs::DirBuilder::new().mode(0o755).create(&drop_in) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.into()),
+    }
+    guest_directory(root, &["etc", "systemd", "system", "fcnet.service.d"])?;
+    let hook = root.join(INTERNET_CA_HOOK);
+    safe_existing(&hook, true)?;
+    platform::write_atomic(&cert, ca, 0o644)?;
+    platform::write_atomic(
+        &hook,
+        b"[Service]\nExecStartPre=/usr/sbin/update-ca-certificates\n",
+        0o644,
+    )?;
+    platform::write_atomic(&resolver, desired.as_bytes(), 0o644)?;
+    Ok(())
+}
 
 pub fn command() -> Command {
     Command::new("install-managed-harness")

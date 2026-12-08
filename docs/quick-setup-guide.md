@@ -51,6 +51,8 @@ curl -fsSL https://github.com/romanmigal/vmnook/releases/latest/download/install
 
 The installer uses sudo, installs host packages with apt and checks KVM and available space before downloading and verifying the native VMNook and Firecracker executables. It then builds the guest template on the selected data filesystem. The build downloads Ubuntu Base and guest packages from Ubuntu, Node.js, DeepSeek Harness from npm, and a guest kernel from Firecracker's CI artifacts. Allow several minutes and outbound internet access. The installer runs directly on the host. Docker is optional for manual builds. Rerun the same installer to resume an interrupted release download or restart a failed guest build. Reinstalling the same release reuses its verified template.
 
+The template build runs npm lifecycle scripts as an unprivileged user with access to the build host's network. If the host can reach private services, restrict build traffic to approved package sources.
+
 The installer reuses a saved storage configuration or an ext4 filesystem already mounted at `/srv/ssd` without prompting. Restore an expected SSD mount before retrying if the drive is absent.
 
 On a first install with no saved storage configuration or existing mount at `/srv/ssd`, the installer prompts for a storage choice:
@@ -77,6 +79,8 @@ sudo vmnook slot assign 0 demo
 ## 3. Add a browser workspace
 
 Run these steps on the host with `demo` assigned a slot and still stopped.
+
+If you created `demo` with the [automatic model proxy](model-proxy.md#enable-automatic-setup) running, slot assignment has already connected Harness to the proxy. Continue with [choosing a Gateway address and port](#33-choose-a-gateway-address-and-port).
 
 ### 3.1. Choose a model provider and look up its IPv4 addresses
 
@@ -212,3 +216,5 @@ vmnook uninstall
 ```
 
 Uninstall runs locally and asks for confirmation. It uses VMNook's safe suspend procedure for running guests. If a guest is busy, finish its work and retry. Uninstall waits for the disk backups started by suspend. The command removes the release binaries and stops and removes VMNook-owned unit files. It retains VM disks, snapshots, templates and kernels, backups, shared files, host settings and keys. It keeps the `storage` account so shared files retain their owner, along with apt packages and pre-existing fstab entries. It prints the saved storage location. Run the same release installer to restore the command, the systemd units and the saved storage mount.
+
+If the managed model proxy was configured, uninstall also lists its saved settings and keys at `/etc/vmnook-model-proxy-managed`.

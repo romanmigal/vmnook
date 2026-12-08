@@ -1,6 +1,6 @@
 # VMNook audit
 
-Audit records describe host actions and access decisions. They omit secrets, request payloads and shared-file contents. Harness session history and [model-proxy usage metadata](model-proxy.md#metadata-schema) have separate storage.
+Audit records describe host actions and access decisions. They omit secrets, request payloads and shared-file contents. Harness session history and the [model proxy usage report](vmnook-cli.md#services-and-reports) use separate logs.
 
 ## Read the audit
 
@@ -18,10 +18,12 @@ The CLI reads the host journal's `vmnook` tag and structured audit lines from `h
 | `auth.invalid_session`, `access.denied`, `gateway.restricted_stream` | Expired or invalid session, refused request or restricted stream. |
 | `lifecycle.start`, `lifecycle.stop`, `lifecycle.idle_changed` | Boot or resume, stop or suspend, snapshot retirement, or idle policy change. |
 | `lifecycle.provision`, `lifecycle.enroll`, `lifecycle.destroy` | Provision, enroll or invalidate enrollment, or delete a VM. |
+| `lifecycle.guest_password_changed` | Operator sets the Linux password for local serial login. |
+| `model.proxy_changed` | Operator attaches or detaches a VM from the managed model proxy, or schedules the change. |
 | `lifecycle.request_acknowledged`, `lifecycle.probe_unknown` | Operator acknowledges uncertain delivery, or consecutive activity probes report unknown. |
 | `lifecycle.restore` | Restore a backup disk in place or to scratch. |
 | `backup.generation_changed` | Create, copy, pin or unpin a backup generation. The stop hook uses actor `system` and mode `stop-post`. |
-| `policy.state_changed`, `policy.egress_changed`, `policy.user_store_changed` | Policy version change, model egress approval, or Gateway grant, revocation or password reset. |
+| `policy.state_changed`, `policy.egress_changed`, `policy.user_store_changed` | Policy version change, model egress approval, internet grant or revocation, or Gateway account change. |
 | `network.slot_changed`, `ssh.key_changed`, `key.changed` | Slot assignment, release or reconciliation, owner SSH key change, or model key installation or replacement. |
 | `template.capture`, `versions.recorded` | Capture a template or record the versions in use. |
 

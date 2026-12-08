@@ -159,6 +159,7 @@ pub(crate) fn state_file(dir: &Path, name: &str) -> Result<Value> {
 }
 
 pub fn report(host: &Host, root: &Path, name: &str) -> Result<Report> {
+    crate::network::internet::require_no_transaction(&root.join(".lifecycle"))?;
     let dir = host.config.with_file_name("vm-lifecycle").join("policy");
     let policy = state_file(&dir, name)?;
     let epoch = policy["key_epoch"].as_str().unwrap();
@@ -287,7 +288,10 @@ pub(crate) fn digest<'a>(
     entries.sort();
     let mut grants: Vec<_> = grants.collect();
     grants.sort();
-    let data = json!({"class": class, "egress": entries, "grants": grants, "key_epoch": epoch});
+    let mut data = json!({"class": class, "egress": entries, "grants": grants, "key_epoch": epoch});
+    if let Some(grant) = crate::network::internet::from_metadata(meta).ok()? {
+        data["internet"] = serde_json::to_value(grant).ok()?;
+    }
     Some(sha256(
         crate::json::python_json(&data, false).ok()?.as_bytes(),
     ))
@@ -407,6 +411,9 @@ pub fn change(host: &Host, name: &str, action: &str, show_result: bool) -> Resul
     let result = (|| {
         let directory = root.join(".lifecycle");
         let _lock = platform::lifecycle_lock(&directory)?;
+        if action != "recover" {
+            crate::network::internet::require_no_transaction(&directory)?;
+        }
         let registry = directory.join("registry.json");
         let state =
             platform::optional_json(&registry)?.unwrap_or_else(|| json!({"phase":"stopped"}));

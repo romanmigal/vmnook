@@ -63,6 +63,6 @@ The controller reserves runtime capacity from the beginning of a start or restor
 
 ## Model traffic and monitoring
 
-A VM can use an approved direct provider route or the optional host model proxy. The proxy checks the guest token and source IP, calls the provider with a host-held credential and streams the response. It can enforce a model allowlist and monthly budget. TLS protects transport to the proxy, which can read request and response content in memory. The proxy records usage metadata for reports. See [model proxy configuration](model-proxy.md#configuration).
+A VM can use an approved direct provider route or the optional host model proxy. The proxy checks the guest token and source IP, calls the provider with a host-held credential and streams the response. It can enforce a model allowlist and monthly budget. TLS protects transport to the proxy, which can read request and response content in memory. The proxy records usage metadata for reports. See [model proxy setup](model-proxy.md#enable-automatic-setup).
 
 Gateway and lifecycle audit records go to the host journal. A post-stop hook can queue disk backups, and a separate alert timer can report VM failures and stale backups through a webhook. Configure [backups](runbook.md#back-up-and-restore-vm-disks), [alerts](runbook.md#owner-alerts) and [audit retention](audit.md#5-retention-and-storage) on each deployment.

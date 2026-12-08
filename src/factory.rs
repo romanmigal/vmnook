@@ -123,6 +123,8 @@ pub fn provision(
         Ok(())
     };
     available()?;
+    let managed_proxy =
+        slot.is_none() && class != "service" && crate::proxy::managed::active(host)?;
     if let Some(slot) = slot {
         for vm in inspect::inventory(host)? {
             if vm["slot"] == slot || vm["slot_transaction"]["slot"] == slot {
@@ -153,7 +155,9 @@ pub fn provision(
             "Insufficient space for the copy and 2 GiB reserve",
         ));
     }
-    let password = guest_password.then(|| prompt_password(name)).transpose()?;
+    let password = guest_password
+        .then(|| prompt_password(&format!("Password for {name} inside the new VM: ")))
+        .transpose()?;
     let staging = tempfile::Builder::new()
         .prefix(&format!(".creating-{name}-"))
         .permissions(Permissions::from_mode(0o700))
@@ -199,6 +203,9 @@ pub fn provision(
     File::open(&disk)?.sync_all()?;
 
     let mut metadata = json!({"name":name,"slot":slot,"class":class,"egress":[]});
+    if managed_proxy {
+        metadata[crate::proxy::managed::ENABLED] = json!(true);
+    }
     let mut network = json!({"schema":1,"name":name,"slot":slot});
     let mut interfaces = json!([]);
     if let Some(addresses) = &addresses {
@@ -255,6 +262,9 @@ pub fn provision(
         println!("The VM is stopped and not enabled. Start it explicitly with systemctl.");
     } else {
         println!("Created {name} with no network slot assigned.");
+        if managed_proxy {
+            println!("{name}: assigning a slot will configure the model proxy.");
+        }
     }
     drop(assignment);
     Ok(())
@@ -574,9 +584,8 @@ fn append(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-fn prompt_password(name: &str) -> Result<String> {
-    let (password, confirmation) =
-        platform::password_pair(&format!("Password for {name} inside the new VM: "))?;
+pub(crate) fn prompt_password(prompt: &str) -> Result<String> {
+    let (password, confirmation) = platform::password_pair(prompt)?;
     if password.is_empty()
         || password != confirmation
         || password.chars().any(|c| c.is_ascii_control())

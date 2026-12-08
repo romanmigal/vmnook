@@ -4,6 +4,7 @@ use crate::{
     inspect::{self, truthy},
     platform::{self, Host},
     policy,
+    proxy::managed,
 };
 use serde_json::{Value, json};
 use std::io;
@@ -40,6 +41,8 @@ pub fn run(host: &Host, action: &str, name: Option<&str>, slot: Option<u8>) -> R
     let mut detail = json!({"action":action,"slot":slot});
     let result = (|| {
         let _admission = platform::lifecycle_lock(&state)?;
+        super::internet::require_no_transaction(&state)?;
+        crate::model::proxy_change::require_no_transaction(&state)?;
         let _reservation = platform::assignment_lock(&host.vms)?;
         let path = root.join("vm.json");
         let previous: Value = serde_json::from_reader(platform::open_owned(&path, 0o022, true)?)?;
@@ -132,6 +135,24 @@ pub fn run(host: &Host, action: &str, name: Option<&str>, slot: Option<u8>) -> R
                 )));
             }
             let proposed = proposal(&previous, number)?;
+            if assigning && proposed["class"] != "service" && proposed[managed::ENABLED] == true {
+                let gateway = proposed["gateway"].as_str().unwrap();
+                managed::require_dynamic_guest(host, name)?;
+                managed::ca(host)?;
+                enrollment::with_guest_disk(host, &root, &state, name, |disk| {
+                    crate::model::check_proxy_guest(disk, name, gateway)
+                })
+                .map_err(|error| {
+                    if error.is_refused() {
+                        Failure::refused(format!(
+                            "{name}: {}; fix the guest profile or detach the model proxy before assigning a slot",
+                            error.message
+                        ))
+                    } else {
+                        error
+                    }
+                })?;
+            }
             let mut transaction = json!({"action":action,"next":proposed,"policy":baseline,
                 "digest":policy::digest_metadata(host, &proposed, name, epoch)?});
             if action == "assign" {
@@ -199,6 +220,7 @@ fn proposal(previous: &Value, number: Option<u8>) -> Result<Value> {
     for field in ["tap", "guest", "gateway", "mac"] {
         data.remove(field);
     }
+    data.remove(managed::TOKEN_HASH);
     data.insert("slot".into(), json!(number));
     data.insert(
         "assignment_generation".into(),
@@ -210,11 +232,17 @@ fn proposal(previous: &Value, number: Option<u8>) -> Result<Value> {
         .cloned()
         .ok_or_else(|| Failure::refused("Invalid egress policy"))?;
     egress.retain(|entry| &old_nfs != entry);
+    if previous[managed::ENABLED] == true {
+        egress.retain(|entry| entry["type"] != "model-proxy");
+    }
     if let Some(number) = number {
         let addresses = addresses(number).unwrap();
         data.extend(addresses.as_object().unwrap().clone());
         if class == "member" {
             egress.push(default_nfs(class, &addresses["gateway"]));
+        }
+        if class != "service" && previous[managed::ENABLED] == true {
+            egress.push(managed::egress(&addresses["gateway"]));
         }
     }
     data.insert("egress".into(), json!(egress));
@@ -258,7 +286,7 @@ fn transaction_policy(host: &Host, name: &str, blocked: &Value) -> Result<Value>
 
 fn finish(host: &Host, root: &Path, state: &Path, name: &str, blocked: &Value) -> Result<()> {
     let transaction = &blocked["slot_transaction"];
-    let next = &transaction["next"];
+    let mut next = transaction["next"].clone();
     let assigned = transaction["action"] == "assign";
     if next["name"] != name
         || next["class"] != blocked["class"]
@@ -275,7 +303,7 @@ fn finish(host: &Host, root: &Path, state: &Path, name: &str, blocked: &Value) -
     checked_addresses(blocked, slot)?;
     transaction_policy(host, name, blocked)?;
     let uplink = if assigned {
-        checked_addresses(next, slot)?;
+        checked_addresses(&next, slot)?;
         Some(
             transaction["uplink"]
                 .as_str()
@@ -289,19 +317,41 @@ fn finish(host: &Host, root: &Path, state: &Path, name: &str, blocked: &Value) -
     };
     enrollment::install_units(host, name)?;
     if assigned {
-        if next["class"] == "member" {
-            guest_shares(host, root, state, name, next["gateway"].as_str().unwrap())?;
+        let member = next["class"] == "member";
+        let proxy = next[managed::ENABLED] == true && next["class"] != "service";
+        if member || proxy {
+            let gateway = next["gateway"].as_str().unwrap();
+            let hash = enrollment::with_guest_disk(host, root, state, name, |disk| {
+                if member {
+                    guest_shares(disk, name, gateway)?;
+                }
+                if proxy {
+                    let token = managed::token(name)?;
+                    crate::model::configure_proxy_guest(
+                        disk,
+                        name,
+                        gateway,
+                        &managed::ca(host)?,
+                        &token,
+                    )?;
+                    return Ok(Some(crate::identity::sha256(token.as_bytes())));
+                }
+                Ok(None)
+            })?;
+            if let Some(hash) = hash {
+                next[managed::TOKEN_HASH] = json!(hash);
+            }
         }
-        publish(root, name, next, uplink)?;
+        publish(root, name, &next, uplink)?;
         crate::nfs::refresh(host, Some(name), None)?;
     } else {
         teardown(host, name, blocked)?;
         crate::nfs::refresh(host, None, Some(name))?;
-        publish(root, name, next, None)?;
+        publish(root, name, &next, None)?;
     }
     let policy = transaction_policy(host, name, blocked)?;
     platform::write_json(&policy_dir(host).join(format!("{name}.json")), &policy)?;
-    platform::write_json(&root.join("vm.json"), next)?;
+    platform::write_json(&root.join("vm.json"), &next)?;
     Ok(())
 }
 
@@ -331,31 +381,29 @@ fn publish(root: &Path, name: &str, metadata: &Value, uplink: Option<&str>) -> R
     Ok(())
 }
 
-fn guest_shares(host: &Host, vm: &Path, state: &Path, name: &str, gateway: &str) -> Result<()> {
-    enrollment::with_guest_disk(host, vm, state, name, |root| {
-        let path = crate::install::guest_directory(root, &["etc"])?.join("fstab");
-        let input = platform::read_bounded(platform::open_owned(&path, 0o022, true)?, 1 << 20)?;
-        let input = std::str::from_utf8(&input).map_err(io::Error::other)?;
-        const HEADER: &str = "# private and exchange storage folders";
-        let kept: Vec<_> = input
-            .lines()
-            .filter(|line| {
-                *line != HEADER
-                    && (line.trim_start().starts_with('#')
-                        || !matches!(
-                            line.split_whitespace().nth(1),
-                            Some("/mnt/storage" | "/mnt/exchange")
-                        ))
-            })
-            .collect();
-        let normalized = kept.join("\n");
-        let options = "_netdev,nofail,x-systemd.automount,soft,timeo=100,retrans=3,vers=4,rsize=65536,wsize=65536";
-        let contents = format!(
-            "{}\n\n{HEADER}\n{gateway}:/srv/ssd/storage/{name} /mnt/storage nfs4 {options} 0 0\n{gateway}:/srv/ssd/storage/exchange /mnt/exchange nfs4 {options} 0 0\n",
-            normalized.trim_end()
-        );
-        platform::write_atomic(&path, contents.as_bytes(), 0o644)
-    })
+fn guest_shares(root: &Path, name: &str, gateway: &str) -> Result<()> {
+    let path = crate::install::guest_directory(root, &["etc"])?.join("fstab");
+    let input = platform::read_bounded(platform::open_owned(&path, 0o022, true)?, 1 << 20)?;
+    let input = std::str::from_utf8(&input).map_err(io::Error::other)?;
+    const HEADER: &str = "# private and exchange storage folders";
+    let kept: Vec<_> = input
+        .lines()
+        .filter(|line| {
+            *line != HEADER
+                && (line.trim_start().starts_with('#')
+                    || !matches!(
+                        line.split_whitespace().nth(1),
+                        Some("/mnt/storage" | "/mnt/exchange")
+                    ))
+        })
+        .collect();
+    let normalized = kept.join("\n");
+    let options = "_netdev,nofail,x-systemd.automount,soft,timeo=100,retrans=3,vers=4,rsize=65536,wsize=65536";
+    let contents = format!(
+        "{}\n\n{HEADER}\n{gateway}:/srv/ssd/storage/{name} /mnt/storage nfs4 {options} 0 0\n{gateway}:/srv/ssd/storage/exchange /mnt/exchange nfs4 {options} 0 0\n",
+        normalized.trim_end()
+    );
+    platform::write_atomic(&path, contents.as_bytes(), 0o644)
 }
 
 fn link_exists(host: &Host, tap: &str) -> Result<bool> {
@@ -370,6 +418,7 @@ fn teardown(host: &Host, name: &str, metadata: &Value) -> Result<()> {
     if !systemctl.status.success() {
         return Err(Failure::failed(format!("Could not stop {unit}")));
     }
+    super::internet::remove_slot(host, name)?;
     let guest = metadata["guest"].as_str().unwrap();
     enrollment::close_control(name, guest)?;
     let tap = metadata["tap"].as_str().unwrap();

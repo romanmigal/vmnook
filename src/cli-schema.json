@@ -1,5 +1,5 @@
 {
-  "help": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help  show this help message and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Set the idle timeout for automatic suspend.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork slots\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+  "help": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help  show this help message and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Set the idle timeout for automatic suspend.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
   "usage": "usage: vmnook [-h] COMMAND ...\n",
   "arguments": [],
   "groups": [],
@@ -1158,6 +1158,31 @@
       "groups": [],
       "children": {}
     },
+    "guest-password": {
+      "help": "usage: vmnook guest-password [-h] {set} ...\n\nManage the guest Linux password for local serial login.\n\npositional arguments:\n  {set}\n    set       Set the password of a stopped VM.\n\noptions:\n  -h, --help  show this help message and exit\n",
+      "usage": "usage: vmnook guest-password [-h] {set} ...\n",
+      "arguments": [],
+      "groups": [],
+      "children": {
+        "set": {
+          "help": "usage: vmnook guest-password set [-h] NAME\n\nPrompt for the local serial login password of a stopped VM with no active snapshot.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+          "usage": "usage: vmnook guest-password set [-h] NAME\n",
+          "arguments": [
+            {
+              "id": "name",
+              "metavar": "NAME",
+              "option": null,
+              "required": true,
+              "default": null,
+              "choices": null,
+              "kind": "string"
+            }
+          ],
+          "groups": [],
+          "children": {}
+        }
+      }
+    },
     "gateway": {
       "help": "usage: vmnook gateway [-h] ACTION ...\n\nSet up browser access for a VM.\n\npositional arguments:\n  ACTION\n    setup     Configure and enable the VM's HTTPS Gateway.\n\noptions:\n  -h, --help  show this help message and exit\n",
       "usage": "usage: vmnook gateway [-h] ACTION ...\n",
@@ -1335,7 +1360,7 @@
       }
     },
     "model": {
-      "help": "usage: vmnook model [-h] ACTION ...\n\nConfigure the Harness provider and default model.\n\npositional arguments:\n  ACTION\n    policy    Show the host proxy model policy.\n    set       Select a provider and model for Harness web.\n\noptions:\n  -h, --help  show this help message and exit\n",
+      "help": "usage: vmnook model [-h] ACTION ...\n\nConfigure the Harness provider and default model.\n\npositional arguments:\n  ACTION\n    policy    Show the host proxy model policy.\n    proxy     Manage the host model proxy and VM connections.\n    set       Select a provider and model for Harness web.\n\noptions:\n  -h, --help  show this help message and exit\n",
       "usage": "usage: vmnook model [-h] ACTION ...\n",
       "arguments": [],
       "groups": [],
@@ -1430,6 +1455,107 @@
       "arguments": [],
       "groups": [],
       "children": {}
+    },
+    "internet": {
+      "help": "usage: vmnook internet [-h] {grant,revoke,status} ...\n\nManage public IPv4 internet access for a managed VM as a host administrator.\n\n  grant   Replace a VM’s internet grant.\n  revoke  Restore its approved baseline.\n  status  Show the grant and its application state.\n",
+      "usage": "usage: vmnook internet [-h] {grant,revoke,status} ...\n",
+      "arguments": [],
+      "groups": [],
+      "children": {
+        "grant": {
+          "help": "usage: vmnook internet grant [-h] NAME (--all | --only DNS-NAME | --except DNS-NAME)\n\nReplace a VM’s internet grant. Repeat --only or --except for each exact DNS name.\n\n  --all              Allow public IPv4 through the VM uplink.\n  --only DNS-NAME    Allow HTTP and HTTPS to the listed names over IPv4.\n  --except DNS-NAME  Block the IPv4 answers known to the host DNS resolver.\n                     A CDN may return other addresses to other networks.\n",
+          "usage": "usage: vmnook internet grant [-h] NAME (--all | --only DNS-NAME | --except DNS-NAME)\n",
+          "arguments": [
+            {
+              "id": "name",
+              "metavar": "NAME",
+              "option": null,
+              "required": true,
+              "default": null,
+              "choices": null,
+              "kind": "value"
+            },
+            {
+              "id": "all",
+              "metavar": "ALL",
+              "option": "all",
+              "required": false,
+              "default": null,
+              "choices": null,
+              "kind": "flag"
+            },
+            {
+              "id": "only",
+              "metavar": "DNS-NAME",
+              "option": "only",
+              "required": false,
+              "default": null,
+              "choices": null,
+              "kind": "dns_names"
+            },
+            {
+              "id": "except",
+              "metavar": "DNS-NAME",
+              "option": "except",
+              "required": false,
+              "default": null,
+              "choices": null,
+              "kind": "dns_names"
+            }
+          ],
+          "groups": [
+            [
+              "all",
+              "only",
+              "except"
+            ]
+          ],
+          "children": {}
+        },
+        "revoke": {
+          "help": "usage: vmnook internet revoke [-h] NAME\n\nRestore the VM’s approved baseline, including direct model-provider and other rules.\n",
+          "usage": "usage: vmnook internet revoke [-h] NAME\n",
+          "arguments": [
+            {
+              "id": "name",
+              "metavar": "NAME",
+              "option": null,
+              "required": true,
+              "default": null,
+              "choices": null,
+              "kind": "value"
+            }
+          ],
+          "groups": [],
+          "children": {}
+        },
+        "status": {
+          "help": "usage: vmnook internet status [-h] [--json] NAME\n\nShow the configured grant, exact DNS names, and its application state.\n\n  --json  Print machine-readable JSON.\n",
+          "usage": "usage: vmnook internet status [-h] [--json] NAME\n",
+          "arguments": [
+            {
+              "id": "json",
+              "metavar": "JSON",
+              "option": "json",
+              "required": false,
+              "default": null,
+              "choices": null,
+              "kind": "flag"
+            },
+            {
+              "id": "name",
+              "metavar": "NAME",
+              "option": null,
+              "required": true,
+              "default": null,
+              "choices": null,
+              "kind": "value"
+            }
+          ],
+          "groups": [],
+          "children": {}
+        }
+      }
     }
   }
 }

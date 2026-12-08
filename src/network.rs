@@ -1,3 +1,4 @@
+pub mod internet;
 pub mod transactions;
 
 use crate::{
@@ -81,12 +82,7 @@ pub fn run(host: &Host, name: &str) -> Result<u8> {
             "{name}: no available network slot; see vmnook slot status"
         )));
     }
-    let invalid = || Failure::refused(format!("{name}: invalid network.sh data record"));
-    let file =
-        platform::open_owned(&root.join("network.sh"), 0o022, false).map_err(|_| invalid())?;
-    let data = platform::read_bounded(file, 64 << 10).map_err(|_| invalid())?;
-    let record: Record = serde_json::from_slice(&data).map_err(|_| invalid())?;
-    verify_record(name, &record, &metadata)?;
+    let record = read_record(&root, name, &metadata)?;
     let owners: Vec<_> = inspect::inventory(host)?
         .into_iter()
         .filter(|row| row["slot"] == record.slot)
@@ -157,8 +153,9 @@ pub fn run(host: &Host, name: &str) -> Result<u8> {
         serde_json::from_value(metadata["egress"].clone()).map_err(|_| {
             Failure::refused("Each egress entry needs destination, port, reason and type")
         })?;
-    validate_entries(host, &record, &entries)?;
-    apply(host, &record, &entries)?;
+    let grant = internet::from_metadata(&metadata)?;
+    validate_entries(host, &record, &entries, grant.is_none())?;
+    apply(host, &record, &entries, grant.as_ref())?;
     println!(
         "Applied egress policy for {name} ({}): {}",
         record.class,
@@ -185,6 +182,16 @@ fn running_process(host: &Host, name: &str, identity: &Value) -> Result<bool> {
     Ok(output.status.success()
         && fields.lines().any(|line| line == "ActiveState=active")
         && pid == identity[1].as_u64())
+}
+
+fn read_record(root: &Path, name: &str, metadata: &Value) -> Result<Record> {
+    let invalid = || Failure::refused(format!("{name}: invalid network.sh data record"));
+    let file =
+        platform::open_owned(&root.join("network.sh"), 0o022, false).map_err(|_| invalid())?;
+    let data = platform::read_bounded(file, 64 << 10).map_err(|_| invalid())?;
+    let record = serde_json::from_slice(&data).map_err(|_| invalid())?;
+    verify_record(name, &record, metadata)?;
+    Ok(record)
 }
 
 fn verify_record(name: &str, record: &Record, metadata: &Value) -> Result<()> {
@@ -219,7 +226,7 @@ fn verify_record(name: &str, record: &Record, metadata: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_entries(host: &Host, record: &Record, entries: &[Egress]) -> Result<()> {
+fn validate_entries(host: &Host, record: &Record, entries: &[Egress], direct: bool) -> Result<()> {
     for entry in entries {
         if entry.port == 0 {
             return Err(Failure::refused("Invalid TCP port"));
@@ -261,6 +268,9 @@ fn validate_entries(host: &Host, record: &Record, entries: &[Egress]) -> Result<
                     return Err(Failure::refused(
                         "External destinations must be global IPv4 addresses",
                     ));
+                }
+                if !direct {
+                    continue;
                 }
                 let route = ensure(
                     host,
@@ -345,7 +355,24 @@ fn rule(host: &Host, tool: &str, action: &str, words: &[&str]) -> Result<bool> {
     Ok(true)
 }
 
-fn apply(host: &Host, record: &Record, entries: &[Egress]) -> Result<()> {
+fn apply(
+    host: &Host,
+    record: &Record,
+    entries: &[Egress],
+    grant: Option<&internet::Grant>,
+) -> Result<()> {
+    apply_with_services(host, record, entries, grant, || {
+        internet::firewall_and_worker(host, record, grant)
+    })
+}
+
+fn apply_with_services(
+    host: &Host,
+    record: &Record,
+    entries: &[Egress],
+    grant: Option<&internet::Grant>,
+    services: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let tap = &record.tap;
     let guest = format!("{}/32", record.guest);
     let gateway = format!("{}/32", record.gateway);
@@ -417,13 +444,6 @@ fn apply(host: &Host, record: &Record, entries: &[Egress]) -> Result<()> {
     append(&[&incoming, "!", "-s", &guest, "-j", "DROP"])?;
     append(&[&[incoming.as_str()][..], REPLIES].concat())?;
     append(&[&forward, "-i", tap, "!", "-s", &guest, "-j", "DROP"])?;
-    append(
-        &[
-            &[&forward, "-o", tap, "!", "-i", tap, "-d", &guest][..],
-            REPLIES,
-        ]
-        .concat(),
-    )?;
     for entry in entries {
         let dest = format!("{}/32", entry.destination);
         let port = entry.port.to_string();
@@ -435,24 +455,83 @@ fn apply(host: &Host, record: &Record, entries: &[Egress]) -> Result<()> {
                 &incoming, "-s", &guest, "-d", &gateway, "-p", "tcp", "--dport", &port, "-j",
                 "ACCEPT",
             ])?,
-            _ => append(&[
-                &forward,
-                "-i",
-                tap,
-                "-o",
-                &record.uplink,
+            _ if grant.is_none() => {
+                append(&[
+                    &forward,
+                    "-i",
+                    tap,
+                    "-o",
+                    &record.uplink,
+                    "-s",
+                    &guest,
+                    "-d",
+                    &dest,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &port,
+                    "-j",
+                    "ACCEPT",
+                ])?;
+                append(
+                    &[
+                        &[
+                            &forward,
+                            "-i",
+                            record.uplink.as_str(),
+                            "-o",
+                            tap,
+                            "-d",
+                            &guest,
+                            "-m",
+                            "conntrack",
+                            "--ctproto",
+                            "tcp",
+                            "--ctorigdst",
+                            &dest,
+                            "--ctorigdstport",
+                            &port,
+                        ][..],
+                        REPLIES,
+                    ]
+                    .concat(),
+                )?;
+                true
+            }
+            _ => true,
+        };
+    }
+    if grant.is_some() {
+        let mark = format!("{}/{}", internet::FORWARD_MARK, internet::FORWARD_MARK);
+        for (input, output) in [(tap, &record.uplink), (&record.uplink, tap)] {
+            append(&[
+                &forward, "-i", input, "-o", output, "-m", "mark", "--mark", &mark, "-j", "ACCEPT",
+            ])?;
+        }
+        for (protocol, port) in [
+            ("udp", internet::DNS_PORT),
+            ("tcp", internet::DNS_PORT),
+            ("tcp", internet::HTTP_PORT),
+            ("tcp", internet::HTTPS_PORT),
+        ] {
+            append(&[
+                &incoming,
                 "-s",
                 &guest,
                 "-d",
-                &dest,
+                &gateway,
                 "-p",
-                "tcp",
+                protocol,
                 "--dport",
-                &port,
+                &port.to_string(),
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "DNAT",
                 "-j",
                 "ACCEPT",
-            ])?,
-        };
+            ])?;
+        }
     }
     // Fail blocked DNS immediately so synchronous lookups cannot stall guest services.
     append(&[
@@ -509,6 +588,7 @@ fn apply(host: &Host, record: &Record, entries: &[Egress]) -> Result<()> {
     if !(nat_status.success() || nat_status.code() == Some(1) && nat("-A")?.status.success()) {
         return Err(Failure::failed("iptables could not set up guest NAT"));
     }
+    services()?;
     for (chain, direction, _) in gates {
         clear_rule(
             host,

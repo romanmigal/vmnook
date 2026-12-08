@@ -11,11 +11,12 @@ use crate::{
 use reqwest::{Method, blocking::Client};
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use wait_timeout::ChildExt;
 
 const ACTIVE: &[&str] = &[
     "starting",
@@ -404,6 +405,12 @@ impl<'a> Vm<'a> {
     }
 
     fn start(&self) -> Result<()> {
+        if crate::model::proxy_change::pending(&self.state)?.is_some() {
+            self.require_enrollment()?;
+            if self.reconcile()?["phase"] == "stopped" {
+                crate::model::proxy_change::apply(self.host, &self.root, &self.state, self.name)?;
+            }
+        }
         self.require_start(false)?;
         if self.reconcile()?["phase"] == "running" {
             return Ok(());
@@ -453,6 +460,7 @@ impl<'a> Vm<'a> {
             let phase = if state["phase"] == "suspended" {
                 "restoring"
             } else {
+                network::internet::prepare_boot(self.host, &self.root, &self.state, self.name)?;
                 "starting"
             };
             self.record(json!({"phase":phase,"idle_since":null}))?;
@@ -610,8 +618,8 @@ pub fn start(host: &Host, name: &str, cold: bool, show_result: bool) -> Result<u
                     "{name}: cold boot requires a stopped or suspended VM"
                 )));
             }
-            vm.require_start(false)?;
             if state["phase"] == "suspended" {
+                vm.require_start(false)?;
                 vm.retire_snapshot(&state)?;
                 retired = true;
                 detail["retired_snapshot"] = json!(true);
@@ -636,6 +644,36 @@ pub fn start(host: &Host, name: &str, cold: bool, show_result: bool) -> Result<u
     } else {
         println!("{name}: running");
     }
+    Ok(0)
+}
+
+pub fn change_model_proxy(host: &Host, name: &str, attach: bool) -> Result<u8> {
+    let _package = crate::install::release::vm_start_lock(host)?;
+    let vm = Vm::open(host, name)?;
+    let action = if attach { "attach" } else { "detach" };
+    let result = (|| {
+        let _admission = platform::lifecycle_lock(&vm.state)?;
+        vm.require_enrollment()?;
+        if !crate::model::proxy_change::schedule(host, &vm.root, &vm.state, name, attach)? {
+            println!("{name}: model proxy {action} already in effect");
+        } else if vm.state()?["phase"] == "stopped"
+            && crate::model::proxy_change::apply(host, &vm.root, &vm.state, name)?
+        {
+            println!("{name}: model proxy {action} applied");
+        } else {
+            println!(
+                "{name}: model proxy {action} scheduled for the next boot from disk after shutdown"
+            );
+        }
+        Ok(())
+    })();
+    audit(
+        "model.proxy_changed",
+        name,
+        &result,
+        json!({"action":action}),
+    );
+    result?;
     Ok(0)
 }
 
@@ -679,6 +717,76 @@ pub fn idle(host: &Host, name: &str, input: &str) -> Result<u8> {
     );
     result?;
     println!("{name}: suspend after {seconds}s idle");
+    Ok(0)
+}
+
+pub fn set_guest_password(host: &Host, name: &str) -> Result<u8> {
+    let result = (|| {
+        let vm = Vm::open(host, name)?;
+        vm.require_enrollment()?;
+        enrollment::require_stopped(host, &vm.state, name)?;
+        let path = vm.root.join("rootfs.ext4");
+        let disk_before_prompt = platform::open_owned(&path, 0o077, true)?;
+        let password = crate::factory::prompt_password(&format!("Console password for {name}: "))?;
+        if password.len() > 1024 {
+            return Err(Failure::refused("Console password exceeds 1024 bytes"));
+        }
+        let _admission = platform::lifecycle_lock(&vm.state)?;
+        vm.require_enrollment()?;
+        enrollment::require_stopped(host, &vm.state, name)?;
+        let before = disk_before_prompt.metadata()?;
+        let after = platform::open_owned(&path, 0o077, true)?.metadata()?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(Failure::refused(format!(
+                "{name}: VM disk changed during the password prompt"
+            )));
+        }
+        enrollment::with_guest_disk(host, &vm.root, &vm.state, name, |disk| {
+            let etc = crate::install::guest_directory(disk, &["etc"])?;
+            platform::open_owned(&etc.join("passwd"), 0o022, true)?;
+            platform::open_owned(&etc.join("shadow"), 0o027, true)?;
+            let chpasswd = Path::new("/usr/sbin/chpasswd");
+            let help = platform::run(chpasswd, &["--help"], Duration::from_secs(5))?;
+            let path_option = if help
+                .stdout
+                .split(u8::is_ascii_whitespace)
+                .any(|word| word == b"--prefix")
+            {
+                "-P"
+            } else {
+                // Older shadow-utils require chroot. The disk is mounted noexec.
+                "-R"
+            };
+            // An explicit hash method skips guest PAM in either mode.
+            let mut child = Command::new(chpasswd)
+                .arg(path_option)
+                .arg(disk)
+                .args(["-c", "YESCRYPT"])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let sent = writeln!(
+                child.stdin.take().expect("password pipe"),
+                "{name}:{password}"
+            );
+            match child.wait_timeout(Duration::from_secs(30))? {
+                Some(status) if status.success() => sent.map_err(Failure::from),
+                Some(_) => Err(Failure::failed("Could not set the guest console password")),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(Failure::failed(
+                        "Setting the guest console password timed out",
+                    ))
+                }
+            }
+        })
+    })();
+    audit("lifecycle.guest_password_changed", name, &result, json!({}));
+    result?;
+    println!("{name}: guest console password set");
     Ok(0)
 }
 

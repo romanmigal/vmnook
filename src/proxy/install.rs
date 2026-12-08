@@ -13,8 +13,8 @@ use crate::{
     platform::{self, Host},
 };
 
-const PROXY: &str = "vmnook-model-proxy.service";
-const FIREWALL: &str = "vmnook-model-proxy-firewall.service";
+pub(super) const PROXY: &str = "vmnook-model-proxy.service";
+pub(super) const FIREWALL: &str = "vmnook-model-proxy-firewall.service";
 const MARKER: &str = "# Managed by install-model-proxy.py";
 pub(crate) const DROPIN: &str = "# Managed by install-model-proxy.py\n[Unit]\nAfter=vmnook-model-proxy-firewall.service\nRequires=vmnook-model-proxy-firewall.service\n";
 
@@ -75,9 +75,15 @@ fn path(name: &'static str, default: &'static str) -> Arg {
 
 pub fn command() -> Command {
     Command::new("install-model-proxy")
+        .arg(
+            Arg::new("auto")
+                .long("auto")
+                .help("Configure OpenCode Go and automatically connect new workspace VMs")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["config", "units-dir", "dry-run", "remove"]),
+        )
         .arg(path("config", "/etc/vmnook-model-proxy.json"))
         .arg(path("units-dir", "/etc/systemd/system"))
-        .arg(path("libexec-dir", "/usr/local/libexec"))
         .arg(
             Arg::new("dry-run")
                 .long("dry-run")
@@ -167,21 +173,47 @@ pub fn firewall(host: &Host, args: &ArgMatches) -> Result<u8> {
 }
 
 pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
-    install(host, args)
-        .map_err(|error| Failure::failed(format!("install-model-proxy: {}", error.message)))
+    let result = (|| {
+        require_root()?;
+        let _lock = (!args.get_flag("dry-run"))
+            .then(|| lock(host))
+            .transpose()?;
+        let auto = args.get_flag("auto");
+        let default_config = args.get_one::<PathBuf>("config").unwrap();
+        let config = if auto {
+            super::managed::prepare(host, None)?
+        } else {
+            default_config.clone()
+        };
+        install(
+            host,
+            &config,
+            args.get_one::<PathBuf>("units-dir").unwrap(),
+            args.get_flag("dry-run"),
+            args.get_flag("remove"),
+        )
+    })();
+    result.map_err(|error| Failure::failed(format!("install-model-proxy: {}", error.message)))
 }
 
-fn install(host: &Host, args: &ArgMatches) -> Result<u8> {
+pub(super) fn lock(host: &Host) -> Result<fs::File> {
+    platform::lock_file(
+        &host.config.with_file_name(".vmnook-model-proxy.lock"),
+        libc::LOCK_EX,
+        true,
+    )
+}
+
+pub(super) fn enable(host: &Host, provider: Option<&str>) -> Result<u8> {
     require_root()?;
-    let config = args.get_one::<PathBuf>("config").unwrap();
-    let units = args.get_one::<PathBuf>("units-dir").unwrap();
-    let libexec = args.get_one::<PathBuf>("libexec-dir").unwrap();
-    let dry = args.get_flag("dry-run");
-    let remove = args.get_flag("remove");
-    if !units.is_absolute() || !libexec.is_absolute() {
-        return Err(Failure::failed(
-            "--units-dir and --libexec-dir must be absolute",
-        ));
+    let _lock = lock(host)?;
+    let config = super::managed::prepare(host, provider)?;
+    install(host, &config, &host.units, false, false)
+}
+
+fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) -> Result<u8> {
+    if !units.is_absolute() {
+        return Err(Failure::failed("--units-dir must be absolute"));
     }
     let dropin_dir = units.join(format!("{PROXY}.d"));
     for directory in [units, &dropin_dir] {

@@ -16,6 +16,7 @@ const WEB_PROFILE: &str = "etc/vmnook/harness-profile/web/cordis.patch.yml";
 const FORBIDDEN: &[&str] = &[
     "api-key",
     "opencode-go-api-key",
+    crate::model::DIRECT_MODEL_FILENAME,
     "authorized_keys",
     "known_hosts",
     "cookies",

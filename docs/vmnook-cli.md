@@ -6,6 +6,126 @@ The examples use a workspace named `demo`. Choose an unused name, a free network
 
 For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot](#network-slots), configure a [model route](#model-setup) and [set up the Gateway](#gateway-setup).
 
+**Contents**
+
+- [Command index](#command-index)
+- [Inspect VMs](#inspect-vms)
+- [Create and enroll](#create-and-enroll)
+- [Network slots](#network-slots)
+- [Internet access](#internet-access)
+- [Start, stop and suspend](#start-stop-and-suspend)
+- [Policy and recovery](#policy-and-recovery)
+- [Gateway setup](#gateway-setup)
+- [Access](#access)
+  - [Owner SSH access](#owner-ssh-access)
+  - [Local console](#local-console)
+- [Model setup](#model-setup)
+- [Backups](#backups)
+- [Templates and removal](#templates-and-removal)
+  - [Uninstall](#uninstall)
+- [Host utilities](#host-utilities)
+  - [Services and reports](#services-and-reports)
+  - [Backups](#backups-1)
+  - [Provisioning and templates](#provisioning-and-templates)
+  - [Storage and network](#storage-and-network)
+  - [Installation and checks](#installation-and-checks)
+- [Guest entry points](#guest-entry-points)
+- [Exit codes](#exit-codes)
+
+## Command index
+
+- [`access check`](#access)
+- [`access grant`](#access)
+- [`access list`](#access)
+- [`access reset-password`](#access)
+- [`access revoke`](#access)
+- [`acknowledge`](#start-stop-and-suspend)
+- [`audit log`](#inspect-vms)
+- [`backup copy`](#backups)
+- [`backup create`](#backups)
+- [`backup list`](#backups)
+- [`backup pin`](#backups)
+- [`backup restore`](#backups)
+- [`backup status`](#backups)
+- [`backup unpin`](#backups)
+- [`cold-boot`](#start-stop-and-suspend)
+- [`console`](#local-console)
+- [`create`](#create-and-enroll)
+- [`destroy`](#templates-and-removal)
+- [`enroll`](#create-and-enroll)
+- [`force-suspend`](#start-stop-and-suspend)
+- [`gateway setup`](#gateway-setup)
+- [`guest check-harness-activity`](#guest-entry-points)
+- [`guest dsh-run`](#guest-entry-points)
+- [`guest fcnet-setup`](#guest-entry-points)
+- [`guest guest-default-route`](#guest-entry-points)
+- [`guest harness-lifecycle-access`](#guest-entry-points)
+- [`guest record-harness-pid`](#guest-entry-points)
+- [`guest start-harness-web`](#guest-entry-points)
+- [`guest-password set`](#local-console)
+- [`health`](#inspect-vms)
+- [`health --nfs`](#inspect-vms)
+- [`help`](#inspect-vms)
+- [`host backup-to-synology`](#backups-1)
+- [`host bench-vm-ssd`](#storage-and-network)
+- [`host build-guest-template`](#provisioning-and-templates)
+- [`host check-gateway-enrollment`](#installation-and-checks)
+- [`host check-guest-template`](#provisioning-and-templates)
+- [`host check-vm-permissions`](#installation-and-checks)
+- [`host create-personal-vm`](#provisioning-and-templates)
+- [`host export-storage-nfs`](#storage-and-network)
+- [`host harness-gateway`](#services-and-reports)
+- [`host install-backup-to-synology`](#backups-1)
+- [`host install-harness-audit-rsyslog`](#installation-and-checks)
+- [`host install-harness-web`](#provisioning-and-templates)
+- [`host install-managed-harness`](#provisioning-and-templates)
+- [`host install-model-proxy`](#installation-and-checks)
+- [`host install-vm-disk-backup`](#backups-1)
+- [`host install-vmnook-alerts`](#installation-and-checks)
+- [`host install-vmnook-entry`](#installation-and-checks)
+- [`host install-vmnook-isolation`](#storage-and-network)
+- [`host model-proxy`](#services-and-reports)
+- [`host model-proxy-firewall`](#installation-and-checks)
+- [`host model-usage-report`](#services-and-reports)
+- [`host prune-harness-sessions`](#provisioning-and-templates)
+- [`host refresh-installed-storage`](#storage-and-network)
+- [`host setup-pi-ssh`](#services-and-reports)
+- [`host setup-ssd`](#storage-and-network)
+- [`host smb-share`](#storage-and-network)
+- [`host vm-disk-backup`](#backups-1)
+- [`host vm-lifecycle`](#services-and-reports)
+- [`host vmnook-alert-sink`](#services-and-reports)
+- [`host vmnook-alerts`](#services-and-reports)
+- [`host vmnook-console`](#services-and-reports)
+- [`host vmnook-template`](#provisioning-and-templates)
+- [`host wipe-old-vms`](#storage-and-network)
+- [`idle set`](#start-stop-and-suspend)
+- [`internet grant`](#internet-access)
+- [`internet revoke`](#internet-access)
+- [`internet status`](#internet-access)
+- [`list`](#inspect-vms)
+- [`model policy`](#model-setup)
+- [`model proxy`](#model-setup)
+- [`model set`](#model-setup)
+- [`policy bump`](#policy-and-recovery)
+- [`policy check`](#policy-and-recovery)
+- [`policy init`](#policy-and-recovery)
+- [`policy recover`](#policy-and-recovery)
+- [`policy status`](#policy-and-recovery)
+- [`slot assign`](#network-slots)
+- [`slot reconcile`](#network-slots)
+- [`slot release`](#network-slots)
+- [`slot status`](#network-slots)
+- [`ssh authorize`](#owner-ssh-access)
+- [`ssh revoke`](#owner-ssh-access)
+- [`start`](#start-stop-and-suspend)
+- [`status`](#inspect-vms)
+- [`stop`](#start-stop-and-suspend)
+- [`suspend`](#start-stop-and-suspend)
+- [`template capture`](#templates-and-removal)
+- [`uninstall`](#uninstall)
+- [`versions`](#inspect-vms)
+
 ## Inspect VMs
 
 | Command | What it does |
@@ -57,17 +177,42 @@ sudo vmnook enroll demo
 | `slot status [SLOT] [--all] [--json]` | Lists assigned and blocked slots and summarizes free ranges. Use `--all` to show all 64 slots, numbered 0–63, or give one slot number. |
 | `slot assign SLOT NAME` | Assigns a free slot to a stopped, enrolled VM. |
 | `slot release NAME` | Frees the slot of a stopped VM without an active snapshot. The disk stays in place. |
-| `slot reconcile SLOT` | Retries the pending change for a blocked slot. Fix the cause reported by `slot status SLOT` first. |
+| `slot reconcile SLOT` | Retries the saved `assign` or `release` operation for a blocked slot. Fix the cause reported by `slot status SLOT` first. If there is no pending operation, the command returns an error and leaves the slot unchanged. |
 
 ```sh
 sudo vmnook slot status
 sudo vmnook slot assign 0 demo
-sudo vmnook slot status 0
-# If slot 0 is blocked and the cause has been fixed:
-sudo vmnook slot reconcile 0
 # When demo is stopped and no longer needs the slot:
 sudo vmnook slot release demo
 ```
+
+If `slot release demo` fails and leaves slot 0 `blocked`, run `sudo vmnook slot status 0` to see the cause. After fixing it, run `sudo vmnook slot reconcile 0` to retry the release. On success, slot 0 becomes `free`.
+
+## Internet access
+
+A host administrator can grant public IPv4 access to a managed member, test or service VM. Every grant replaces the previous grant for that VM. The baseline applies before the first grant and after revocation.
+
+```bash
+sudo vmnook internet grant demo --all
+sudo vmnook internet grant demo --only pypi.org --only files.pythonhosted.org
+sudo vmnook internet grant demo --except example.org --except www.example.org
+sudo vmnook internet status demo --json
+sudo vmnook internet revoke demo
+```
+
+| Mode | Effect |
+| --- | --- |
+| `--all` | Allow public IPv4 through the VM uplink, including DNS, HTTPS, SSH and UDP. |
+| `--only` | Allow HTTP on port 80 and HTTPS on port 443 to the exact names listed. The host proxy serves HTTP/1.1, checks the authority on each request and requires it to match TLS SNI for HTTPS. Sites need a public IPv4 address. The guest's system CA store trusts a CA specific to the VM. Clients need HTTP/1.1 and support for this CA. Direct IP requests are blocked. |
+| `--except` | Allow public IPv4 except for all IPv4 answers for the listed names, on every port and protocol. A shared IP is blocked for all its services. The host refreshes the complete set through its DNS resolver before the TTL expires. If the set expires, extra access closes until DNS recovers. CDNs may return other addresses to other networks. [RFC 7871](https://www.rfc-editor.org/rfc/rfc7871.html#section-7.2.1) |
+
+Repeat `--only` or `--except` once per DNS name. Case and a final dot are ignored. List each subdomain separately, including additional names a site needs. Requests sent by an allowed web service are governed by that service. Host services, LAN destinations, other VMs and IPv6 remain isolated. Existing NFS and host model-proxy rules continue to apply. Revocation restores approved direct `model-provider` and `other` rules.
+
+For an unprepared VM, stop it, set the grant and cold-boot once. VMNook installs guest DNS configuration and the HTTPS CA from the host while the disk is offline. With a prepared VM, live changes take effect before the command succeeds. A stopped VM uses its grant on the next boot. Changing a suspended VM's grant invalidates the old snapshot, so start it with `cold-boot`. Repeating an unchanged grant keeps its policy epoch.
+
+After revocation, the guest keeps its resolver configuration and CA so a later grant can take effect live. The VM's DNS relay and web proxy are closed under baseline policy.
+
+`status` shows the mode, names, current application state and the reason when access is inactive or blocked. On an incomplete write or application, retry the same command after resolving the reported failure. VM hosts with an existing installation need the `nftables` package to use this feature.
 
 ## Start, stop and suspend
 
@@ -172,12 +317,20 @@ sudo vmnook ssh revoke demo --key ./workspace-admin.pub
 
 ### Local console
 
-`console NAME` opens the serial console of a running VM to one local client. Detach with Ctrl-]. Set the Linux login password at creation with `--guest-password` if you need to log in through the console. SSH password login is disabled.
+`console NAME` opens the serial console of a running VM to one local client. Detach with Ctrl-]. Log in with the Linux password set at creation with `--guest-password` or set later with `guest-password set NAME`. SSH password login is disabled.
+
+`guest-password set NAME` prompts for a new Linux login password on a stopped, enrolled VM with no active snapshot.
 
 ```sh
 vmnook create console-demo --guest-password
 # Assign a free slot and start console-demo before attaching.
 sudo vmnook console console-demo
+```
+
+To set the password on an existing VM that is already stopped:
+
+```sh
+sudo vmnook guest-password set demo
 ```
 
 ## Model setup
@@ -186,8 +339,15 @@ sudo vmnook console console-demo
 | --- | --- |
 | `model set NAME --provider PROVIDER [--model MODEL] [--allow-ip IPV4 ...] [--replace-key]` | Sets the Harness web profile for direct provider access. Requires a stopped, enrolled VM without an active snapshot. |
 | `model policy [--vm NAME] [--json]` | Shows the default and allowlist from the host proxy configuration. |
+| `model proxy enable [--provider PROVIDER]` | Starts the managed proxy and enables it at boot. The first run prompts for an upstream API key. |
+| `model proxy disable` | Stops the proxy and disables startup at boot. |
+| `model proxy provider PROVIDER` | Sets the managed default to `opencode-go` or `deepseek`. Prompts for the selected provider's key. |
+| `model proxy attach NAME` | Connects an existing VM to the proxy and saves its direct settings. |
+| `model proxy detach NAME` | Disconnects a VM from the managed proxy and restores its previous direct settings. |
 
-`model set` supports `deepseek` (default model `deepseek-flash`) and `opencode-go` (default model `deepseek-v4.1-flash`). If a host model allowlist is configured, the CLI checks OpenCode Go selections against it. Use one `--allow-ip` per approved provider IPv4 address to set hostname pins and HTTPS egress. Omit it when the route is already configured. The command prompts for a missing key. Use `--replace-key` to rotate it, then revoke the old credential at the provider. See [model proxy setup](model-proxy.md#configuration) for deployments that use host-held upstream credentials.
+Attach and detach apply immediately to stopped VMs and are scheduled for the next boot from disk for running or suspended VMs. See the [proxy instructions](model-proxy.md).
+
+`model set` supports `deepseek` (default model `deepseek-flash`) and `opencode-go` (default model `deepseek-v4.1-flash`). If a host model allowlist is configured, the CLI checks OpenCode Go selections against it. Use one `--allow-ip` per approved provider IPv4 address to set hostname pins and HTTPS egress. Omit it when the route is already configured. The command prompts for a missing key. Use `--replace-key` to rotate it, then revoke the old credential at the provider. See [model proxy setup](model-proxy.md#enable-automatic-setup) for deployments that use host-held upstream credentials.
 
 For direct OpenCode Go access, use a restricted key with permission to request models. VMNook stores the key in the guest at `~/.config/dsh/opencode-go-api-key` with mode `0600`.
 
@@ -279,7 +439,7 @@ sudo vmnook uninstall
 | `host vm-disk-backup snapshot VM DEST [--stop-post] [--interval-hours N]` | Backup engine used by the post-stop hook and the public `vmnook backup` commands. `snapshot --stop-post` is the throttled post-stop hook. `restore` and `copy` select the store with `--store` and take the VM, generation and destination positionally. |
 | `host backup-to-synology VMS... [--store] [--dest] [--keep] [--origin] [--dry-run]` | Copies new generations to a mounted store and prunes old unpinned copies. The weekly timer runs it with `--origin timer`; `--dry-run` prints the plan. |
 | `host install-vm-disk-backup VMS... [--store] [--interval-hours 24]` | Installs the post-stop backup hook for the named VMs. |
-| `host install-backup-to-synology [--units-dir] [--dry-run]` | Installs the weekly NAS copy units. The timer needs `/mnt/synology-backup` and `BACKUP_VMS` in `/etc/default/backup-to-synology`. |
+| `host install-backup-to-synology [--units-dir] [--dry-run]` | Installs the weekly NAS copy units for any compatible NAS mounted at `/mnt/synology-backup`. Set `BACKUP_VMS` in `/etc/default/backup-to-synology`. See [NAS setup](runbook.md#copy-backups-to-a-nas). |
 
 To force an external copy outside the weekly timer, run the job directly:
 
@@ -318,6 +478,7 @@ journalctl -u backup-to-synology.service -n 20 --no-pager
 | --- | --- |
 | `host install-vmnook-entry [--dry-run] [--upgrade] [--rollback] [--adopt-test NAME]` | Installs the host entry units and configuration. `--upgrade` runs the staged controller cutover and `--rollback` restores the previous one. |
 | `host install-model-proxy [--config] [--units-dir] [--dry-run] [--remove]` | Installs or removes the host model proxy service. |
+| `host install-model-proxy --auto` | Prompts for the OpenCode Go API key and starts a proxy that configures new member and test VMs at slot assignment. [Automatic setup](model-proxy.md#enable-automatic-setup) |
 | `host model-proxy-firewall add\|remove --port PORT --family 4\|6` | Adds or removes the INPUT rule for the proxy port. `install-model-proxy` uses it; the command is hidden from help. |
 | `host install-harness-audit-rsyslog NAS` | Forwards Gateway, lifecycle and CLI audit records to a Synology Log Center at `NAS:514/tcp`. |
 | `host install-vmnook-alerts [--units-dir] [--dry-run]` | Installs the owner alert service and timer. |

@@ -102,8 +102,10 @@ jobs:
           mkdir "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/release"
           archive="vmnook-linux-$ARCH.tar"
-          cp "$GITHUB_WORKSPACE/LICENSE" "$RUNNER_TEMP/bundle/"
-          tar -C "$RUNNER_TEMP/bundle" -cf "$archive" LICENSE vmnook firecracker firecracker-notices
+          cp "$GITHUB_WORKSPACE/LICENSE" "$GITHUB_WORKSPACE/scripts/vmnook-alerts.json.example" \
+            "$GITHUB_WORKSPACE/scripts/vmnook-model-proxy.json.example" "$RUNNER_TEMP/bundle/"
+          tar -C "$RUNNER_TEMP/bundle" -cf "$archive" LICENSE vmnook firecracker firecracker-notices \
+            vmnook-alerts.json.example vmnook-model-proxy.json.example
           digest=$(sha256sum "$archive")
           printf '%s %s %s\n' "${digest%% *}" "$(stat -c %s "$archive")" "$archive" > "$archive.manifest"
       - uses: actions/upload-artifact@v4

@@ -339,7 +339,8 @@ uninstall() {
             rm -- "$command"
         fi
     done
-    rm -f -- "$lib/vmnook" "$lib/firecracker" "$lib/install.sh" "$lib/LICENSE"
+    rm -f -- "$lib/vmnook" "$lib/firecracker" "$lib/install.sh" "$lib/LICENSE" \
+        "$lib/vmnook-alerts.json.example" "$lib/vmnook-model-proxy.json.example"
     if [ -d "$lib/firecracker-notices" ] && [ ! -L "$lib/firecracker-notices" ]; then
         rm -f -- "$lib/firecracker-notices/LICENSE" "$lib/firecracker-notices/NOTICE" "$lib/firecracker-notices/THIRD-PARTY"
         rmdir "$lib/firecracker-notices" 2>/dev/null || :
@@ -347,6 +348,9 @@ uninstall() {
     rmdir "$lib" 2>/dev/null || :
     rm -- "$state/owns-lib"
     printf 'VMNook removed. Saved settings and units: /etc/vm-lifecycle.json, /etc/vm-lifecycle, /etc/harness-gateway and %s\n' "$state"
+    if [ -d /etc/vmnook-model-proxy-managed ]; then
+        printf '%s\n' 'Saved managed model proxy settings and keys: /etc/vmnook-model-proxy-managed'
+    fi
     case "$kind" in
         bind) printf 'Disks, shared files, backups and kernels: %s/{vms,storage,backups,template}\n' "$source" ;;
         *) printf 'Disks, shared files, backups and kernels: ext4 UUID=%s (VMNook path %s/{vms,storage,backups,template})\n' "$source" "$mount" ;;
@@ -548,7 +552,7 @@ directory "$mount/backups"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl sudo python3 \
-    openssh-client openssl iproute2 iptables conntrack nfs-kernel-server \
+    openssh-client openssl iproute2 iptables nftables conntrack nfs-kernel-server \
     util-linux mount e2fsprogs rsync coreutils
 python3 - <<'PY' || fail "$kvm_error"
 import fcntl
@@ -629,6 +633,8 @@ trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 tar --extract --file "$part" --directory "$stage" --no-same-owner --no-same-permissions
 regular "$stage/LICENSE" || fail 'Release archive is missing the VMNook license.'
+regular "$stage/vmnook-alerts.json.example" || fail 'Release archive is missing the VMNook alert configuration example.'
+regular "$stage/vmnook-model-proxy.json.example" || fail 'Release archive is missing the VMNook model proxy configuration example.'
 
 if [ -x "$lib/firecracker" ] && ! cmp -s "$lib/firecracker" "$stage/firecracker"; then
     for file in "$units"/firecracker-*.service; do
@@ -676,6 +682,8 @@ fi
 touch "$state/owns-lib"
 directory "$lib"
 replace "$stage/LICENSE" "$lib/LICENSE" 0644
+replace "$stage/vmnook-alerts.json.example" "$lib/vmnook-alerts.json.example" 0644
+replace "$stage/vmnook-model-proxy.json.example" "$lib/vmnook-model-proxy.json.example" 0644
 directory "$lib/firecracker-notices"
 for file in LICENSE NOTICE THIRD-PARTY; do
     replace "$stage/firecracker-notices/$file" "$lib/firecracker-notices/$file" 0644

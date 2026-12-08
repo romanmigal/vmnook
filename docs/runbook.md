@@ -2,11 +2,55 @@
 
 Use this runbook to operate, update and recover an installed host. Examples use a VM named `demo`. Run commands on the VMNook host unless a step says otherwise. See the [CLI reference](vmnook-cli.md) for all arguments.
 
+## Contents
+
+| Section | When to use |
+| --- | --- |
+| [Installation](#installation) | You are setting up a new VMNook host or bringing an existing installation under the current controller. |
+| &nbsp;&nbsp;↳ [VMNook CLI and movable slots](#vmnook-cli-and-movable-slots) | An existing VM still has a network slot assigned by the previous controller, or a slot change is stuck in `blocked`. |
+| &nbsp;&nbsp;↳ [Remove a VM](#remove-a-vm) | A workspace has been decommissioned and you want to free its slot and permanently remove its local disk. |
+| &nbsp;&nbsp;↳ [Reconcile the boot entry](#reconcile-the-boot-entry) | The watcher or a configured Gateway no longer starts at boot, or Firecracker starts a guest automatically. |
+| &nbsp;&nbsp;↳ [Upgrade the installed controller](#upgrade-the-installed-controller) | You administer an existing VMNook host and need to upgrade the controller manually, with a rollback path. |
+| [Start, shut down, inspect](#start-shut-down-inspect) | You need to check which VMs are active, start or resume a workspace, or shut one down for maintenance. |
+| &nbsp;&nbsp;↳ [Set the idle suspend timeout](#set-the-idle-suspend-timeout) | A VM stays running too long or suspends too soon after work finishes. |
+| &nbsp;&nbsp;↳ [Force a VM to suspend](#force-a-vm-to-suspend) | The host has reached its limit on running VMs and you need to free capacity even if that interrupts active work. |
+| &nbsp;&nbsp;↳ [Check whether Harness is busy](#check-whether-harness-is-busy) | A VM refuses to stop or suspend, and you need to tell whether Harness still has work or the activity probe is failing. |
+| &nbsp;&nbsp;↳ [Interrupted turns and connection breaks](#interrupted-turns-and-connection-breaks) | The browser or Gateway lost its connection around submission, and you need to work out whether the turn ran before retrying. |
+| [Open the Harness UI](#open-the-harness-ui) | You want to open a workspace from a browser on the LAN and need its Gateway URL or first-time Gateway setup. |
+| &nbsp;&nbsp;↳ [Grant, reset or revoke browser access](#grant-reset-or-revoke-browser-access) | A member needs a Gateway account, has lost their password, or should no longer have access to the workspace. |
+| &nbsp;&nbsp;↳ [Owner SSH access](#owner-ssh-access) | You need a temporary SSH login to the guest. |
+| &nbsp;&nbsp;↳ [Serial console access](#serial-console-access) | You need to log in to the guest from the host when SSH is unavailable. |
+| &nbsp;&nbsp;↳ [Policy version and key rotation](#policy-version-and-key-rotation) | The VM reports policy drift or an obsolete snapshot after a host policy change, or you need to replace a direct provider key. |
+| &nbsp;&nbsp;↳ [Recover an interrupted suspend](#recover-an-interrupted-suspend) | A crash left the VM stuck in a lifecycle transition or with an incomplete snapshot, and you need to boot from disk. |
+| [Back up and restore VM disks](#back-up-and-restore-vm-disks) | You need a fresh VM disk backup before maintenance, or you want to copy it off the host and verify its freshness. |
+| &nbsp;&nbsp;↳ [Copy backups to a NAS](#copy-backups-to-a-nas) | You want to store VM disk backups on a NAS and optionally copy them on a weekly schedule. |
+| &nbsp;&nbsp;↳ [Restore](#restore) | You need to verify a backup in a scratch directory or recover a live workspace from a known good generation. |
+| &nbsp;&nbsp;↳ [Owner alerts](#owner-alerts) | You want the owner to receive a webhook when a VM fails, activity probes repeatedly return `unknown`, or backups go stale. |
+| [Shared folder](#shared-folder) | You need to make shared storage available to VMs and LAN clients or check why access failed. |
+| &nbsp;&nbsp;↳ [Set up shared storage and LAN access](#set-up-shared-storage-and-lan-access) | You want to make the private and exchange shares available to VMs and computers on the LAN. |
+| &nbsp;&nbsp;↳ [Troubleshoot shared folder access](#troubleshoot-shared-folder-access) | A guest cannot see its shared storage, or a LAN client cannot open the private or exchange share. |
+| [Host model proxy](#host-model-proxy) | You want a workspace to send model requests through a host-managed proxy and keep the upstream credential on the host. |
+| [Check how a VM reaches its model](#check-how-a-vm-reaches-its-model) | You need to tell whether a VM uses the host proxy, connects directly to a provider, or has no model route configured. |
+| [Find an audit event](#find-an-audit-event) | You need to trace a recent Gateway or operator action for a specific VM in the host journal. |
+| [Guest image build](#guest-image-build) | You need to build and verify a guest template bundle separately from the release installer. |
+| &nbsp;&nbsp;↳ [Capture a template from a stopped VM](#capture-a-template-from-a-stopped-vm) | A VM already has the software and model profile you want to reuse in new workspaces. |
+| [Update guest software, kernel and Firecracker](#update-guest-software-kernel-and-firecracker) | You need to update Node.js, Harness, the guest kernel or Firecracker on an existing workspace and keep a way to roll back. |
+| [Limit Firecracker on the host](#limit-firecracker-on-the-host) | An older VM needs systemd resource limits and isolation, or you need to verify that its memory cap is enforced. |
+| [Archive old Harness sessions offline](#archive-old-harness-sessions-offline) | Old Harness sessions are taking up space and you want to archive them while keeping a way to restore them. |
+
 ## Installation
+
+> **When to use**
+>
+> You are setting up a new VMNook host or bringing an existing installation under the current controller.
 
 Follow the [quick setup guide](quick-setup-guide.md) to prepare the host, install VMNook and verify the first workspace.
 
 ### VMNook CLI and movable slots
+
+> **When to use**
+>
+> An existing VM still has a network slot assigned by the previous controller, or a slot change is stuck in `blocked`.
 
 For a new host, use the [release installer](quick-setup-guide.md#1-install). When migrating an existing host from the previous controller, follow the [staged upgrade](#upgrade-the-installed-controller). Preserve host config and units, pause the watcher and Gateway, and finish any guest work before taking the VM offline.
 
@@ -29,6 +73,10 @@ sudo vmnook slot reconcile 0
 
 ### Remove a VM
 
+> **When to use**
+>
+> A workspace has been decommissioned and you want to free its slot and permanently remove its local disk.
+
 `destroy` permanently removes the guest disk, units and Gateway access. Backups and shared folders are kept. Verify any backup you need before removal. For an assigned VM, while it is idle:
 
 ```bash
@@ -41,7 +89,13 @@ For a suspended VM, first retire its snapshot with `sudo vmnook stop demo --aban
 
 ### Reconcile the boot entry
 
-With `/srv/ssd` mounted and at least one VM enrolled, the installer enables the watcher and configured Gateways and disables guest autostart.
+> **When to use**
+>
+> The watcher or a configured Gateway no longer starts at boot, or Firecracker starts a guest automatically.
+
+Run `install-vmnook-entry` with `/srv/ssd` mounted and at least one VM enrolled.
+
+The command enables and starts the watcher (`vm-lifecycle.service`) and each configured Gateway. It disables autostart for the Firecracker guest and network units without stopping guests that are already running. Use `--dry-run` to preview the systemd actions, then run without it to apply them.
 
 ```bash
 sudo vmnook host install-vmnook-entry --dry-run
@@ -51,9 +105,13 @@ systemctl is-active vm-lifecycle.service
 sudo vmnook list
 ```
 
-After a reboot, check that the watcher and configured Gateways are active. Before any member opens the Gateway, each VM should be stopped.
+After a reboot, check that the watcher and configured Gateways are active and that the VMs are stopped. For example, the Gateway for `demo` is available after boot and starts the VM on the first authenticated visit.
 
 ### Upgrade the installed controller
+
+> **When to use**
+>
+> You administer an existing VMNook host and need to upgrade the controller manually, with a rollback path.
 
 Schedule a maintenance window and place the verified ARM64 ELF at `/root/vmnook-stage`. A suspended guest must first resume and shut down under its current controller. Wait for any backup or slot transaction to finish and run the read-only preflight.
 
@@ -77,6 +135,10 @@ Keep the staged ELF and the private rollback journal at `/srv/ssd/.vmnook-upgrad
 
 ## Start, shut down, inspect
 
+> **When to use**
+>
+> You need to check which VMs are active, start or resume a workspace, or shut one down for maintenance.
+
 ```bash
 sudo vmnook list
 sudo vmnook status demo
@@ -88,19 +150,39 @@ sudo vmnook stop demo
 
 If normal stop is unavailable and the VM must be shut down, inspect its unit first. As a last resort, `sudo systemctl stop firecracker-demo.service` stops the process outside the guest's idle and flush checks. Unsaved work may be lost. Inspect lifecycle state afterward and use [recovery](#recover-an-interrupted-suspend) if the transition was interrupted.
 
-### Manage idle shutdown and suspend
+### Set the idle suspend timeout
 
-New enrollments default to sleep after 15 minutes of confirmed idleness. The watcher checks the guest and the request queue. An inconclusive probe keeps the VM running. Set the idle timeout and verify suspend and resume during an idle period:
+> **When to use**
+>
+> A VM stays running too long or suspends too soon after work finishes.
+
+New enrollments default to sleep after 15 minutes of confirmed idleness. The watcher checks the guest and the request queue. An inconclusive probe keeps the VM running. Set the idle timeout:
 
 ```bash
 sudo vmnook idle set demo --after 15m
-sudo vmnook suspend demo
-sudo vmnook start demo
 ```
 
-If start reports the runtime limit, use `vmnook list` to see which VMs are active and suspend an idle one. The host sets `max_running_vms` to 1 or 2 and per-VM `priority` in `/etc/vm-lifecycle.json`. Higher values have precedence. The enrollment defaults are 30 for member, 20 for test and 10 for service. Restart the watcher and the affected Gateways after manual config changes. For an explicit interruption, `sudo vmnook force-suspend --below-priority 20` can stop active work on the lowest-priority eligible VM below 20.
+To verify automatic suspend, leave the running VM idle for the configured interval (15 minutes in this example). Then run `sudo vmnook status demo` and check that its state is `suspended`.
+
+### Force a VM to suspend
+
+> **When to use**
+>
+> The host has reached its limit on running VMs and you need to free capacity even if that interrupts active work.
+
+If start reports the runtime limit, use `vmnook list` to see which VMs are active. If one is idle, use `sudo vmnook suspend NAME`. To allow interruption of active work, run:
+
+```bash
+sudo vmnook force-suspend --below-priority 20
+```
+
+This suspends the lowest-priority eligible running VM with priority strictly below 20. The host sets `max_running_vms` to 1 or 2 and per-VM `priority` in `/etc/vm-lifecycle.json`. Higher values have precedence. The enrollment defaults are 30 for member, 20 for test and 10 for service. Restart the watcher and the affected Gateways after manual config changes.
 
 ### Check whether Harness is busy
+
+> **When to use**
+>
+> A VM refuses to stop or suspend, and you need to tell whether Harness still has work or the activity probe is failing.
 
 ```bash
 sudo vmnook status demo
@@ -108,130 +190,429 @@ sudo vmnook health
 sudo journalctl -u vm-lifecycle.service -n 40 --no-pager
 ```
 
-`status` shows the last probe, queued work and request state. An open idle browser tab alone does not count as work. Tracked owner shells, pending input, queued requests or a running turn can block sleep. For repeated `unknown` probes, check Harness and guest connectivity. If healthy probes time out in large workspaces, review `probe_budget_seconds` and `probe_interval_seconds` in the VM's host config. The [activity checks](testing.md#4-lifecycle-acceptance-on-lifecycle-test) cover probe diagnostics.
+- **`sudo vmnook status demo`** shows the state of this VM. Check `Last probe` and its age. A recent `busy` means the probe found activity, `idle` means it found none at that time, and `unknown` means it could not determine activity. Also check `Queued work` for a nonzero count and `Request` for an unresolved request such as `uncertain`. Either can block sleep even after an idle probe.
+- **`sudo vmnook health`** summarizes the last recorded probes across managed VMs. Find the `demo` row and check `HEALTH` for `unknown-probe` and `LAST PROBE` for the result and age. Compare it with other running VMs to see whether the issue appears on more than one VM.
+- **`sudo journalctl -u vm-lifecycle.service -n 40 --no-pager`** prints the latest 40 journal entries for the watcher service directly to the terminal. Look for `probe demo:` lines and compare the results over time. In a line such as `probe demo: unknown 15.01/15s sessions=? (100%)`, `15.01/15s` is the elapsed time against the configured probe budget. Also look for `consecutive unknown probes` warnings and `Lifecycle config reload failed` errors.
+
+Tracked owner shells, pending input or a running turn can keep the VM awake. An idle browser tab alone does not count as work. For repeated `unknown` results, check Harness and guest connectivity. If probes in a large workspace repeatedly approach or exceed their budget, review `probe_budget_seconds` and `probe_interval_seconds` in the VM's host config. See the [activity checks](testing.md#4-lifecycle-acceptance-on-lifecycle-test) for probe diagnostics.
 
 ### Interrupted turns and connection breaks
 
+> **When to use**
+>
+> The browser or Gateway lost its connection around submission, and you need to work out whether the turn ran before retrying.
+
 | Symptom | Action |
 | --- | --- |
-| 503 while waking | If the progress page stops refreshing, check `vmnook status demo` and the Gateway journal. Retry once the VM is available. |
-| Browser closed after submission | Reopen the session and check the transcript. A submitted turn can still finish. |
-| 502 after submission, 409 due to an earlier request, or `Request: uncertain` | Check the transcript, tool activity and side effects before acknowledging. Resend only if the turn did not run. |
-| Provider error appears in the session | Check the configured model, credential, quota and route. Retry after fixing the provider issue. |
-
-To clear an uncertain request after checking the session:
-
-```bash
-sudo vmnook status demo
-sudo vmnook acknowledge demo
-```
+| 503 while waking | If the progress page stops refreshing, check `State` and `Power` and look for recent errors in the Gateway and Firecracker journals.<br><br>`sudo vmnook status demo`<br>`sudo journalctl -u harness-gateway@demo.service -n 40 --no-pager`<br>`sudo journalctl -u firecracker-demo.service -n 40 --no-pager`<br><br>Retry once the VM is available. |
+| Browser closed after submission | Reopen the Harness session and check the transcript. A submitted turn can still finish. If the outcome is unclear, check `Request` and `Queued work`.<br><br>`sudo vmnook status demo` |
+| 502 after submission, 409 due to an earlier request, or `Request: uncertain` | Check `Request` and look for Gateway errors around submission.<br><br>`sudo vmnook status demo`<br>`sudo journalctl -u harness-gateway@demo.service -n 40 --no-pager`<br><br>Check the Harness transcript, tool activity and side effects. If the request is still `uncertain`, acknowledge it after those checks.<br><br>`sudo vmnook acknowledge demo`<br><br>Resend only if you confirm the turn did not run. |
+| Provider error appears in the session | Check `Model`.<br><br>`sudo vmnook status demo`<br><br>If the VM uses the host proxy, check the allowlist and proxy journal.<br><br>`sudo vmnook model policy --vm demo`<br>`sudo journalctl -u vmnook-model-proxy.service -n 50 --no-pager`<br><br>For direct access, check the route, credential and quota with the provider. Retry after fixing the cause. |
 
 Acknowledgement requires a terminal and never replays the turn. Stop and suspend can be refused while a request is unresolved.
 
 ## Open the Harness UI
 
-Run `sudo vmnook status demo` and open the Gateway URL from the LAN. If no URL is configured, follow [Gateway setup](vmnook-cli.md#gateway-setup) with the VM stopped. Trust the host's public certificate if setup generated a self-signed one.
+> **When to use**
+>
+> You want to open a workspace from a browser on the LAN and need its Gateway URL or first-time Gateway setup.
+
+```bash
+sudo vmnook status demo
+```
+
+Open the reported Gateway URL from the LAN. If no URL is configured, follow [Gateway setup](vmnook-cli.md#gateway-setup) with the VM stopped. Trust the host's public certificate if setup generated a self-signed one.
 
 ### Grant, reset or revoke browser access
 
-Use separate Gateway accounts for members. Grant requires a stopped VM with an existing Gateway and valid policy. Reset prompts for a new password. Revoke takes effect on the next authorization check.
+> **When to use**
+>
+> A member needs a Gateway account, has lost their password, or should no longer have access to the workspace.
+
+Use separate Gateway accounts for members. Choose the command for the task at hand.
+
+**List accounts.** Show the Gateway accounts assigned to `demo` and their origins.
 
 ```bash
 sudo vmnook access list --vm demo
+```
+
+**Grant access.** Create the `demo-helper` account for `demo` and set its password at the prompt. The VM must be stopped, with a configured Gateway and matching policy.
+
+```bash
 sudo vmnook access grant demo-helper --vm demo
+```
+
+**Reset a password.** Set a new password for `demo-helper` at the prompt. The member must sign in again.
+
+```bash
 sudo vmnook access reset-password demo-helper
+```
+
+**Revoke access.** Remove the grant for `demo-helper`. Existing sessions lose access at the next authorization check.
+
+```bash
 sudo vmnook access revoke demo-helper
+```
+
+**Check access configuration.** Validate the Gateway configuration, accounts, session key and enrollment. The command exits with status `3` if a check fails.
+
+```bash
 sudo vmnook access check
 ```
 
 After revoke on a running VM, stop it and record pending policy with `sudo vmnook policy bump demo`. If policy is missing, use `policy init` on the stopped VM after confirming the account store is intact.
 
-### Owner shell and serial console
+### Owner SSH access
 
-To grant temporary shell access, authorize a separate public key while the VM is stopped. Start it, read its guest IP with `status`, and connect as `demo` using the matching private key.
+> **When to use**
+>
+> You need a temporary SSH login to the guest.
+
+**Generate a key.** On the VMNook host, create a separate Ed25519 key pair for temporary access. Use a new filename if `workspace-admin` already exists.
+
+```bash
+ssh-keygen -t ed25519 -f ./workspace-admin
+```
+
+**Authorize the public key.** The VM must be stopped and have no active snapshot. Pass the `.pub` file to VMNook and keep the private key for the SSH client.
 
 ```bash
 sudo vmnook ssh authorize demo --key ./workspace-admin.pub
+```
+
+**Start the VM.** It needs an assigned network slot.
+
+```bash
 sudo vmnook start demo
+```
+
+**Find the guest IP.** Look for `Guest IP` in the output.
+
+```bash
 sudo vmnook status demo
 ```
 
-Log out and stop the VM before running `sudo vmnook ssh revoke demo --key ./workspace-admin.pub`. For a running VM with a guest login password, `sudo vmnook console demo` opens the local serial terminal. Detach with Ctrl-]. Set the Linux password at VM creation with `--guest-password`.
+**Connect over SSH.** From the host, connect as `demo` with the private key. Replace `172.16.0.2` with the reported guest IP. The example uses the default VMNook host-key file.
+
+```bash
+sudo ssh -i ./workspace-admin -o IdentitiesOnly=yes -o HostKeyAlias=vmnook-demo \
+  -o UserKnownHostsFile=/etc/vm-lifecycle/known_hosts -o StrictHostKeyChecking=yes demo@172.16.0.2
+```
+
+**Stop the VM.** Log out of the guest SSH session first, then run this on the host.
+
+```bash
+sudo vmnook stop demo
+```
+
+**Revoke the public key.** Run this once the VM is stopped.
+
+```bash
+sudo vmnook ssh revoke demo --key ./workspace-admin.pub
+```
+
+### Serial console access
+
+> **When to use**
+>
+> You need to log in to the guest from the host when SSH is unavailable.
+
+The console attaches to a running VM. To log in as `demo`, use the guest Linux password set at creation with `vmnook create --guest-password` or later with `guest-password set`. SSH still requires a key.
+
+**Set the password on an existing VM.** Stop the VM and retire any active snapshot before running this command. It prompts for the new password twice.
+
+```bash
+sudo vmnook guest-password set demo
+```
+
+**Start the VM.** If the VM is already running and has a guest password, go straight to the console.
+
+```bash
+sudo vmnook start demo
+```
+
+**Open the serial console.** Log in as `demo` and detach with Ctrl-].
+
+```bash
+sudo vmnook console demo
+```
+
+Firecracker logs can appear alongside the guest shell prompt. Periodic `GET /` and `200 OK` lines come from the VMNook watcher checking the VM's state. If a log line interrupts the prompt, press Enter to redraw it.
 
 ### Policy version and key rotation
 
-Use `policy status` to diagnose drift and `policy check` to check the active snapshot and policy. If the host policy changed deliberately, stop the VM and record that change. A suspended VM can be updated while its Firecracker unit is inactive. Boot from disk if the saved memory is obsolete.
+> **When to use**
+>
+> The VM reports policy drift or an obsolete snapshot after a host policy change, or you need to replace a direct provider key.
+
+The VM's host policy records its class (`member`, `test` or `service`), its allowed outbound connections (`egress` in `vm.json`), and the list of Gateway users who can access it. VMNook hashes these settings together with the policy version (`key epoch`) to produce the policy digest, a SHA-256 fingerprint.
+
+The current digest changes when the VM class changes, an outbound rule is added or removed, or a Gateway user gains or loses access to the VM. For example, switching from direct DeepSeek access to the host model proxy changes the outbound rules. If the stored digest still reflects the old rules, VMNook reports `policy mismatch`. Running `policy bump` records a new digest with a new key epoch.
+
+**Inspect policy and snapshots.** Compare `stored digest` with `current digest`. A mismatch means the host policy differs from the recorded version. The snapshot list shows which snapshot is active and whether it is usable.
 
 ```bash
 sudo vmnook policy status demo
+```
+
+**Check whether the policy and active snapshot are usable.** The command exits with status `3` on policy drift or an incomplete or obsolete active snapshot. Read the message for the next step.
+
+```bash
 sudo vmnook policy check demo
-# After reviewing and approving the reported policy change:
+```
+
+**Record an approved policy change.** Run this only after reviewing the mismatch and confirming the host change was intentional. The VM must be stopped or suspended with its Firecracker unit inactive. Snapshots recorded under the previous policy can become obsolete.
+
+```bash
 sudo vmnook policy bump demo
+```
+
+**Boot from disk if the active snapshot is obsolete.** This retires the active snapshot and starts the VM without restoring its saved memory.
+
+```bash
 sudo vmnook cold-boot demo
 ```
 
-To rotate a direct model key, close member access during maintenance, stop the VM and retire its snapshot if one is active. The command prompts for the new key. Revoke the old key at the provider and verify a new request in Harness.
+To rotate a direct model key, pause member access during maintenance.
+
+**Stop a running VM.** Wait for it to be idle so it can flush the guest disk and shared folders before powering down.
 
 ```bash
 sudo vmnook stop demo
+```
+
+**Retire the active snapshot of a suspended VM.** Use this in place of ordinary stop if the VM is suspended. The command asks for confirmation. Work held only in saved memory will be lost.
+
+```bash
+sudo vmnook stop demo --abandon-snapshot
+```
+
+**Replace the provider key.** On the stopped, enrolled VM, set a new DeepSeek key for direct provider access. Enter the key at the prompt. Add `--allow-ip` only if you need to configure new approved provider addresses.
+
+```bash
 sudo vmnook model set demo --provider deepseek --replace-key
+```
+
+**Start the VM.** Boot with the updated model profile and credential.
+
+```bash
 sudo vmnook start demo
 ```
 
-If a **suspended** VM still has a snapshot, use `sudo vmnook stop demo --abandon-snapshot` in place of the ordinary stop. Use `--allow-ip` only if you must configure new approved provider addresses.
+Revoke the old key at the provider and verify a new request in Harness.
 
 ### Recover an interrupted suspend
 
-When the active snapshot is incomplete or a lifecycle transition is stuck after a crash, confirm the Firecracker unit is inactive. Recovery preserves old snapshot files and leaves the VM stopped. A cold boot uses only the disk. Work held only in guest memory may be lost.
+> **When to use**
+>
+> A crash left the VM stuck in a lifecycle transition or with an incomplete snapshot, and you need to boot from disk.
+
+After a crash during suspend or resume, Firecracker can be stopped while VMNook still records a transition such as `saving` or `resuming`. An active snapshot can also be marked `incomplete` if the save did not finish or files are missing. Use `policy recover` once Firecracker has stopped and either symptom is present. If the VM is already `suspended` and its active snapshot is `obsolete` because it no longer matches policy or its recorded files, go straight to the cold-boot step once the current policy matches.
+
+**Inspect the VM.** Check `State` for a transition that did not finish and `Snapshot` for an `incomplete` or `obsolete` active snapshot.
 
 ```bash
 sudo vmnook status demo
+```
+
+**Confirm Firecracker has stopped.** Check the systemd unit directly, since VMNook's recorded lifecycle state can be stale after a crash. Continue only if `MainPID=0` and `ActiveState` is `inactive` or `failed`.
+
+```bash
 sudo systemctl show -p ActiveState -p MainPID firecracker-demo.service
+```
+
+**Check the policy and active snapshot.** When the policy matches, `policy check` suggests recovery followed by a cold boot for an `incomplete` snapshot, or a cold boot for an `obsolete` snapshot. If it reports policy drift, review the cause first.
+
+```bash
+sudo vmnook policy check demo
+```
+
+**Recover the lifecycle state.** This clears the interrupted transition, moves any remaining recorded snapshot files to `obsolete` and leaves the VM in `stopped`. Check for `recovered to stopped` and the list of preserved snapshots.
+
+```bash
 sudo vmnook policy recover demo
+```
+
+**Boot from the guest disk.** This starts a fresh VM process using the existing disk. Work that was only in guest memory may be lost. If disk integrity is in doubt, verify a backup before booting.
+
+```bash
 sudo vmnook cold-boot demo
 ```
 
-If cold boot reports policy drift, review the cause before updating policy. If the policy file is corrupt, preserve it in a root-only directory while the VM and its entry services are stopped. With valid VM metadata and the original Gateway user store present, initialize missing policy with `sudo vmnook policy init demo`. Treat old snapshot memory as obsolete under the new epoch. If disk integrity is in doubt, verify a backup before booting.
+If cold boot reports policy drift, review the cause before updating policy. If the policy file is corrupt, preserve it in a root-only directory while the VM and its entry services are stopped.
+
+**Initialize missing policy.** With valid VM metadata and the original Gateway user store present, this records the current policy under a new key epoch. Treat old snapshot memory as obsolete under the new epoch.
+
+```bash
+sudo vmnook policy init demo
+```
 
 ## Back up and restore VM disks
 
+> **When to use**
+>
+> You need a fresh VM disk backup before maintenance, or you want to copy it off the host and verify its freshness.
+
 New VM units queue a background disk backup after stop or suspend. The hook is throttled and a quick restart can cancel the generation. Request an explicit backup when you need a fresh copy. Keep the guest disk, host credentials and shared storage in separate backup plans. For recovery on another host, save the protected `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle/` and `/etc/harness-gateway/` state, plus any proxy configuration, certificates and Firecracker and guest kernel files.
+
+**Stop the VM.** Wait for the guest to be idle so it can flush the disk and shares before shutdown.
 
 ```bash
 sudo vmnook stop demo
+```
+
+**Create and pin a backup.** Save the stopped VM's disk to the local store. The label `before-update` helps you find the generation later, and `--pin` protects it from automatic pruning.
+
+```bash
 sudo vmnook backup create demo --name before-update --pin
+```
+
+**Find the backup generation.** Check the list for the `before-update` label, generation ID and pin.
+
+```bash
 sudo vmnook backup list demo
+```
+
+**Check local backup freshness.** This reports the latest valid local generation and its age.
+
+```bash
 sudo vmnook backup status demo
 ```
 
-To copy to a mounted backup filesystem and check its freshness:
+**Check the external mount.** Verify that `/mnt/backup` is mounted before copying.
 
 ```bash
 findmnt --mountpoint /mnt/backup
+```
+
+**Copy backups to the external store.** Copy new committed generations for `demo` from the default local store to the mounted filesystem.
+
+```bash
 sudo vmnook backup copy demo --to /mnt/backup
+```
+
+**Check external backup freshness.** Check the latest valid copy on `/mnt/backup` against a 48-hour limit. Exit status `3` means the backup is overdue, missing or unavailable.
+
+```bash
 sudo vmnook backup status demo --from /mnt/backup --max-age-hours 48
 ```
 
-To change the stop-hook interval on a Rust installation, use `sudo vmnook host install-vm-disk-backup --interval-hours 24 demo`. The NAS timer requires a mounted `/mnt/synology-backup` and `BACKUP_VMS="demo"` in `/etc/default/backup-to-synology`. It keeps the five newest unpinned external copies per VM in addition to the pinned copies. Preview the copy to review the selected mount, VMs and retention before enabling the timer.
+**Set the automatic local backup interval.** The default is 24 hours. On stop or suspend, the hook checks the age of the latest local backup and skips the copy if it is younger than the configured interval. The next stop or suspend after the interval has elapsed triggers the next check. On a Rust installation, use this command to install or update the hook for `demo`. Replace `24` to choose a different interval.
+
+```bash
+sudo vmnook host install-vm-disk-backup --interval-hours 24 demo
+```
+
+### Copy backups to a NAS
+
+> **When to use**
+>
+> You want to store VM disk backups on a NAS and optionally copy them on a weekly schedule.
+
+VMNook copies completed local backup generations to a mounted filesystem. You can use Synology or another NAS that offers a compatible SMB 3 share. The built-in timer uses the historical `backup-to-synology` command and unit names and expects the NAS at `/mnt/synology-backup` regardless of vendor. For manual copies, `vmnook backup copy --to` takes any compatible mountpoint on a separate filesystem.
+
+Use SMB for a file share. VMNook publishes backups with an atomic rename that refuses to replace an existing generation. The Linux NFS client rejects the flag that implements this operation. [Linux NFS rename implementation](https://codebrowser.dev/linux/linux/fs/nfs/dir.c.html#2769)
+
+**Prepare the NAS.** In Synology DSM, enable SMB in **Control Panel → File Services → SMB** and make SMB3 available. In **Control Panel → Shared Folder**, create a dedicated share called `vm-backups`. Give a dedicated NAS user read/write access to that share. For another NAS, create the same kind of SMB share in its administration interface. [Synology SMB setup](https://kb.synology.com/en-global/DSM/help/SMBService/smbservice_smb_settings?version=7) · [Shared folder permissions](https://kb.synology.com/en-me/DSM/tutorial/How_to_manage_ACL_settings_on_your_Synology_NAS)
+
+**Prepare the VMNook host.** Install the SMB mount helper on Debian, Ubuntu or Raspberry Pi OS and create the mountpoint.
+
+```bash
+sudo apt-get install cifs-utils
+sudo install -d -m 0755 /mnt/synology-backup
+```
+
+Create a root-only credentials file, then open it in your editor. If the file already exists, edit it directly.
+
+```bash
+sudo install -m 0600 /dev/null /root/.vmnook-nas.credentials
+sudoedit /root/.vmnook-nas.credentials
+```
+
+Enter the NAS account name and password in this format.
+
+```ini
+username=vmnook-backup
+password=REPLACE_WITH_NAS_PASSWORD
+```
+
+Add the following entry to `/etc/fstab`. Replace `nas.example.lan` and `vm-backups` with the NAS address and share name.
+
+```fstab
+//nas.example.lan/vm-backups /mnt/synology-backup cifs credentials=/root/.vmnook-nas.credentials,vers=3.1.1,uid=0,gid=0,file_mode=0600,dir_mode=0700,_netdev,nofail 0 0
+```
+
+**Verify a real copy.** Reload the mount definitions and mount the share. Check that `findmnt` shows the expected SMB source. With a local backup of `demo` available, copy it and confirm the generation appears on the NAS.
+
+```bash
+sudo systemctl daemon-reload
+sudo mount /mnt/synology-backup
+findmnt --mountpoint /mnt/synology-backup
+sudo vmnook backup copy demo --to /mnt/synology-backup
+sudo vmnook backup list demo --from /mnt/synology-backup
+```
+
+**Configure the weekly copy.** The installer creates the systemd units. Create `/etc/default/backup-to-synology` yourself if it is missing, or edit the existing file.
 
 ```bash
 sudo vmnook host install-backup-to-synology
 sudoedit /etc/default/backup-to-synology
-sudo vmnook host backup-to-synology --dry-run --dest /mnt/synology-backup demo
+```
+
+The file is a systemd environment file. Set `BACKUP_VMS` to a space-separated list of VM names in quotes, without an `export` prefix. For one VM, use `BACKUP_VMS="demo"`. For two, the whole file can be:
+
+```ini
+BACKUP_VMS="demo prompt-demo"
+```
+
+**Preview retention and enable the schedule.** Pass the same VM names to the preview. It prints the destination and current prune candidates. The weekly job keeps the five newest unpinned copies per VM plus pinned copies.
+
+```bash
+sudo vmnook host backup-to-synology --dry-run --dest /mnt/synology-backup demo prompt-demo
 sudo systemctl enable --now backup-to-synology.timer
+systemctl list-timers backup-to-synology.timer
+```
+
+The timer is scheduled for Sundays at 03:00 in the host's local time, with up to 30 minutes of random delay. Check the scheduled job's journal after it runs.
+
+```bash
+sudo journalctl -u backup-to-synology-timer.service -n 40 --no-pager
 ```
 
 ### Restore
 
-Start with a scratch restore to verify a generation. The destination must be absent and end in the VM name. It can be outside the live inventory.
+> **When to use**
+>
+> You need to verify a backup in a scratch directory or recover a live workspace from a known good generation.
+
+Start with a scratch restore to verify a generation. The destination must be absent and end in the VM name. It can be outside the live inventory. If you mounted the NAS using the previous section, use `/mnt/synology-backup` for `--from` in the examples below.
+
+**Select a backup from the external store.** Find the generation labeled `before-update`. Use the generation ID if several backups share the label.
 
 ```bash
 sudo vmnook backup list demo --from /mnt/backup
+```
+
+**Restore a scratch copy.** Restore the selected disk and metadata to `/srv/restore/demo` for inspection, without installing live systemd units.
+
+Use this to test the actual backup before moving the working VM aside. A generation can appear in `backup list` even if one of its disk chunks is missing or damaged. During the scratch restore, VMNook checks the sizes and SHA-256 checksums of the stored disk chunks, verifies the archived configuration files against the manifest and reconstructs `rootfs.ext4`. A successful restore confirms that the disk and metadata can be recovered. Check that Linux boots, Harness opens and shared folders are accessible after starting the restored VM.
+
+```bash
 sudo vmnook backup restore demo --name before-update \
   --from /mnt/backup --to /srv/restore/demo --scratch
 ```
 
 For live recovery on the same host, pause the VM's Gateway and watcher to prevent wake. Stop the VM and retire any active snapshot first. Keep its old directory in a root-only location outside the live inventory. This example assumes matching systemd units and a backup from a managed VM. Use a free slot after restoring. A proxy route tied to a guest IP must use the same slot or be reconfigured before opening member access.
+
+The commands below prepare the live restore. Each runs only after the previous one succeeds.
+
+1. `systemctl stop` pauses the Gateway for `demo` and the host watcher to prevent a wake during recovery.
+2. `vmnook stop` shuts down the idle guest and flushes its disk and shares.
+3. `vmnook slot release` frees the network slot held by the old VM.
+4. `install -d -m 0700` creates the root-only recovery directory.
+5. `test ! -e` checks that the destination for the old VM directory is available.
+6. `mv -T` moves the old VM directory out of the live inventory while keeping it available for fallback. The destination is treated as the new directory path.
 
 ```bash
 sudo systemctl stop harness-gateway@demo.service vm-lifecycle.service &&
@@ -245,6 +626,13 @@ sudo test ! -e /srv/ssd/recovery/demo-before-restore &&
 If `demo` is already unassigned, omit `slot release`. Continue only after the old directory has been moved successfully.
 
 Then restore the disk. If the restore refuses conflicting units, compare the current units with those in the scratch restore and preserve the original files before choosing which set to use.
+
+1. `backup restore` restores the generation labeled `before-update` from the external store into the live inventory.
+2. `policy bump` records the restored VM's current host policy under a new epoch.
+3. `enroll` renews lifecycle enrollment and the managed SSH configuration for the restored VM.
+4. `slot assign` assigns free slot 0 to `demo`. Substitute the free slot you selected.
+5. `cold-boot` starts the VM from the restored disk without loading saved memory.
+6. `systemctl start` brings the host watcher and the VM's Gateway back online.
 
 ```bash
 sudo vmnook backup restore demo --name before-update \
@@ -260,45 +648,257 @@ Verify the restored history, model route and available shared folders in Harness
 
 ### Owner alerts
 
-The alert timer can send a webhook for VM failures, repeated unknown probes and stale or missing backups. Set the local and external freshness thresholds, URL and recipient in the root-only configuration. Use [the configuration example](../scripts/vmnook-alerts.json.example).
+> **When to use**
+>
+> You want the owner to receive a webhook when a VM fails, activity probes repeatedly return `unknown`, or backups go stale.
+
+The alert timer sends an HTTP POST with a JSON body when a VM fails, activity probes repeatedly return `unknown`, or backups go stale or go missing. Start by choosing an HTTP receiver that accepts this payload and returns a `2xx` response. For Synology, follow the Web Station example below. The release installer puts the [configuration example](../scripts/vmnook-alerts.json.example) on the VMNook host.
+
+**Create the initial alert configuration.** On a first setup, run this from any directory on the VMNook host. It copies the installed example to `/etc` with mode `0600`. On an already configured host, edit the existing file.
 
 ```bash
-sudo install -m 0600 scripts/vmnook-alerts.json.example /etc/vmnook-alerts.json
+sudo install -m 0600 /usr/local/lib/vmnook/vmnook-alerts.json.example /etc/vmnook-alerts.json
+```
+
+If an older installation has neither the bundled example nor an existing configuration, create an empty root-only file with `sudo install -m 0600 /dev/null /etc/vmnook-alerts.json` and use the JSON example below.
+
+**Edit the alert settings.** Keep `schema` set to `1`. Change `url` and `recipient`, then review the backup paths and time limits for your host.
+
+```bash
 sudoedit /etc/vmnook-alerts.json
+```
+
+| Field | What to set |
+| --- | --- |
+| `url` | Full HTTP or HTTPS endpoint, including its path. For the Synology example below, use `http://nas.example.lan:18080/alert.php` with your NAS address. VMNook sends the request directly to this URL and expects a `2xx` response. |
+| `recipient` | A non-empty label such as `vm-operator`. VMNook includes it in the JSON so the receiver can identify the intended recipient. |
+| `timeout_seconds` | How long to wait for the webhook response. The default is 5 seconds. |
+| `local_store`, `local_max_age_hours` | Local backup store and maximum age. Defaults are `/srv/ssd/backups` and 26 hours. |
+| `external_store`, `external_max_age_hours` | External backup store and maximum age. If you mounted the NAS using the weekly copy example, use `/mnt/synology-backup`. The default limit is 192 hours (8 days). Omit `external_store` or set it to `null` if you only want local backup alerts. |
+
+This example sends alerts to the Synology receiver and checks local backups. Replace `nas.example.lan` with the NAS address.
+
+```json
+{
+  "schema": 1,
+  "recipient": "vm-operator",
+  "url": "http://nas.example.lan:18080/alert.php",
+  "external_store": null
+}
+```
+
+**Install the alert units.** Install the systemd service and timer for periodic checks.
+
+```bash
 sudo vmnook host install-vmnook-alerts
+```
+
+**Run an alert check now.** Start the one-shot service to evaluate current conditions and deliver any alert that is due.
+
+```bash
 sudo systemctl start vmnook-alerts.service
+```
+
+**Inspect the alert service journal.** Read the latest 30 entries directly in the terminal and look for check or delivery errors.
+
+```bash
 sudo journalctl -u vmnook-alerts.service -n 30 --no-pager
+```
+
+**Check alert state.** Inspect the current state recorded by the alert service.
+
+```bash
 sudo vmnook host vmnook-alerts status
+```
+
+**Activate the alert timer.** Start periodic checks now and enable the schedule for future host boots.
+
+```bash
 sudo systemctl enable --now vmnook-alerts.timer
 ```
 
-On an already configured host, edit the existing file. Before relying on alerts, confirm an actual test notification at the intended receiver.
+Before relying on alerts, confirm an actual notification at the intended receiver. A check with no new incident can report zero deliveries even when the receiver works.
+
+**Local receiver used in testing.** The acceptance rehearsal used `vmnook-alert-sink.service` on the VMNook host with `url` set to `http://127.0.0.1:18080/alert`. The receiver appended JSON records to `/var/log/vmnook-alerts.jsonl`. The rehearsal delivered ten alerts and suppressed duplicate deliveries on the next check. To reproduce the local setup, start the sink after installing the alert units and use the loopback URL in the configuration.
+
+```bash
+sudo systemctl start vmnook-alert-sink.service
+```
+
+#### Synology Web Station receiver
+
+This example stores alerts on the NAS as JSON Lines. In DSM Package Center, install **Web Station** and a supported PHP package. In **Web Station → Web Service**, create a native script language website with a PHP profile and `web/vmnook-alerts` as its document root. In **Web Portal**, create a port-based portal on HTTP port `18080` for that service. Configure the DSM firewall to allow that port from the VMNook host's LAN IP. [Web Station setup](https://kb.synology.com/en-global/DSM/tutorial/How_to_host_a_website_on_Synology_NAS) · [Web Service Portal settings](https://kb.synology.com/en-us/DSM/help/WebStation/application_webserv_virtualhost?version=7)
+
+In DSM, create a separate shared folder for the log, such as `/volume1/vmnook-alert-data`, outside the web document root. Give the Web Station `http` group write access to this directory and keep it private to the receiver and its administrators. If the PHP profile restricts filesystem access with `open_basedir`, include this directory along with the document root. [PHP profile settings](https://kb.synology.com/en-global/DSM/help/WebStation/application_webserv_php)
+
+Save this as `alert.php` in the document root. Replace the log path if your shared folder is on a different volume.
+
+```php
+<?php
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    header('Allow: POST');
+    http_response_code(405);
+    exit;
+}
+
+$body = file_get_contents('php://input', false, null, 0, 65537);
+if ($body === false || strlen($body) > 65536) {
+    http_response_code($body === false ? 400 : 413);
+    exit;
+}
+$alert = json_decode($body);
+if (!is_object($alert)) {
+    http_response_code(400);
+    exit;
+}
+
+$line = json_encode($alert);
+if ($line === false) {
+    http_response_code(400);
+    exit;
+}
+$line .= "\n";
+$log = '/volume1/vmnook-alert-data/alerts.jsonl';
+$written = @file_put_contents($log, $line, FILE_APPEND | LOCK_EX);
+http_response_code($written === strlen($line) ? 204 : 500);
+```
+
+From the VMNook host, test the receiver before starting the timer. Replace `nas.example.lan` with the NAS address. Expect HTTP `204` and a test entry in `alerts.jsonl`. Then use the same endpoint in `/etc/vmnook-alerts.json`.
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  --data '{"schema":1,"recipient":"vm-operator","vm":"demo","reasons":["receiver-test"]}' \
+  http://nas.example.lan:18080/alert.php
+```
 
 ## Shared folder
 
-The CLI updates member NFS exports when slots change. Check the mount and exports with `sudo vmnook health --nfs`. The VM sees its private folder at `/mnt/storage` and the exchange at `/mnt/exchange`. See the [share permissions](permissions.md#4-shared-folder-layout).
+> **When to use**
+>
+> You need to make shared storage available to VMs and LAN clients or check why access failed.
 
-For SMB access from the LAN, set `LAN_CIDR` to the approved client network. Pass the full list of VM names that should have shares. The setup command updates Samba's host access settings and prompts for missing passwords.
+Member VMs access their private folder and the exchange over NFS. Computers on the LAN access the same shares through Samba (SMB). See the [share permissions](permissions.md#4-shared-folder-layout).
+
+### Set up shared storage and LAN access
+
+> **When to use**
+>
+> You want to make the private and exchange shares available to VMs and computers on the LAN.
+
+Assign a network slot to each `member` VM that needs shared storage. VMNook updates the NFS exports when the slot changes. Inside a running member VM, the private folder is at `/mnt/storage` and the exchange is at `/mnt/exchange`. [Assign a network slot](vmnook-cli.md#network-slots)
+
+For SMB access from the LAN, set `LAN_CIDR` to the subnet of the clients that should have access. For example, `192.168.1.0/24` covers addresses on the `192.168.1.x` network. Replace the example subnet with your own.
 
 ```bash
-sudo env MEMBERS="demo" LAN_NET="${LAN_CIDR:?set the approved LAN subnet}" \
+LAN_CIDR=192.168.1.0/24
+```
+
+In the same shell, pass the full list of VM names that should have shares, separated by spaces. The setup command updates Samba's host access settings and prompts for a separate password for each new SMB account. Existing accounts keep their passwords.
+
+```bash
+sudo env MEMBERS="demo prompt-demo" LAN_NET="${LAN_CIDR:?set the approved LAN subnet}" \
   vmnook host smb-share
 ```
 
-Open the host's `demo` and `exchange` shares using the `demo` SMB account. Verify each member's private share from its own account and VM.
+**Change an SMB password.** Run this on the VMNook host and enter the new password at the prompt. For the other account, replace `demo` with `prompt-demo`.
+
+```bash
+sudo smbpasswd demo
+```
+
+**Connect from another computer.** The examples use `192.0.2.10` as a placeholder. Replace it with the VMNook host's LAN IP. Sign in as `demo` with the SMB password set during Samba setup.
+
+| Client         | How to connect                                                                                                                                                                                                                                                                      | Private share             | Exchange share                |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | ----------------------------- |
+| macOS          | In Finder, choose **Go → Connect to Server** (⌘K), enter the address and choose **Registered User** when prompted. [Apple Finder guide](https://support.apple.com/en-gb/guide/mac-help/mchlp1660/mac)                                                                               | `smb://192.0.2.10/demo` | `smb://192.0.2.10/exchange` |
+| Windows        | Open **File Explorer**, paste the path into the address bar and press Enter. Enter the SMB account credentials when prompted. [Microsoft file sharing guide](https://support.microsoft.com/en-us/windows/experience/connectivity-networking/file-sharing-over-a-network-in-windows) | `\\192.0.2.10\demo`     | `\\192.0.2.10\exchange`     |
+| Ubuntu Desktop | Open **Files → Other Locations**, enter the address in **Connect to Server** and choose **Registered User** when prompted. [Ubuntu Files guide](https://help.ubuntu.com/stable/ubuntu-help/nautilus-connect.html.en)                                                                | `smb://192.0.2.10/demo` | `smb://192.0.2.10/exchange` |
+
+Verify each member's private share from its own account and VM.
+
+### Troubleshoot shared folder access
+
+> **When to use**
+>
+> A guest cannot see its shared storage, or a LAN client cannot open the private or exchange share.
+
+**If a guest cannot see its folders**, run the NFS check on the VMNook host. Look for failures in the storage mount, NFS service, TCP port 2049 or expected exports.
+
+```bash
+sudo vmnook health --nfs
+```
+
+If the host check passes, use `sudo vmnook status demo` on the host to confirm the VM is a `member` and has an assigned slot. Check the two mountpoints inside the guest:
+
+```bash
+findmnt --mountpoint /mnt/storage
+findmnt --mountpoint /mnt/exchange
+```
+
+**If a LAN client cannot open a share**, verify the host address and the SMB account from the setup section. On the host, check that Samba is active and that the effective configuration includes the requested share and permits the client's subnet.
+
+```bash
+systemctl is-active smbd.service
+sudo testparm -s
+```
 
 ## Host model proxy
 
-For a centrally managed provider route, use the [proxy configuration and installer](model-proxy.md#configuration). Configure TLS, the VM's source IP, a token hash and the upstream credential on the host. Keep the host config private. To switch an existing workspace:
+> **When to use**
+>
+> You want a workspace to send model requests through a host-managed proxy and keep the upstream credential on the host.
 
-1. Verify the TLS certificate covers the proxy address of the VM. Install the proxy with `sudo vmnook host install-model-proxy` after validating the config using `sudo vmnook host model-proxy --config /etc/vmnook-model-proxy.json --check`.
-2. Stop the VM and retire any active snapshot. In `/srv/ssd/vms/demo/vm.json`, replace direct provider entries with a `model-proxy` entry for the VM's gateway on TCP/18443. Keep its NFS entry if it has one. If you need shell access for the next step, authorize your key while the VM is off. Run `sudo vmnook policy bump demo` and `sudo vmnook cold-boot demo` to apply the new host policy.
-3. Through an authorized operator shell, install the trusted proxy CA at `~/.config/dsh/model-proxy-ca.pem`. For OpenCode Go, store the guest token in `~/.config/dsh/opencode-go-api-key` with mode `0600`. In `~/.dsh/profiles/web/cordis.patch.yml`, set the provider's `baseURL` to the proxy HTTPS address and route prefix, such as `/go/v1`. Use `apiKeyEnv: OPENCODE_GO_API_KEY`. If starting with an empty profile, add the provider under the `llm-pi-ai` entry and select it in `agent-default-model`. Use the model IDs allowed by your proxy and set any [provider forwarding headers](model-proxy.md#install-status-stop).
-4. Log out of the guest and use `vmnook stop demo` then `vmnook start demo` to load the guest profile. Verify an answer in Harness and a request for the correct VM in the proxy log. Confirm that direct model egress is closed, then revoke the old key at the provider.
+Use [automatic setup](model-proxy.md#enable-automatic-setup) to activate the proxy and configure new VMs at slot assignment. For a VM that already exists, use the [attach or detach command](model-proxy.md#add-a-vm-to-an-existing-proxy).
 
-`model set` configures direct provider access. For proxy usage, edit the profile as above. Use `sudo vmnook model policy --vm demo` to inspect allowed models. See the [budget](model-proxy.md#monthly-budget) and [usage reports](model-proxy.md#monthly-report) for cost controls.
+See [Change the upstream provider](model-proxy.md#change-the-upstream-provider) to point the proxy directly at DeepSeek, and [Stop or disable the proxy](model-proxy.md#stop-or-disable-the-proxy) for the service controls.
+
+Use `sudo vmnook model policy --vm demo` to inspect any explicit host model policy. See the [CLI reference](vmnook-cli.md#services-and-reports) for usage reports.
+
+## Check how a VM reaches its model
+
+> **When to use**
+>
+> You need to tell whether a VM uses the host proxy, connects directly to a provider, or has no model route configured.
+
+On the VMNook host, replace `prompt-demo` with the VM name and check its status.
+
+```bash
+sudo vmnook status prompt-demo
+```
+
+- `Model proxy attached` means the VM is configured to use the managed host proxy.
+- `Model proxy attach on next boot from disk` or `Model proxy detach on next boot from disk` shows a scheduled change. The VM keeps its current route until it starts from disk.
+- `Model` shows the provider and model selected in the Harness profile. Check the egress rules to determine the route when the proxy line is missing or shows a scheduled change.
+
+Read the VM's configured egress rules on the host. Each line shows the rule type and the destination IP and port. A provider with multiple allowed addresses has one line per address.
+
+```bash
+sudo python3 - /srv/ssd/vms/prompt-demo/vm.json <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as metadata:
+    rules = json.load(metadata).get("egress", [])
+
+for rule in rules:
+    print(f'{rule["type"]} {rule["destination"]}:{rule["port"]}')
+PY
+```
+
+| Rule type | Configured route |
+| --- | --- |
+| `model-proxy` | Through the host proxy. |
+| `model-provider` | Directly to a provider. |
+| Neither type, for example only `nfs` | No model route configured in VMNook. |
+
+If both model rule types appear, use [owner SSH](#owner-ssh-access) to check the selected provider's endpoint in the guest's `~/.dsh/profiles/web/cordis.patch.yml`. Send a test prompt in Harness to verify that the configured connection works.
 
 ## Find an audit event
+
+> **When to use**
+>
+> You need to trace a recent Gateway or operator action for a specific VM in the host journal.
 
 ```bash
 sudo vmnook audit log --vm demo --since 24h
@@ -307,6 +907,10 @@ sudo vmnook audit log --vm demo --since 24h
 The query reads the host journal. For service errors, also inspect `sudo journalctl -u harness-gateway@demo.service -n 40 --no-pager`. Manage retention on the host and verify delivery independently if you [forward audit records](audit.md#5-retention-and-storage) to a collector.
 
 ## Guest image build
+
+> **When to use**
+>
+> You need to build and verify a guest template bundle separately from the release installer.
 
 The release installer builds this image on the VM host. To build or inspect a template separately, use an ARM64 or x86_64 Linux build machine with Docker and set `VMNOOK_ELF` to the absolute path of the verified VMNook executable for that architecture. The build writes its finished bundle into a new directory.
 
@@ -329,6 +933,10 @@ A bundle contains `template.ext4.gz`, `template.json`, `vmlinux`, `versions.txt`
 
 ### Capture a template from a stopped VM
 
+> **When to use**
+>
+> A VM already has the software and model profile you want to reuse in new workspaces.
+
 Use a trusted, enrolled VM with no active snapshot and enough disk space. Capture needs at least 13 GiB free. It keeps software and a sanitized model profile and leaves out user files, keys and sessions.
 
 ```bash
@@ -340,6 +948,10 @@ sudo vmnook create demo-next --template /srv/ssd/template/workspace-base/templat
 Assign the clone a free slot and configure fresh credentials before use.
 
 ## Update guest software, kernel and Firecracker
+
+> **When to use**
+>
+> You need to update Node.js, Harness, the guest kernel or Firecracker on an existing workspace and keep a way to roll back.
 
 1. Pause the Gateway and watcher. Stop the VM and retire any snapshot. Record current versions and create a pinned generation. Verify it by [restoring to scratch](#restore). Save the old binaries, kernels and unit settings for rollback.
 
@@ -367,6 +979,10 @@ If a check fails, keep member access paused, stop the VM and restore the matchin
 
 ## Limit Firecracker on the host
 
+> **When to use**
+>
+> An older VM needs systemd resource limits and isolation, or you need to verify that its memory cap is enforced.
+
 New VM units include systemd restrictions. For an older VM, while it is stopped, preview and install the isolation drop-in:
 
 ```bash
@@ -379,6 +995,10 @@ systemctl show firecracker-demo.service -p CPUQuotaPerSecUSec -p TasksMax -p Mem
 If the boot check reports unsafe permissions, correct the specific path before restarting. The unit's memory cap requires `memory` in `/sys/fs/cgroup/cgroup.controllers`. After booting the guest, check that the unit's cgroup has an enforced `memory.max`. Enable the memory controller through the host's boot configuration if needed.
 
 ## Archive old Harness sessions offline
+
+> **When to use**
+>
+> Old Harness sessions are taking up space and you want to archive them while keeping a way to restore them.
 
 Pause browser and watcher access, stop the VM, take a pinned backup and mount its guest disk offline. Point the archive tool at the guest user's `.dsh` directory. Preview the selection, then run it against the stopped disk. Keep the manifest to reverse the move.
 

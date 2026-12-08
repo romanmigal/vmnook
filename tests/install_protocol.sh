@@ -96,6 +96,8 @@ esac
 EOF
 cp /usr/local/bin/apt-get /fixtures/bundle/firecracker
 cp /source/LICENSE /fixtures/bundle/LICENSE
+cp /source/scripts/vmnook-alerts.json.example /fixtures/bundle/vmnook-alerts.json.example
+cp /source/scripts/vmnook-model-proxy.json.example /fixtures/bundle/vmnook-model-proxy.json.example
 chmod 755 /fixtures/bundle/vmnook /fixtures/bundle/firecracker
 for file in template.ext4.gz template.json vmlinux versions.txt; do
     printf '%s\n' "$file" > "/fixtures/template/$file"
@@ -106,7 +108,8 @@ for file in LICENSE NOTICE THIRD-PARTY; do
 done
 bundle=vmnook-linux-$(uname -m).tar
 cd /fixtures/releases/v0.1.0
-tar -C /fixtures/bundle -cf "$bundle" LICENSE vmnook firecracker firecracker-notices
+tar -C /fixtures/bundle -cf "$bundle" LICENSE vmnook firecracker firecracker-notices \
+    vmnook-alerts.json.example vmnook-model-proxy.json.example
 digest=$(sha256sum "$bundle")
 printf '%s %s %s\n' "${digest%% *}" "$(stat -c %s "$bundle")" "$bundle" > "$bundle.manifest"
 cp "$bundle" "$bundle.good"
@@ -121,6 +124,17 @@ run '' "$install"
 grep -Fiq 'Resuming transfer' /fixtures/output
 test -x /usr/local/bin/vmnook
 cmp /source/LICENSE /usr/local/lib/vmnook/LICENSE
+cmp /source/scripts/vmnook-alerts.json.example /usr/local/lib/vmnook/vmnook-alerts.json.example
+test ! -e /etc/vmnook-alerts.json
+cmp /source/scripts/vmnook-model-proxy.json.example /usr/local/lib/vmnook/vmnook-model-proxy.json.example
+test "$(stat -c %a /usr/local/lib/vmnook/vmnook-model-proxy.json.example)" = 644
+test ! -e /etc/vmnook-model-proxy.json
+printf '%s\n' '{"listen":"127.0.0.1:18443"}' > /fixtures/owner-model-proxy.json
+install -m 0600 /fixtures/owner-model-proxy.json /etc/vmnook-model-proxy.json
+install -d -m 0700 /etc/vmnook-model-proxy-managed
+install -m 0600 /fixtures/owner-model-proxy.json /etc/vmnook-model-proxy-managed/config.json
+printf '%s\n' '{"recipient":"fixture-owner"}' > /fixtures/owner-alerts.json
+install -m 0600 /fixtures/owner-alerts.json /etc/vmnook-alerts.json
 test "$(stat -Lc '%d:%i' /var/lib/vmnook/data)" = "$(stat -Lc '%d:%i' /srv/ssd)"
 release_one=release-v0.1.0-$(uname -m)
 release_two=release-v0.2.0-$(uname -m)
@@ -188,8 +202,14 @@ wait "$busy_pid" || :
 touch /fixtures/running
 run 'y\n' 'vmnook uninstall'
 grep -Fq 'Waiting for VM disk backups to finish' /fixtures/output
+grep -Fq 'Saved managed model proxy settings and keys: /etc/vmnook-model-proxy-managed' /fixtures/output
+cmp /fixtures/owner-model-proxy.json /etc/vmnook-model-proxy-managed/config.json
 test ! -e /usr/local/bin/vmnook
 test ! -e /usr/local/lib/vmnook/LICENSE
+test ! -e /usr/local/lib/vmnook/vmnook-alerts.json.example
+cmp /fixtures/owner-alerts.json /etc/vmnook-alerts.json
+test ! -e /usr/local/lib/vmnook/vmnook-model-proxy.json.example
+cmp /fixtures/owner-model-proxy.json /etc/vmnook-model-proxy.json
 test ! -e /etc/systemd/system/srv-ssd.mount
 test ! -e /etc/systemd/system/firecracker-demo.service
 test -e /etc/systemd/system/firecracker-foreign.service
@@ -208,7 +228,8 @@ printf '{"inputs":{"/usr/local/lib/vmnook/firecracker":{"sha256":"%s"}}}\n' "${f
 mkdir /fixtures/releases/v0.2.0
 sed 's/v0\.1\.0/v0.2.0/' /fixtures/install.sh > /fixtures/install-next.sh
 printf '# Changed Firecracker\n' >> /fixtures/bundle/firecracker
-tar -C /fixtures/bundle -cf "/fixtures/releases/v0.2.0/$bundle" LICENSE vmnook firecracker firecracker-notices
+tar -C /fixtures/bundle -cf "/fixtures/releases/v0.2.0/$bundle" LICENSE vmnook firecracker firecracker-notices \
+    vmnook-alerts.json.example vmnook-model-proxy.json.example
 (
     cd /fixtures/releases/v0.2.0
     digest=$(sha256sum "$bundle")
@@ -256,6 +277,10 @@ test -d "$mount/template/$release_one"
 test "$(cat /etc/vmnook/package/template)" = "$release_two"
 test "$(wc -l < /fixtures/build.log)" -eq 3
 cmp /usr/local/lib/vmnook/firecracker /fixtures/bundle/firecracker
+cmp /source/scripts/vmnook-alerts.json.example /usr/local/lib/vmnook/vmnook-alerts.json.example
+cmp /fixtures/owner-alerts.json /etc/vmnook-alerts.json
+cmp /source/scripts/vmnook-model-proxy.json.example /usr/local/lib/vmnook/vmnook-model-proxy.json.example
+cmp /fixtures/owner-model-proxy.json /etc/vmnook-model-proxy.json
 run 'y\n' 'vmnook uninstall'
 
 mv /etc/vmnook/package /fixtures/bind-state

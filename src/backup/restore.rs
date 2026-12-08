@@ -618,6 +618,7 @@ fn publish_live(
 
 fn clear_assignment(vm: &str, metadata: &mut Value) -> Result<()> {
     let share = json!({"type": "nfs", "destination": metadata["gateway"], "port": 2049, "reason": "Shared folder"});
+    let managed_proxy = metadata[crate::proxy::managed::ENABLED] == true;
     let fields = metadata.as_object_mut().expect("validated backup identity");
     let egress = fields
         .entry("egress".to_owned())
@@ -625,8 +626,15 @@ fn clear_assignment(vm: &str, metadata: &mut Value) -> Result<()> {
     let entries = egress
         .as_array_mut()
         .ok_or_else(|| refuse(vm, "Invalid backup VM metadata: egress must be a list"))?;
-    entries.retain(|entry| *entry != share);
-    for key in ["tap", "guest", "gateway", "mac", "slot_transaction"] {
+    entries.retain(|entry| *entry != share && !(managed_proxy && entry["type"] == "model-proxy"));
+    for key in [
+        "tap",
+        "guest",
+        "gateway",
+        "mac",
+        "slot_transaction",
+        crate::proxy::managed::TOKEN_HASH,
+    ] {
         fields.remove(key);
     }
     fields.insert("slot".into(), Value::Null);

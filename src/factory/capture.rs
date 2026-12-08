@@ -427,6 +427,7 @@ fn strip_keys(value: &mut serde_yaml_ng::Value) {
 }
 
 fn sanitize(tree: &Path, user: &str) -> Result<()> {
+    strip_internet_trust(tree)?;
     let passwd = read(tree, "etc/passwd")?;
     let groups = read(tree, "etc/group")?;
     let users = personal_accounts(&passwd, 7, "nobody")?;
@@ -601,6 +602,50 @@ fn sanitize(tree: &Path, user: &str) -> Result<()> {
         let path = tree.join(relative);
         fs::create_dir_all(&path)?;
         fs::set_permissions(path, Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+fn strip_internet_trust(tree: &Path) -> Result<()> {
+    use crate::install::managed::{GUEST_RESOLVER, INTERNET_CA_HOOK, INTERNET_CERT};
+
+    let Some(cert) = path_in_root(tree, INTERNET_CERT)? else {
+        return Ok(());
+    };
+    let pem = read(tree, INTERNET_CERT)?;
+    let store = path_in_root(tree, "etc/ssl/certs")?;
+    if let Some(store) = store {
+        let bundle = "etc/ssl/certs/ca-certificates.crt";
+        if let Some(path) = path_in_root(tree, bundle)? {
+            let contents = read(tree, bundle)?;
+            let filtered = contents
+                .replace('\r', "")
+                .replace(pem.replace('\r', "").trim(), "");
+            if filtered != contents {
+                platform::write_atomic(&path, filtered.as_bytes(), 0o644)?;
+            }
+        }
+        for entry in store.read_dir()? {
+            let entry = entry?;
+            if entry.file_type()?.is_symlink()
+                && fs::read_link(entry.path())?
+                    .file_name()
+                    .is_some_and(|name| {
+                        name == "vmnook-internet.crt" || name == "vmnook-internet.pem"
+                    })
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    fs::remove_file(cert)?;
+    if let Some(hook) = path_in_root(tree, INTERNET_CA_HOOK)? {
+        fs::remove_file(hook)?;
+    }
+    if let Some(resolver) = path_in_root(tree, "etc/resolv.conf")?
+        && read(tree, "etc/resolv.conf")? == crate::network::internet::guest_resolver()
+    {
+        platform::write_atomic(&resolver, GUEST_RESOLVER, 0o644)?;
     }
     Ok(())
 }
@@ -989,4 +1034,58 @@ pub(super) fn write_bundle(
     sums.sync_all()?;
     File::open(staging)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install::managed::{GUEST_RESOLVER, INTERNET_CA_HOOK, INTERNET_CERT};
+
+    #[test]
+    fn capturing_a_prepared_guest_removes_its_internet_ca() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path();
+        let cert = "-----BEGIN CERTIFICATE-----\r\nZml4dHVyZQ==\r\n-----END CERTIFICATE-----\r\n";
+        let other = "-----BEGIN CERTIFICATE-----\nZGlmZmVyZW50\n-----END CERTIFICATE-----\n";
+        let bundle = format!("{}{}", cert.replace('\r', ""), other);
+        for (path, data) in [
+            (INTERNET_CERT, cert),
+            (INTERNET_CA_HOOK, "[Service]"),
+            (
+                "etc/resolv.conf",
+                &crate::network::internet::guest_resolver(),
+            ),
+            ("etc/ssl/certs/ca-certificates.crt", &bundle),
+        ] {
+            let path = tree.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        let store = tree.join("etc/ssl/certs");
+        std::os::unix::fs::symlink(
+            format!("/{INTERNET_CERT}"),
+            store.join("vmnook-internet.pem"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("vmnook-internet.pem", store.join("c0ffeefe.0")).unwrap();
+        strip_internet_trust(tree).unwrap();
+        assert_eq!(
+            fs::read(tree.join("etc/resolv.conf")).unwrap(),
+            GUEST_RESOLVER
+        );
+        assert_eq!(
+            fs::read_to_string(store.join("ca-certificates.crt"))
+                .unwrap()
+                .trim(),
+            other.trim()
+        );
+        for path in [
+            tree.join(INTERNET_CERT),
+            tree.join(INTERNET_CA_HOOK),
+            store.join("vmnook-internet.pem"),
+            store.join("c0ffeefe.0"),
+        ] {
+            assert!(path.symlink_metadata().is_err(), "{path:?}");
+        }
+    }
 }

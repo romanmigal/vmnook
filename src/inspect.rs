@@ -338,10 +338,16 @@ pub fn status(host: &Host, name: &str, as_json: bool) -> Result<u8> {
         return Err(Failure::refused(format!("Unknown VM: {name}")));
     };
     let mut row = vm_status(host, &metadata, &vms)?;
+    if metadata[crate::proxy::managed::ENABLED] == true {
+        row["model_proxy"] = json!("attached");
+    }
     let vm = host.vms.join(name);
     let managed = vms.contains_key(name);
     if managed {
         let directory = vm.join(".lifecycle");
+        if let Some(action) = crate::model::proxy_change::pending(&directory)? {
+            row["pending_model_proxy"] = json!(action);
+        }
         let state =
             platform::optional_json(&directory.join("registry.json"))?.unwrap_or(Value::Null);
         if let Some(snapshot) = state["snapshot"].as_str().filter(|value| !value.is_empty()) {
@@ -392,6 +398,11 @@ pub fn status(host: &Host, name: &str, as_json: bool) -> Result<u8> {
         .as_str()
         .map(|name| format!("{name} {}", display(&snapshot["state"])));
     println!();
+    if let Some(action) = row["pending_model_proxy"].as_str() {
+        println!("{:<14} {action} on next boot from disk", "Model proxy");
+    } else if let Some(mode) = row["model_proxy"].as_str() {
+        println!("{:<14} {mode}", "Model proxy");
+    }
     for (label, value) in [
         ("State", display(&row["phase"])),
         ("Snapshot", display(&json!(summary))),

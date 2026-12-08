@@ -14,11 +14,12 @@ use futures_util::stream;
 use jiff::Timestamp;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,11 +31,13 @@ struct Route {
     name: String,
     method: Method,
     upstream: String,
+    managed_default_model: Option<String>,
     bearer: bool,
     headers: HeaderMap,
     forward: Vec<HeaderName>,
 }
 
+#[derive(Clone)]
 struct Guest {
     name: String,
     token: String,
@@ -45,6 +48,7 @@ struct Guest {
 struct Proxy {
     routes: BTreeMap<String, Route>,
     guests: Vec<Guest>,
+    managed_vms: Option<PathBuf>,
     models: Option<Value>,
     budget: Option<Budget>,
     log: File,
@@ -101,6 +105,17 @@ pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String>
                     Method::POST
                 },
                 upstream: route["upstream"].as_str().unwrap().to_owned(),
+                managed_default_model: route["managed_default_model"]
+                    .as_str()
+                    .or_else(|| {
+                        // The first managed OpenCode Go release omitted this field.
+                        (config["managed_vms"].is_string()
+                            && name == "go"
+                            && route["path"]
+                                == format!("{}/chat/completions", super::managed::PREFIX))
+                        .then_some(super::managed::CLIENT_MODEL)
+                    })
+                    .map(str::to_owned),
                 bearer: route["auth"] == "bearer",
                 headers: parse_headers(&route["headers"])?,
                 forward,
@@ -149,6 +164,7 @@ pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String>
     let app = Arc::new(Proxy {
         routes,
         guests,
+        managed_vms: config["managed_vms"].as_str().map(PathBuf::from),
         models: config
             .get("models")
             .filter(|models| !models.is_null())
@@ -200,7 +216,7 @@ fn address(ip: IpAddr) -> IpAddr {
 }
 
 #[allow(deprecated)]
-fn find_guest<'a>(app: &'a Proxy, request: &Request, bearer: bool) -> Option<&'a Guest> {
+fn find_guest<'a>(app: &'a Proxy, request: &Request, bearer: bool) -> Option<Cow<'a, Guest>> {
     let get = |name| request.headers().get(name)?.to_str().ok();
     let token = if bearer {
         let (scheme, token) = get("authorization")?.split_once(' ')?;
@@ -220,7 +236,16 @@ fn find_guest<'a>(app: &'a Proxy, request: &Request, bearer: bool) -> Option<&'a
             matched = Some(guest);
         }
     }
-    matched
+    if let Some(guest) = matched {
+        return Some(Cow::Borrowed(guest));
+    }
+    let (name, address) = super::managed::authenticate(app.managed_vms.as_deref()?, token)?;
+    Some(Cow::Owned(Guest {
+        name,
+        address,
+        token: hash,
+        headers: HeaderMap::new(),
+    }))
 }
 
 async fn handle(
@@ -254,39 +279,51 @@ async fn handle(
     let id = crate::identity::hex(&random);
     let started = Instant::now();
     let (parts, body) = request.into_parts();
-    let Ok(body) = to_bytes(body, BODY_LIMIT).await else {
+    let Ok(mut body) = to_bytes(body, BODY_LIMIT).await else {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request is too large\n").into_response();
     };
-    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let model: Option<String> = payload["model"]
-        .as_str()
-        .map(|model| model.chars().take(256).collect());
+    let mut payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if matches!(
+        payload["model"].as_str(),
+        Some(super::managed::CLIENT_MODEL | "deepseek-flash")
+    ) && let Some(model) = route.managed_default_model.as_deref()
+        && payload["model"] != model
+    {
+        payload["model"] = json!(model);
+    }
+    let model = payload["model"].as_str();
     let mut accounting = Accounting {
         app: app.clone(),
         started,
         reservation: None,
         record: json!({
-            "ts":budget::timestamp(), "request_id":id, "vm":guest.name, "route":route.name, "model":model,
+            "ts":budget::timestamp(), "request_id":id, "vm":guest.name, "route":route.name,
+            "model":model.map(|name| name.chars().take(256).collect::<String>()),
             "upstream_status":null, "duration_ms":0,"usage":null,"uncertain":false,
         }),
         end: false,
     };
-    if let Some(policies) = &app.models {
-        let issue = match model.as_deref() {
+    if app.models.is_some() || route.managed_default_model.is_some() {
+        let issue = match model {
             None | Some("") => Some((
                 StatusCode::BAD_REQUEST,
                 "model_missing",
                 json!({"error":"model_missing"}),
             )),
             Some(model)
-                if !policies["allow"][model].as_array().is_some_and(|names| {
-                    names.iter().any(|name| name == "*" || name == &guest.name)
-                }) =>
+                if !app.models.as_ref().map_or_else(
+                    || route.managed_default_model.as_deref() == Some(model),
+                    |policy| {
+                        policy["allow"][model].as_array().is_some_and(|names| {
+                            names.iter().any(|name| name == "*" || name == &guest.name)
+                        })
+                    },
+                ) =>
             {
                 Some((
                     StatusCode::FORBIDDEN,
                     "model_not_allowed",
-                    json!({"error":"model_not_allowed","model":model}),
+                    json!({"error":"model_not_allowed","model":accounting.record["model"]}),
                 ))
             }
             _ => None,
@@ -298,11 +335,16 @@ async fn handle(
             return reply(status, &id, axum::Json(response));
         }
         accounting.record["policy"] = json!("allow");
+        // Send the same JSON that was checked by the policy.
+        let Ok(checked_payload) = serde_json::to_vec(&payload) else {
+            return (StatusCode::BAD_REQUEST, "invalid request payload\n").into_response();
+        };
+        body = checked_payload.into();
     }
     if let Some(budget) = &app.budget {
         match budget.reserve(
             &guest.name,
-            model.as_deref(),
+            model,
             &payload,
             body.len(),
             &id,
@@ -525,5 +567,83 @@ impl Usage {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn managed_guest_reaches_the_default_model() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let vms = tempfile::tempdir().unwrap();
+        let vm = vms.path().join("demo");
+        std::fs::create_dir(&vm).unwrap();
+        let token = super::super::managed::token("demo").unwrap();
+        crate::platform::write_json(
+            &vm.join("vm.json"),
+            &json!({
+                "name": "demo", "class": "member", "slot": 0,
+                "guest": "172.16.0.2", "gateway": "172.16.0.1",
+                "managed_model_proxy": true,
+                "model_proxy_token_sha256": sha256(token.as_bytes())
+            }),
+        )
+        .unwrap();
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+        let server = Router::new().route(
+            "/",
+            axum::routing::post(|body: Bytes| async move {
+                axum::Json(serde_json::from_slice::<Value>(&body).unwrap())
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(upstream, server).await.unwrap() });
+        let app = Arc::new(Proxy {
+            routes: BTreeMap::from([(
+                "/chat".into(),
+                Route {
+                    name: "test".into(),
+                    method: Method::POST,
+                    upstream: upstream_url,
+                    managed_default_model: Some("deepseek-flash".into()),
+                    bearer: true,
+                    headers: HeaderMap::new(),
+                    forward: Vec::new(),
+                },
+            )]),
+            guests: Vec::new(),
+            managed_vms: Some(vms.path().into()),
+            models: None,
+            budget: None,
+            log: tempfile::tempfile().unwrap(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        });
+        let request = |model| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/chat")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(json!({"model": model}).to_string()))
+                .unwrap()
+        };
+        let guest = ConnectInfo("172.16.0.2:40000".parse().unwrap());
+        let response = handle(State(app.clone()), guest, request("some-other-model")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = handle(
+            State(app),
+            guest,
+            request(super::super::managed::CLIENT_MODEL),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["model"],
+            "deepseek-flash"
+        );
+        task.abort();
     }
 }

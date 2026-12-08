@@ -435,10 +435,13 @@ fn download(url: &str, path: &Path, digest: &str) -> Result<()> {
 }
 
 fn unprivileged_chroot(root: &str, args: &[&str]) -> Result<String> {
+    let proc_mount = format!("--mount-proc={root}/proc");
     let mut command = vec![
+        "--mount",
         "--pid",
         "--fork",
         "--kill-child",
+        &proc_mount,
         "/usr/bin/setpriv",
         "--no-new-privs",
         "/usr/sbin/chroot",
