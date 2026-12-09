@@ -215,12 +215,24 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
     runtime.block_on(async {
         let unix = UnixListener::bind(&app.socket)?;
         let router = Router::new().fallback(handle).with_state(app.clone());
+        let shutdown = axum_server::Handle::new();
         let serve = axum_server::from_tcp_rustls(listener, tls)
+            .handle(shutdown.clone())
             .serve(router.into_make_service_with_connect_info::<SocketAddr>());
+        let relay = relay(&app, unix);
+        tokio::pin!(serve, relay);
+        platform::service_ready()?;
         tokio::select! {
-            result = serve => result?,
-            result = relay(&app, unix) => result?,
-            result = platform::shutdown_signal() => result?,
+            result = &mut serve => result?,
+            result = &mut relay => result?,
+            result = platform::shutdown_signal() => {
+                result?;
+                shutdown.graceful_shutdown(Some(Duration::from_secs(60)));
+                tokio::select! {
+                    result = serve => result?,
+                    result = relay => result?,
+                }
+            }
         }
         Ok(0)
     })
@@ -513,7 +525,7 @@ impl Gateway {
                 }
                 Some(Startup::Failed(limit)) if !retry => {
                     let message = if limit {
-                        "Лимит VM: два окружения уже запущены. Останови или усыпи одно и повтори."
+                        "Достигнут лимит работающих VM. Останови или усыпи одну и повтори."
                     } else {
                         "VM startup failed"
                     };

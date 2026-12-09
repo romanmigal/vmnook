@@ -1,7 +1,7 @@
 pub mod build;
 pub mod capture;
 pub mod destroy;
-mod image;
+pub(crate) mod image;
 pub mod template;
 
 use crate::{
@@ -142,14 +142,8 @@ pub fn provision(
     } else {
         drop(assignment.take());
     }
-    let root = CString::new(host.vms.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let mut space = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(root.as_ptr(), space.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let space = unsafe { space.assume_init() };
-    if (space.f_bavail as u128) * (space.f_frsize as u128)
-        < (image.allocated + (64 << 20) + (2 << 30)) as u128
+    if platform::available_space(&File::open(&host.vms)?)?
+        < u128::from(image.allocated + (64 << 20) + (2 << 30))
     {
         return Err(Failure::refused(
             "Insufficient space for the copy and 2 GiB reserve",

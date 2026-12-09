@@ -636,6 +636,10 @@ regular "$stage/LICENSE" || fail 'Release archive is missing the VMNook license.
 regular "$stage/vmnook-alerts.json.example" || fail 'Release archive is missing the VMNook alert configuration example.'
 regular "$stage/vmnook-model-proxy.json.example" || fail 'Release archive is missing the VMNook model proxy configuration example.'
 
+if [ -x "$lib/vmnook" ] && regular /etc/vm-lifecycle.json; then
+    "$stage/vmnook" host install-vmnook-entry --preserve-gateway-state --dry-run >/dev/null
+fi
+
 if [ -x "$lib/firecracker" ] && ! cmp -s "$lib/firecracker" "$stage/firecracker"; then
     for file in "$units"/firecracker-*.service; do
         managed_unit "$file" || continue
@@ -739,8 +743,8 @@ for file in "$state"/units/*.service.d/*.conf; do
     fi
 done
 systemctl daemon-reload
-systemctl start nfs-kernel-server.service
 "$bin" host refresh-installed-storage
+systemctl start nfs-kernel-server.service
 "$bin" host install-vmnook-entry --preserve-gateway-state
 for enabled in "$state"/units/*.enabled; do
     regular "$enabled" || continue
@@ -760,7 +764,6 @@ for active in "$state"/units/harness-gateway@*.service.active; do
     unit=${active##*/}
     systemctl start "${unit%.active}"
 done
-systemctl is-active --quiet vm-lifecycle.service
 "$bin" slot status
 for file in "$state"/units/*.service "$state"/units/*.timer "$state"/units/*.enabled "$state"/units/*.service.d/*.conf \
     "$state"/units/harness-gateway@*.service.enabled-runtime "$state"/units/harness-gateway@*.service.active; do

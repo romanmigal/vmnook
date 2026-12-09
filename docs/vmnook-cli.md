@@ -111,6 +111,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`policy check`](#policy-and-recovery)
 - [`policy init`](#policy-and-recovery)
 - [`policy recover`](#policy-and-recovery)
+- [`policy prune-snapshots`](#policy-and-recovery)
 - [`policy status`](#policy-and-recovery)
 - [`slot assign`](#network-slots)
 - [`slot reconcile`](#network-slots)
@@ -134,8 +135,8 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 | `list [--json]` | Lists VMs with class, enrollment, power and slot. |
 | `status NAME [--json]` | Shows one VM's disk, lifecycle, request and snapshot state, network, Gateway URL, model and last probe. |
 | `health [--json]` | Reads the last recorded guest probes and their age without waking VMs. |
-| `health --nfs [--json]` | Checks the host data mount, NFS service, port and expected exports. |
-| `versions NAME [--json] [--preflight] [--record]` | Reads versions on a stopped VM. `--preflight` reports backup and snapshot presence. `--record` saves the observed versions to the VM's lifecycle directory. |
+| `health --nfs [--json]` | Checks the host data mount, NFS service, port and export policy. Unexpected clients, parent exports, or incorrect storage identity or options fail the check. |
+| `versions NAME [--json] [--preflight [--verify-backup]] [--record]` | Reads versions on an offline VM. `--preflight` checks lifecycle state and the latest committed local backup with a valid manifest. `--verify-backup` also reads and hashes the backup chunks. `--record` saves the observed versions to the VM's lifecycle directory. |
 | `audit log --vm NAME --since DURATION` | Shows the VM's Gateway and operator events from the local host journal. |
 
 ```sh
@@ -145,9 +146,13 @@ sudo vmnook list
 sudo vmnook status demo --json
 sudo vmnook health
 sudo vmnook health --nfs
-sudo vmnook versions demo --preflight --record
+sudo vmnook versions demo --preflight --verify-backup --record
 sudo vmnook audit log --vm demo --since 24h
 ```
+
+Kernel versions come from the verified bundle of the kernel in the VM's Firecracker configuration. Custom kernels without matching bundle checksums are reported as `unknown`. Firecracker is probed from the same binary path the native lifecycle launcher uses. A custom or legacy launch unit can report `unknown`.
+
+Preflight reports `detected` after checking the manifest, metadata hashes and expected chunk sizes. It reports `verified` after checking chunk hashes with `--verify-backup`. Readiness requires a verified generation, a stopped VM and no active snapshot. A blocked or unverified preflight returns exit code 1, including with `--json`. A verified generation can still require a scratch restore to check boot compatibility.
 
 ## Create and enroll
 
@@ -254,6 +259,9 @@ sudo vmnook acknowledge demo                  # After checking an uncertain turn
 | `policy init NAME` | Initializes missing policy for an inactive, stopped or suspended VM. |
 | `policy bump NAME` | Records current host policy for an inactive, stopped or suspended VM. Older snapshots can become obsolete. |
 | `policy recover NAME` | Repairs an interrupted transition, preserves recorded snapshots as obsolete and leaves the VM stopped. |
+| `policy prune-snapshots NAME [--dry-run]` | Reports allocated snapshot bytes and prunes eligible inactive generations. `--dry-run` only previews the plan. |
+
+A normal stop or suspend prunes completed generations created under the retention policy once Firecracker is confirmed stopped. The active snapshot stays available for resume. Earlier generations, untracked or incomplete snapshots, and recovery snapshots under `obsolete/` stay on disk. A successful resume can still use the previous memory file until Firecracker stops.
 
 An `incomplete` snapshot has an interrupted save or missing files. An `obsolete` snapshot no longer matches policy or its recorded files. Start refuses both. Use the command's hint and the [policy procedure](runbook.md#policy-version-and-key-rotation) for drift or invalid state.
 

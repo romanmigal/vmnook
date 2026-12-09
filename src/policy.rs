@@ -687,6 +687,7 @@ fn recover(
         ("process", Value::Null),
         ("snapshot", Value::Null),
         ("generations", json!([])),
+        ("retention", json!([])),
         ("idle_since", Value::Null),
     ] {
         next[field] = value;

@@ -5,16 +5,14 @@ use crate::{
 };
 use ring::digest::{Context, SHA256};
 use serde_json::{Value, json};
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{generation_id, generations, label, local_store, read_manifest};
+use crate::platform::{open_dir as directory, open_relative};
 
 pub fn run(
     host: &Host,
@@ -274,7 +272,7 @@ fn restore(
                     .as_bytes(),
                 )?;
             }
-        } else if !copy_hash(&mut bundled, &mut output, false, expected)? {
+        } else if !copy_hash(&mut bundled, Some(&mut output), false, expected)? {
             return Err(checksum_error());
         }
         // Keep archived unit and metadata data, but do not grant privilege bits.
@@ -650,46 +648,132 @@ fn rewrite_json(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn restore_disk(source: &File, location: &Path, data: &Value, staging: &Path) -> Result<()> {
+pub(crate) fn verify_generation(store: &Path, vm: &str, id: &str, checksum: bool) -> Result<()> {
+    let source = store.join(vm).join(id);
+    let root = directory(&store.join(vm))?;
+    let opened = open_relative(&root, Path::new(id), true)?;
+    let manifest = open_relative(&opened, Path::new("manifest.json"), false)?;
+    let data = read_manifest(&source, manifest)?;
+    let entries = open_relative(&opened, Path::new("metadata"), true)?;
+    for (relative, entry) in data["metadata"].as_object().unwrap() {
+        let invalid = || Failure::failed(format!("Missing or corrupt backup metadata: {relative}"));
+        let file = open_relative(&entries, Path::new(relative), false).map_err(|_| invalid())?;
+        let limit = if relative.starts_with("systemd/") {
+            4
+        } else {
+            8
+        } << 20;
+        let bytes = platform::read_bounded(file, limit).map_err(|_| invalid())?;
+        if crate::identity::sha256(&bytes) != entry["sha256"].as_str().unwrap() {
+            return Err(invalid());
+        }
+        match relative.as_str() {
+            "vm/vm.json" if serde_json::from_slice::<Value>(&bytes)?["name"] != vm => {
+                return Err(invalid());
+            }
+            "vm/firecracker.json"
+                if !serde_json::from_slice::<Value>(&bytes)?["drives"]
+                    .as_array()
+                    .is_some_and(|drives| {
+                        drives.iter().any(|drive| drive["drive_id"] == "rootfs")
+                    }) =>
+            {
+                return Err(invalid());
+            }
+            "vm/.lifecycle/registry.json" => {
+                let state: Value = serde_json::from_slice(&bytes)?;
+                if state["phase"] != "stopped" || crate::inspect::truthy(&state["snapshot"]) {
+                    return Err(invalid());
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut verified = std::collections::BTreeSet::new();
+    for (_, size, digest) in disk_chunks(&data) {
+        if let Some(digest) = digest
+            && verified.insert((size, digest))
+        {
+            let file = open_chunk(&opened, &source, size, digest)?;
+            if checksum {
+                verify_chunk(file, &source, size, digest, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn disk_chunks(data: &Value) -> impl Iterator<Item = (u64, u64, Option<&str>)> {
     let total = data["size"].as_u64().unwrap();
     let chunk_size = data["chunk_size"].as_u64().unwrap();
+    data["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(move |(index, digest)| {
+            let offset = index as u64 * chunk_size;
+            (offset, chunk_size.min(total - offset), digest.as_str())
+        })
+}
+
+fn open_chunk(source: &File, location: &Path, size: u64, digest: &str) -> Result<File> {
+    let path = PathBuf::from("chunks").join(digest);
+    let missing = || {
+        Failure::failed(format!(
+            "Missing or incomplete backup chunk: {}",
+            location.join(&path).display()
+        ))
+    };
+    let file = open_relative(source, &path, false).map_err(|_| missing())?;
+    if file.metadata()?.len() != size {
+        return Err(missing());
+    }
+    Ok(file)
+}
+
+fn verify_chunk(
+    file: File,
+    location: &Path,
+    size: u64,
+    digest: &str,
+    output: Option<&mut File>,
+) -> Result<()> {
+    if !copy_hash(&mut file.take(size), output, true, digest)? {
+        return Err(Failure::failed(format!(
+            "Backup chunk checksum mismatch: {}",
+            location.join("chunks").join(digest).display()
+        )));
+    }
+    Ok(())
+}
+
+fn restore_disk(source: &File, location: &Path, data: &Value, staging: &Path) -> Result<()> {
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(staging.join("rootfs.ext4"))?;
-    for (index, digest) in data["chunks"].as_array().unwrap().iter().enumerate() {
-        let offset = index as u64 * chunk_size;
-        let size = chunk_size.min(total - offset);
-        output.seek(SeekFrom::Start(offset))?;
-        if let Some(digest) = digest.as_str() {
-            let path = PathBuf::from("chunks").join(digest);
-            let missing = || {
-                Failure::failed(format!(
-                    "Missing or incomplete backup chunk: {}",
-                    location.join(&path).display()
-                ))
-            };
-            let file = open_relative(source, &path, false).map_err(|_| missing())?;
-            if file.metadata()?.len() != size {
-                return Err(missing());
-            }
-            if !copy_hash(&mut file.take(size), &mut output, true, digest)? {
-                return Err(Failure::failed(format!(
-                    "Backup chunk checksum mismatch: {}",
-                    location.join(&path).display()
-                )));
-            }
+    for (offset, size, digest) in disk_chunks(data) {
+        if let Some(digest) = digest {
+            output.seek(SeekFrom::Start(offset))?;
+            verify_chunk(
+                open_chunk(source, location, size, digest)?,
+                location,
+                size,
+                digest,
+                Some(&mut output),
+            )?;
         }
     }
-    output.set_len(total)?;
+    output.set_len(data["size"].as_u64().unwrap())?;
     output.sync_all()?;
     Ok(())
 }
 
-pub(super) fn copy_hash(
+fn copy_hash(
     input: &mut impl Read,
-    output: &mut File,
+    mut output: Option<&mut File>,
     sparse: bool,
     expected: &str,
 ) -> io::Result<bool> {
@@ -701,58 +785,21 @@ pub(super) fn copy_hash(
             break;
         }
         hash.update(&buffer[..count]);
-        for block in buffer[..count].chunks(4096) {
-            if sparse && block.len() == 4096 && block.iter().all(|byte| *byte == 0) {
-                output.seek(SeekFrom::Current(4096))?;
+        if let Some(output) = output.as_mut() {
+            if sparse {
+                for block in buffer[..count].chunks(4096) {
+                    if block.len() == 4096 && block.iter().all(|byte| *byte == 0) {
+                        output.seek(SeekFrom::Current(4096))?;
+                    } else {
+                        output.write_all(block)?;
+                    }
+                }
             } else {
-                output.write_all(block)?;
+                output.write_all(&buffer[..count])?;
             }
         }
     }
-    let digest: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(digest == expected)
-}
-
-fn directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)
-}
-
-fn open_relative(root: &File, path: &Path, directory: bool) -> io::Result<File> {
-    let mut current = root.try_clone()?;
-    let mut parts = path.components().peekable();
-    while let Some(part) = parts.next() {
-        let Component::Normal(name) = part else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a relative backup path",
-            ));
-        };
-        let name = CString::new(name.as_bytes())?;
-        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if parts.peek().is_some() || directory {
-            flags |= libc::O_DIRECTORY;
-        }
-        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        current = unsafe { File::from_raw_fd(fd) };
-    }
-    if !directory && !current.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
-    }
-    Ok(current)
+    Ok(crate::identity::hex(hash.finish().as_ref()) == expected)
 }
 
 pub(super) fn sync_directories(path: &Path) -> io::Result<()> {

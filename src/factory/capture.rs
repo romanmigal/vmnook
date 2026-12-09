@@ -145,13 +145,7 @@ fn run_capture(host: &Host, source: &str, name: &str, root: &Path) -> Result<Pat
         }
     }
     let directory = File::open(&root)?;
-    use std::os::fd::AsRawFd;
-    let mut usage = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::fstatvfs(directory.as_raw_fd(), usage.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let usage = unsafe { usage.assume_init() };
-    if u128::from(usage.f_bavail) * u128::from(usage.f_frsize) < u128::from(3 * SIZE + (1 << 30)) {
+    if platform::available_space(&directory)? < u128::from(3 * SIZE + (1 << 30)) {
         return Err(Failure::refused(
             "Insufficient space for filesystem tree, image, archive and reserve",
         ));

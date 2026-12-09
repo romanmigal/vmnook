@@ -67,6 +67,7 @@ else
 fi""",
         "/usr/bin/mountpoint": "exit 0",
         "/usr/bin/findmnt": 'test "$1" = --mountpoint && test "$2" = /srv/ssd',
+        "/usr/bin/getent": "test \"$1 $2\" = 'passwd storage' && printf 'storage:x:1234:2345::/nonexistent:/bin/false\\n'",
         "/usr/bin/ss": "printf 'LISTEN 0 128 0.0.0.0:2049 0.0.0.0:*\\n'",
         "/usr/sbin/exportfs": "exit 0",
         "/usr/sbin/ip": """printf 'ip %s\\n' "$*" >> /tmp/network-commands
@@ -91,6 +92,50 @@ fi""",
     (root / "srv/ssd/storage").mkdir()
     for case in json.loads((fixtures / "disk-cli.json").read_text()):
         compare(case)
+
+    member = root / "srv/ssd/vms/nfs-fixture"
+    member.mkdir()
+    (member / "vm.json").write_text(json.dumps({
+        "name": "nfs-fixture", "class": "member", "slot": 1, "guest": "172.16.0.6",
+    }))
+    for folder in ("nfs-fixture", "exchange", "pending"):
+        (root / "srv/ssd/storage" / folder).mkdir()
+    export_output = root / "tmp/exportfs-output"
+    export_tool = root / "usr/sbin/exportfs"
+    previous_tool = export_tool.read_text()
+    export_tool.write_text(
+        '#!/bin/busybox sh\ntest "$1" = -v && exec /bin/busybox cat /tmp/exportfs-output\n'
+    )
+    options = "sync,wdelay,hide,anonuid=1234,anongid=2345,sec=sys,rw,root_squash,all_squash"
+    exports = (f"/srv/ssd/storage/nfs-fixture\n\t\t172.16.0.6/32({options})\n"
+               f"/srv/ssd/storage/exchange\t172.16.0.6/32({options})\n"
+               "/srv/ssd/unrelated safe\t172.16.0.6/32(sync,ro,root_squash)\n")
+    for listing, expected in (
+        (exports, None),
+        (exports + "/srv/ssd/storage/pending\t<world>(rw,no_root_squash)\n", "expected a single IPv4 client"),
+        (exports + "/srv/ssd\t<world>(rw)\n", "parent export of private VM storage"),
+        (exports.replace("root_squash", "no_root_squash", 1), "unexpected option no_root_squash"),
+        (exports.replace("anonuid=1234", "anonuid=1", 1), "expected exactly one anonuid=1234"),
+        (exports.replace("hide", "no_subtree_check", 1), "export requires subtree_check"),
+    ):
+        export_output.write_text(listing)
+        result = subprocess.run(
+            ["chroot", str(root), "/usr/local/bin/vmnook", "health", "--nfs", "--json"],
+            capture_output=True, text=True,
+        )
+        report = json.loads(result.stdout)
+        check = next(check for check in report["checks"] if check["check"] == "nfs-exports")
+        assert result.returncode == (0 if expected is None else 3), result
+        assert report["ok"] is check["ok"] is (expected is None), report
+        if expected is not None:
+            assert expected in check["detail"], report
+
+    print("NFS health rejects unsafe exports and reports expected exports via CLI")
+    export_tool.write_text(previous_tool)
+    shutil.rmtree(member)
+    for folder in ("nfs-fixture", "exchange", "pending"):
+        (root / "srv/ssd/storage" / folder).rmdir()
+    export_output.unlink()
 
     backup = root / "srv/ssd/backups/sample/20260101T120000Z-000001"
     backup.mkdir(parents=True)
@@ -471,5 +516,15 @@ fi""",
         "stdout": f"Restored sessions from {manifest}\n", "stderr": "",
     })
     assert (old / "log").read_bytes() == b"synthetic-session"
+
+    registry.write_text(json.dumps({"phase": "running"}))
+    (registry.parent / "versions.json").write_text(json.dumps({"kernel": {"value": "6.12"}}))
+    online = subprocess.run(
+        ["chroot", str(root), "/usr/local/bin/vmnook", "versions", "capture"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "recorded: unknown (versions were not read)" in online.stdout, online
+    assert "no .lifecycle/versions.json" not in online.stdout, online
+
 
 print("Clean root startup, host reports, backup compatibility, guest installation, proxy validation and upgrade refusal fixtures pass")

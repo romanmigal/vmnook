@@ -265,6 +265,7 @@ impl Vm<'_> {
     pub(super) fn idle_stop(&self, suspend: bool) -> Result<()> {
         let state = self.reconcile()?;
         if state["phase"] == "stopped" && !suspend {
+            self.prune_after_stop(&state);
             return Ok(());
         }
         if state["phase"] != "running" {
@@ -318,6 +319,18 @@ impl Vm<'_> {
                 )
             }));
         }
+        self.flush_and_stop(&state, &generation, suspend)
+    }
+
+    // Both callers hold admission, but must let new work register while SSH is running.
+    pub(super) fn flush_and_stop(
+        &self,
+        state: &Value,
+        generation: &Value,
+        suspend: bool,
+    ) -> Result<()> {
+        let process = &state["process"];
+        let guard = self.owner_guard()?;
         let flush = self.guest("flush", None, 55)?;
         if !flush.status.success() {
             return Err(if flush.status.code() == Some(64) {
@@ -330,7 +343,7 @@ impl Vm<'_> {
             });
         }
         let _queue = self.queue()?;
-        if self.waiting()? || self.generation()? != generation {
+        if self.waiting()? || &self.generation()? != generation {
             return Err(Failure::refused(format!(
                 "{}: work queued during the flush",
                 self.name
@@ -342,11 +355,19 @@ impl Vm<'_> {
                 self.name
             )));
         }
-        self.finish_stop(&state, suspend)
+        self.commit_stop(state, suspend, guard)
     }
 
     pub(super) fn finish_stop(&self, state: &Value, suspend: bool) -> Result<()> {
-        let mut owner_guard = self.owner_guard()?;
+        self.commit_stop(state, suspend, self.owner_guard()?)
+    }
+
+    fn commit_stop(
+        &self,
+        state: &Value,
+        suspend: bool,
+        mut owner_guard: Option<OwnerGuard>,
+    ) -> Result<()> {
         let meta = platform::read_json(&self.root.join("vm.json"))?;
         enrollment::close_control(self.name, meta["guest"].as_str().unwrap_or("127.0.0.1"))?;
         if let Some(guard) = &mut owner_guard
@@ -359,7 +380,8 @@ impl Vm<'_> {
         } else {
             self.record(json!({"phase":"powering-off"}))?;
         }
-        self.reconcile()?;
+        let settled = self.reconcile()?;
+        self.prune_after_stop(&settled);
         Ok(())
     }
 
@@ -371,6 +393,20 @@ impl Vm<'_> {
                 self.name
             )));
         }
+        let config = platform::read_json(&self.root.join("firecracker.json"))?;
+        let expected = config["machine-config"]["mem_size_mib"]
+            .as_u64()
+            .filter(|bytes| *bytes > 0)
+            .and_then(|bytes| bytes.checked_mul(1 << 20))
+            .ok_or_else(|| Failure::failed("Invalid Firecracker memory size"))?;
+        let available = platform::available_space(&File::open(&self.state)?)?;
+        if available < u128::from(expected) {
+            return Err(Failure::failed(format!(
+                "{}: insufficient space for memory snapshot: need at least {expected} bytes, {available} available",
+                self.name
+            )));
+        }
+        let mut retained = super::retention::snapshot_names(state, "retention")?;
         let name = format!("snapshot-{}", policy::new_epoch()?);
         let path = self.state.join(&name);
         let mut generations = state["generations"].as_array().cloned().unwrap_or_default();
@@ -388,11 +424,6 @@ impl Vm<'_> {
                 })),
                 600,
             )?;
-            let config = platform::read_json(&self.root.join("firecracker.json"))?;
-            let expected = config["machine-config"]["mem_size_mib"]
-                .as_u64()
-                .and_then(|bytes| bytes.checked_mul(1 << 20))
-                .ok_or_else(|| Failure::failed("Invalid Firecracker memory size"))?;
             for entry in ["memory", "state"] {
                 let file = platform::open_owned(&path.join(entry), 0o022, true)?;
                 let length = file.metadata()?.len();
@@ -412,11 +443,21 @@ impl Vm<'_> {
             });
             platform::write_json(&path.join("manifest.json"), &manifest)?;
             File::open(&self.state)?.sync_all()?;
-            self.record(json!({"phase":"saved"}))?;
+            retained.push(&name);
+            self.record(json!({"phase":"saved","retention":retained}))?;
             Ok(())
         })();
         if saved.is_err() {
             let _ = self.reconcile();
+            if File::open(&self.state)
+                .and_then(|directory| platform::available_space(&directory))
+                .is_ok_and(|bytes| bytes == 0)
+            {
+                return Err(Failure::failed(format!(
+                    "{}: ran out of disk space while saving the memory snapshot",
+                    self.name
+                )));
+            }
         }
         saved
     }

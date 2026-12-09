@@ -114,8 +114,8 @@
       "--json"
     ],
     "root": true,
-    "code": 0,
-    "stdout": "{\n  \"firecracker\": {\n    \"reason\": \"firecracker binary not on PATH\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"harness\": {\n    \"reason\": \"Harness package.json not found\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"kernel\": {\n    \"reason\": \"no kernel version in template versions.txt\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"name\": \"pending\",\n  \"os\": {\n    \"reason\": \"no /etc/os-release in the disk\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"preflight\": {\n    \"backup\": {\n      \"reason\": \"no backup directory\",\n      \"state\": \"missing\"\n    },\n    \"ready\": false,\n    \"restore\": \"blocked: no restorable backup generation\",\n    \"resume\": \"no active snapshot\",\n    \"snapshot_present\": false\n  },\n  \"recorded\": null,\n  \"snapshot\": null,\n  \"state\": \"stopped\",\n  \"template\": null\n}\n",
+    "code": 1,
+    "stdout": "{\n  \"firecracker\": {\n    \"reason\": \"cannot identify the executable selected by firecracker-pending.service\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"harness\": {\n    \"reason\": \"Harness package.json not found\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"kernel\": {\n    \"reason\": \"no kernel path in firecracker.json\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"name\": \"pending\",\n  \"os\": {\n    \"reason\": \"no /etc/os-release in the disk\",\n    \"source\": \"unknown\",\n    \"value\": \"unknown\"\n  },\n  \"preflight\": {\n    \"backup\": {\n      \"reason\": \"no committed generation with a valid manifest\",\n      \"state\": \"missing\"\n    },\n    \"ready\": false,\n    \"restore\": \"blocked: no verified backup generation\",\n    \"resume\": \"no active snapshot\",\n    \"snapshot_present\": false\n  },\n  \"recorded\": null,\n  \"snapshot\": null,\n  \"state\": \"stopped\",\n  \"template\": null\n}\n",
     "stderr": ""
   },
   {
@@ -126,7 +126,7 @@
     ],
     "root": true,
     "code": 1,
-    "stdout": "pending: stopped\n  os: unknown (unknown)\n    no /etc/os-release in the disk\n  kernel: unknown (unknown)\n    no kernel version in template versions.txt\n  harness: unknown (unknown)\n    Harness package.json not found\n  firecracker: unknown (unknown)\n    firecracker binary not on PATH\n  recorded: unknown (no .lifecycle/versions.json)\n  backup: missing (no backup directory)\n  snapshot: none\n  resume: no active snapshot\n  restore: blocked: no restorable backup generation\n  preflight: blocked\n",
+    "stdout": "pending: stopped\n  os: unknown (unknown)\n    no /etc/os-release in the disk\n  kernel: unknown (unknown)\n    no kernel path in firecracker.json\n  harness: unknown (unknown)\n    Harness package.json not found\n  firecracker: unknown (unknown)\n    cannot identify the executable selected by firecracker-pending.service\n  recorded: unknown (no .lifecycle/versions.json)\n  backup: missing (no committed generation with a valid manifest)\n  snapshot: none\n  resume: no active snapshot\n  restore: blocked: no verified backup generation\n  preflight: blocked\n",
     "stderr": ""
   },
   {

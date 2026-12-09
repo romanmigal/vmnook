@@ -7,7 +7,7 @@ Wants=network-online.target
 ConditionPathExists=@CONFIG@
 
 [Service]
-Type=exec
+Type=notify
 User=root
 ExecStart=/usr/local/bin/vmnook host model-proxy --config @CONFIG@
 Restart=on-failure

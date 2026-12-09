@@ -156,11 +156,45 @@ impl Budget {
         Ok(())
     }
 
+    pub(super) fn output_cap(&self, path: &str, body: &Value) -> Result<u64, Denial> {
+        let chat = path.ends_with("/chat/completions");
+        let cap = match (body.get("max_tokens"), body.get("max_completion_tokens")) {
+            (Some(value), None) => Some(("max_tokens", value)),
+            (None, Some(value)) if chat => Some(("max_completion_tokens", value)),
+            _ => None,
+        };
+        let Some((key, value)) = cap.filter(|_| body.get("max_output_tokens").is_none()) else {
+            return Err(Denial(
+                400,
+                "send exactly one output cap supported by the route".into(),
+            ));
+        };
+        let output = value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| Denial(400, format!("{key} must be a positive integer")))?;
+        if output > self.output_limit {
+            return Err(Denial(
+                400,
+                format!(
+                    "requested output {output} exceeds the budget output bound {}",
+                    self.output_limit
+                ),
+            ));
+        }
+        for key in ["n", "best_of", "num_return_sequences"] {
+            if body.get(key).is_some_and(|value| value.as_u64() != Some(1)) {
+                return Err(Denial(400, format!("{key} must be 1 with a budget")));
+            }
+        }
+        Ok(output)
+    }
+
     pub(super) fn reserve(
         &self,
         vm: &str,
         model: Option<&str>,
-        body: &Value,
+        output: u64,
         bytes: usize,
         id: &str,
         now: Timestamp,
@@ -183,25 +217,6 @@ impl Budget {
             return Err(Denial(
                 413,
                 "request is larger than the budget input bound".into(),
-            ));
-        }
-        let mut output = self.output_limit;
-        for key in ["max_tokens", "max_completion_tokens"] {
-            if let Some(value) = body.get(key) {
-                output = value
-                    .as_u64()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| Denial(400, format!("{key} must be a positive integer")))?;
-                break;
-            }
-        }
-        if output > self.output_limit {
-            return Err(Denial(
-                400,
-                format!(
-                    "requested output {output} exceeds the budget output bound {}",
-                    self.output_limit
-                ),
             ));
         }
         let amount = self.cost(model, bytes as u64, output);

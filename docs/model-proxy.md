@@ -2,6 +2,8 @@
 
 Run these commands on the VMNook host. The proxy stores the provider API key on the host and gives each connected VM its own token.
 
+The proxy admits four requests at a time, with two slots per guest IP. This lets two VMs each stream a response and issue another request. A slot covers body reads, upstream work and the full response stream. A full four-request queue or a one-second admission timeout returns HTTP 503 with `Retry-After: 1`. Request bodies are capped at 32 MiB and must arrive within 15 seconds of admission. The existing upstream timeout governs the response stream.
+
 ## Enable automatic setup
 
 The first activation defaults to **OpenCode Go** and prompts for its API key with hidden input.
@@ -29,6 +31,12 @@ sudo vmnook slot assign 2 model-demo
 ```
 
 If the guest template or Harness profile is incompatible with the proxy, slot assignment stops before reserving the slot. Fix the profile or detach the VM before assigning a slot for direct access.
+
+## Requests with a monthly budget
+
+When `budget` is configured, all configured routes must accept JSON POST requests and end in `/chat/completions` or `/messages`. The config check rejects other routes. Use an upstream that implements the corresponding protocol. Chat Completions requires exactly one of `max_tokens` and `max_completion_tokens`. Messages requires `max_tokens`. Use the field supported by your upstream.
+
+The cap must be a positive integer at most `budget.max_output_tokens`. Omit `n`, `best_of`, and `num_return_sequences` or set them to the integer `1`. The proxy returns HTTP 400 before forwarding a request that does not meet these rules. Update clients that relied on an upstream default to send a cap on each request. Streaming requests follow the same rules.
 
 ## Stop or disable the proxy
 

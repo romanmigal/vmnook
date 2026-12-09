@@ -279,16 +279,32 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     status, _, text = request("POST", upload, b"", {**binary, "Content-Length": str(len(image))})
                     assert status == 503 and b"Harness is sleeping" in text, (status, text)
                     assert not deliveries
-                    assert request(headers=common)[0] == 202
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        status, _, page = request(headers=common)
-                        if status != 202:
-                            assert status == 200 and page == b'{"home":true}', (status, page)
-                            break
-                        time.sleep(0.05)
-                    else:
+
+                    def wake(path="/"):
+                        assert request(path=path, headers=common)[0] == 202
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            status, _, page = request(headers=common)
+                            if status != 202:
+                                return status, page
+                            time.sleep(0.05)
                         raise TimeoutError("Gateway did not finish its guest wake")
+
+                    # The factory fixture configures one slot. Give its holder a separate process identity.
+                    slots = root / "run/vm-lifecycle/slots.json"
+                    original_slots = slots.read_bytes()
+                    holder = root / "proc/11/stat"
+                    holder.parent.mkdir()
+                    holder.write_text("11 (holder) S" + " 0" * 18 + " 99\n")
+                    slots.write_text(json.dumps({"other-vm": ["fixture-boot", 11, "99"]}))
+                    try:
+                        status, page = wake()
+                        assert status == 503 and "Достигнут лимит работающих VM. Останови или усыпи одну и повтори.".encode() in page, (status, page)
+                    finally:
+                        slots.write_bytes(original_slots)
+                        holder.unlink()
+                        holder.parent.rmdir()
+                    assert wake("/?retry=1") == (200, b'{"home":true}')
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         first = pool.submit(request, path="/assets/concurrent-first.js", headers=common)
                         second = pool.submit(request, path="/assets/concurrent-second.js", headers=common)

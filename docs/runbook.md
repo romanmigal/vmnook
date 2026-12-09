@@ -110,6 +110,12 @@ After a reboot, check that the watcher and configured Gateways are active and th
 
 ### Upgrade the installed controller
 
+On a host set up by the release installer, rerun the installer with the new release. It refreshes the active managed watcher, configured Gateways, and model proxy when they still run the old executable. A refresh keeps each service's startup setting and leaves inactive or masked services alone. On a first installation the watcher starts and is enabled at boot.
+
+If a Gateway instance uses an `ExecStart` override to run a staged binary, reconcile that override before upgrading. On an existing release installation, the installer checks for overrides before replacing the installed binary and checks again before changing the shared systemd unit or restarting services.
+
+Let active model requests and Gateway work finish before upgrading from an older release. Updated services give existing HTTP requests up to 60 seconds to drain. Gateway WebSocket clients may have to reconnect. If a replacement service fails to start, check its systemd journal, fix the error, and rerun the same installer. The installer remembers the service it needs to bring back up. Existing Firecracker guests continue running when the Firecracker executable stays the same.
+
 > **When to use**
 >
 > You administer an existing VMNook host and need to upgrade the controller manually, with a rollback path.
@@ -150,6 +156,10 @@ sudo vmnook stop demo
 `start` resumes a valid snapshot when present. To intentionally boot from disk, run `sudo vmnook cold-boot demo`. This retires any active snapshot. Use `stop` for normal shutdown so the guest can flush its disk and shares while idle.
 
 If normal stop is unavailable and the VM must be shut down, inspect its unit first. As a last resort, `sudo systemctl stop firecracker-demo.service` stops the process outside the guest's idle and flush checks. Unsaved work may be lost. Inspect lifecycle state afterward and use [recovery](#recover-an-interrupted-suspend) if the transition was interrupted.
+
+Preview disk usage and snapshot retention with `sudo vmnook policy prune-snapshots demo --dry-run`. The report lists allocated bytes per generation and why it is eligible for pruning or retained. Normal stops and suspends apply the same policy for new completed generations. The preview reads live state without taking the lifecycle lock. Repeat it after an in-progress transition finishes. Manage Firecracker through VMNook so its lifecycle and systemd state reflect which process may be using the files.
+
+Archived recovery generations in `obsolete/` require separate operator approval for disposal. The proposed policy keeps the newest recovery generation for each VM. After a successful cold boot and backup checksum verification, review generations older than 30 days by path and allocated size. Approve manual disposal only while the VM is stopped, the unit is inactive and no interrupted recovery references the generation.
 
 ### Set the idle suspend timeout
 
@@ -991,7 +1001,7 @@ Assign the clone a free slot and configure fresh credentials before use.
    ```bash
    sudo vmnook versions demo --record
    sudo vmnook backup create demo --name pre-upgrade --pin
-   sudo vmnook versions demo --preflight
+   sudo vmnook versions demo --preflight --verify-backup
    ```
 
 2. Build and verify the new release. Apply only the intended guest changes offline. For Node.js and Harness updates, copy `/opt/node` and `/opt/harness` from the release image into the mounted guest disk. Keep guest home directories, identity and network settings. Run the [offline guest checks](testing.md#offline-guest-checks) before unmounting. If changing the managed SSH setup or lifecycle helper, run `vmnook enroll demo --invalidate` before editing the disk and `vmnook enroll demo` after unmounting it.
@@ -1042,4 +1052,4 @@ sudo vmnook host prune-harness-sessions --root "$sessions_root" --keep 20 --dry-
 sudo vmnook host prune-harness-sessions --root "$sessions_root" --keep 20
 ```
 
-To undo the archive, use the same `--root` and `--restore /path/to/archive/manifest.json` while the VM is still offline. Unmount the disk before starting the VM. See the [session archive checks](testing.md#session-retention-measurement).
+To undo a complete or interrupted archive, use the same `--root` and `--restore "$sessions_root/archive/RUN/manifest.json"` while the VM is still offline. You can repeat an interrupted restore with the same manifest. A conflict at either location requires inspection before retrying. Unmount the disk before starting the VM. See the [session archive checks](testing.md#session-retention-measurement).

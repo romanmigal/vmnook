@@ -99,9 +99,8 @@ fn read_manifest_for_vm(source: &Path, file: fs::File, vm: &str) -> Result<Value
     for (relative, entry) in metadata {
         let path = Path::new(relative);
         if path.is_absolute()
-            || !path
-                .components()
-                .any(|part| matches!(part, Component::Normal(_)))
+            || !matches!(path.components().next(), Some(Component::Normal(prefix)) if prefix == "vm" || prefix == "systemd")
+            || path.components().count() < 2
             || path.components().any(|part| part == Component::ParentDir)
             || relative.contains('\0')
         {
@@ -109,8 +108,7 @@ fn read_manifest_for_vm(source: &Path, file: fs::File, vm: &str) -> Result<Value
                 "Invalid metadata path in backup manifest: {relative}"
             )));
         }
-        let mode = entry["mode"].as_i64();
-        if mode.is_none()
+        if !entry["mode"].as_u64().is_some_and(|mode| mode <= 0o7777)
             || !entry["sha256"]
                 .as_str()
                 .is_some_and(|digest| lower_hex(digest, 64))

@@ -309,7 +309,7 @@ fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
         return Ok(true);
     }
     vm.record(json!({"probe_at":observed,"probe_process":process}))?;
-    let _queue = vm.queue()?;
+    let queue = vm.queue()?;
     if !idle || unresolved(&state) || vm.waiting()? || vm.generation()? != generation {
         vm.record(json!({"idle_since":null}))?;
     } else if due
@@ -318,7 +318,8 @@ fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
             .is_some_and(|since| observed - since >= timeout)
     {
         let mode = vm.options["idle_mode"].as_str().unwrap();
-        let result = vm.finish_stop(&state, mode == "suspend");
+        drop(queue);
+        let result = vm.flush_and_stop(&state, &generation, mode == "suspend");
         let (outcome, reason) = if result.is_ok() {
             ("ok", None)
         } else {
@@ -332,6 +333,9 @@ fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
             reason,
             json!({"mode":mode}),
         );
+        if result.is_err() {
+            vm.record(json!({"idle_since":null}))?;
+        }
         result?;
     } else if state["idle_since"].is_null() {
         vm.record(json!({"idle_since":observed}))?;
@@ -355,12 +359,42 @@ pub fn watch(host: &Host, interval: u64) -> Result<u8> {
         return Err(Failure::usage("Poll interval must be positive"));
     }
     let mut config = inspect::config(host)?;
+    let host = host.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (stop, stopping) = std::sync::mpsc::channel();
+    runtime.block_on(async {
+        let mut watcher =
+            tokio::task::spawn_blocking(move || watch_loop(&host, interval, &mut config, stopping));
+        tokio::select! {
+            result = &mut watcher => result.map_err(io::Error::other)?,
+            signal = platform::shutdown_signal() => {
+                let _ = stop.send(());
+                watcher.await.map_err(io::Error::other)??;
+                signal?;
+                Ok(0)
+            }
+        }
+    })
+}
+
+fn watch_loop(
+    host: &Host,
+    interval: u64,
+    config: &mut serde_json::Map<String, Value>,
+    stopping: std::sync::mpsc::Receiver<()>,
+) -> Result<u8> {
+    platform::service_ready()?;
     loop {
         match inspect::config(host) {
-            Ok(next) => config = next,
+            Ok(next) => *config = next,
             Err(error) => eprintln!("Lifecycle config reload failed: {}", error.message),
         }
-        for (name, options) in &config {
+        for (name, options) in &*config {
+            if stopping.try_recv().is_ok() {
+                return Ok(0);
+            }
             if options["idle_mode"].is_null() {
                 continue;
             }
@@ -374,7 +408,9 @@ pub fn watch(host: &Host, interval: u64) -> Result<u8> {
                 eprintln!("{}", error.message);
             }
         }
-        std::thread::sleep(Duration::from_secs(interval));
+        if stopping.recv_timeout(Duration::from_secs(interval)).is_ok() {
+            return Ok(0);
+        }
     }
 }
 

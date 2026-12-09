@@ -86,3 +86,20 @@ jobs:
               python3 tests/model_usage.py /work/dist/vmnook
               python3 tests/upgrade_protocol.py /work/dist/vmnook
             '
+
+  linux-network:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the Linux internet protocol test in isolated namespaces
+        run: |
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/source:ro" \
+            -e CARGO_TARGET_DIR=/tmp/vmnook-network-target \
+            -w /source rust:1.88.0-alpine3.22 sh -ec '
+              apk add --no-cache ca-certificates curl iproute2 iptables musl-dev nftables openssh openssl python3 util-linux
+              ssh-keygen -A
+              mkdir -p /etc/netns
+              sh tests/run_internet_network.sh
+            '

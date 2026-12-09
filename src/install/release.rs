@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const STATE: &str = "/etc/vmnook/package";
+pub(super) const STATE: &str = "/etc/vmnook/package";
 pub const BINARY: &str = "/usr/local/bin/vmnook";
 const INSTALLER: &str = "/usr/local/lib/vmnook/install.sh";
 

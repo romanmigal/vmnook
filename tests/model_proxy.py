@@ -1,5 +1,6 @@
 """Run the release proxy against local HTTPS with synthetic usage and budget data."""
 import concurrent.futures
+from contextlib import closing
 import hashlib
 import http.client
 import http.server
@@ -22,6 +23,8 @@ other_token = "fixture-other-token"
 all_requests = []
 started = threading.Event()
 proceed = threading.Event()
+stream_started = threading.Event()
+stream_proceed = threading.Event()
 
 
 class Upstream(http.server.BaseHTTPRequestHandler):
@@ -38,16 +41,28 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if body.get("fixture") == "hold":
             started.set()
             proceed.wait(10)
-        if body.get("stream"):
+        if body.get("fixture") == "disconnect":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b'data: {}\n\n')
+            self.wfile.flush()
+            stream_started.set()
+            stream_proceed.wait(10)
+        elif body.get("stream"):
             self.respond(
                 b'data: {"message":{"usage":{"input_tokens":3}}}\n\n'
                 b'data: {"usage":{"output_tokens":5}}\n\ndata: [DONE]\n\n', "text/event-stream"
             )
         elif body.get("fixture") == "client_error":
             self.respond(b'{"error":"fixture"}', "application/json", 400)
+        elif body.get("fixture") == "server_error":
+            self.respond(b'{"error":"fixture"}', "application/json", 500)
         else:
-            self.respond(b'{"usage":{"prompt_tokens":4,"completion_tokens":9,"total_tokens":13}}',
-                         "application/json")
+            count = min(9, body.get("max_completion_tokens", body.get("max_tokens", 9)))
+            self.respond(json.dumps({"usage": {"prompt_tokens": 4, "completion_tokens": count,
+                                              "total_tokens": count + 4}}).encode(), "application/json")
 
     def respond(self, body, content_type, status=200):
         self.send_response(status)
@@ -123,6 +138,8 @@ with tempfile.TemporaryDirectory() as temporary:
             "deepseek": {"path": "/go/v1/chat/completions", "upstream": f"{addr}/synthetic", "auth": "bearer",
                          "headers": {"Authorization": f"Bearer {provider_key}"},
                          "managed_default_model": "deepseek-flash"},
+            "messages": {"path": "/v1/messages", "upstream": f"{addr}/synthetic", "auth": "bearer",
+                         "headers": {"Authorization": f"Bearer {provider_key}"}},
         },
         "models": {"default": "fixture-model", "allow": {"fixture-model": ["fixture"], "deepseek-flash": ["fixture"]}},
         "budget": {"monthly_usd": 1.0, "max_input_tokens": 5000, "max_output_tokens": 900,
@@ -166,6 +183,13 @@ with tempfile.TemporaryDirectory() as temporary:
     try:
         check = subprocess.run([*args, "--check"], capture_output=True, text=True)
         assert check.returncode == 0 and not ledger.exists(), check
+        for route in ({"method": "GET"}, {"path": "/v1/responses"}):
+            rejected = {**config, "routes": {"unsupported": {**config["routes"]["generation"], **route}}}
+            config_path.write_text(json.dumps(rejected))
+            check = subprocess.run([*args, "--check"], capture_output=True, text=True)
+            assert check.returncode == 2 and "route unsupported" in check.stderr and "budget" in check.stderr, check
+            assert not ledger.exists()
+        config_path.write_text(json.dumps(config))
         process = run_proxy()
         assert request(secret="invalid-token")[0] == 401
         assert request(secret=other_token)[0] == 403
@@ -188,6 +212,21 @@ with tempfile.TemporaryDirectory() as temporary:
         assert request(payload={"model": "unlisted-model"})[0] == 403
         assert not all_requests
         body = {"model": "fixture-model", "max_tokens": 10, "prompt": "fixture-request-content"}
+        invalid = [
+            {"model": body["model"]},
+            {**body, "max_completion_tokens": 900},
+            {**body, "max_output_tokens": 900},
+            *({**body, "max_tokens": value} for value in (0, -1, 901, None, "10", True, 1.5)),
+            {**body, "n": 2},
+            {**body, "n": "1"},
+            {**body, "best_of": 2},
+            {**body, "num_return_sequences": 2},
+        ]
+        for payload in invalid:
+            assert request(payload=payload)[0] == 400, payload
+        modern = {"model": body["model"], "max_completion_tokens": 1, "n": 1}
+        assert request(path="/v1/messages", payload=modern)[0] == 400
+        assert not all_requests and json.loads(ledger.read_text())["requests"] == 0
         status, headers, content = request(payload=body)
         assert status == 200 and "x-private-upstream" not in headers and headers["cache-control"] == "no-store"
         assert json.loads(content)["usage"]["total_tokens"] == 13
@@ -196,12 +235,35 @@ with tempfile.TemporaryDirectory() as temporary:
         assert sent == body and forwarded["authorization"] == "Bearer " + provider_key
         assert forwarded["x-provider-session"] == "fixture-local-session" and "cookie" not in forwarded
         assert "x-api-key" not in forwarded
+        status, _, content = request(payload=modern)
+        assert status == 200 and all_requests[-1][1] == modern
+        assert json.loads(content)["usage"]["completion_tokens"] == 1
+        assert request(path="/v1/messages", payload=body)[0] == 200
+        assert all_requests[-1][1] == body
         assert request(path="/go/v1/chat/completions",
                        payload={**body, "model": "deepseek-v4.1-flash"})[0] == 200
         assert all_requests[-1][1]["model"] == "deepseek-flash"
         wait_for(lambda: json.loads(ledger.read_text())["spent_usd"] > 0)
 
         assert request(payload={**body, "fixture": "client_error"})[0] == 400
+        wait_for(lambda: any(entry["type"] == "released" for entry in lines(events)))
+        assert request(payload={**body, "fixture": "server_error"})[0] == 500
+        wait_for(lambda: json.loads(ledger.read_text())["held_usd"] > 0)
+        before_disconnect = json.loads(ledger.read_text())["held_usd"]
+        connection = http.client.HTTPSConnection("127.0.0.1", port, context=ssl_client, timeout=7)
+        connection.request("POST", "/v1/chat/completions",
+                           body=json.dumps({**body, "fixture": "disconnect"}),
+                           headers={"Authorization": f"Bearer {token}"})
+        assert stream_started.wait(5)
+        with connection.getresponse() as response:
+            assert response.status == 200
+            assert response.read(10) == b"data: {}\n\n"
+        connection.close()
+        wait_for(lambda: json.loads(ledger.read_text())["held_usd"] > before_disconnect)
+        assert any(entry.get("error") == "client_disconnect" for entry in lines(metadata))
+        state = json.loads(ledger.read_text())
+        assert state["reserved_usd"] == 0 and state["held_usd"] > before_disconnect
+        stream_proceed.set()
         status, headers, content = request(payload={**body, "stream": True})
         assert status == 200 and headers["content-type"] == "text/event-stream" and b"[DONE]" in content
         wait_for(lambda: any(entry["usage"] == {"input_tokens": 3, "output_tokens": 5}
@@ -227,8 +289,27 @@ with tempfile.TemporaryDirectory() as temporary:
         assert state["reserved_usd"] == 0 and state["held_usd"] >= 0.7
         assert any(row["type"] == "restart_hold" for row in lines(events))
         assert request(payload={**body, "max_tokens": 300})[0] == 402
-        process.terminate()
-        _, later = process.communicate(timeout=10)
+        started.clear()
+        proceed.clear()
+        with (
+            closing(http.client.HTTPSConnection("127.0.0.1", port, context=ssl_client, timeout=7)) as idle,
+            concurrent.futures.ThreadPoolExecutor() as pool,
+        ):
+            idle.request("GET", "/ready")
+            with idle.getresponse() as response:
+                assert response.status == 404
+                response.read()
+            assert idle.sock is not None, "fixture did not keep its idle connection open"
+            in_flight = pool.submit(request, payload={**body, "fixture": "hold"})
+            assert started.wait(5)
+            process.terminate()
+            try:
+                time.sleep(0.2)
+                assert process.poll() is None, "SIGTERM interrupted an active request"
+            finally:
+                proceed.set()
+            assert in_flight.result(timeout=5)[0] == 200
+            _, later = process.communicate(timeout=10)
         assert process.returncode == 0
         data = "\n".join([metadata.read_text(), events.read_text(), stderr.decode(), later.decode()])
         for secret in [token, managed_token, provider_key, "fixture-request-content", "fixture-local-session",
@@ -242,6 +323,7 @@ with tempfile.TemporaryDirectory() as temporary:
             process.kill()
             process.communicate()
         proceed.set()
+        stream_proceed.set()
         server.shutdown()
         thread.join()
 print("Model proxy TLS, source binding, header filtering, streaming usage and restart budget holds pass")

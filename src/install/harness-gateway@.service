@@ -7,8 +7,9 @@ RequiresMountsFor=@SSD@
 ConditionPathIsMountPoint=@SSD@
 
 [Service]
-Type=exec
+Type=notify
 ExecStart=/usr/local/bin/vmnook host harness-gateway %i --config @GATEWAY@/%i.json --lifecycle @CONFIG@
+KillMode=mixed
 Restart=on-failure
 
 [Install]

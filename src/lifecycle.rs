@@ -1,5 +1,7 @@
 pub mod control;
 pub mod power;
+mod retention;
+pub use retention::prune_snapshots;
 pub mod web;
 
 use crate::{
@@ -412,9 +414,11 @@ impl<'a> Vm<'a> {
             }
         }
         self.require_start(false)?;
-        if self.reconcile()?["phase"] == "running" {
+        let before_start = self.reconcile()?;
+        if before_start["phase"] == "running" {
             return Ok(());
         }
+        self.prune_after_stop(&before_start);
         let runtime = runtime_dir()?;
         let _limit = platform::lock_file(&runtime.join("slots.lock"), libc::LOCK_EX, true)?;
         let path = runtime.join("slots.json");
@@ -521,16 +525,18 @@ impl<'a> Vm<'a> {
                 self.name
             )));
         }
+        let mut generations = state["generations"].as_array().cloned().unwrap_or_default();
+        generations.retain(|value| value != name);
+        let mut retained = retention::snapshot_names(state, "retention")?;
+        retained.retain(|snapshot| *snapshot != name);
         let obsolete = self.state.join("obsolete");
         make_private(&obsolete)?;
         platform::rename_new(&path, &obsolete.join(name))?;
         File::open(&obsolete)?.sync_all()?;
         File::open(&self.state)?.sync_all()?;
-        let mut generations = state["generations"].as_array().cloned().unwrap_or_default();
-        generations.retain(|value| value != name);
-        self.record(
-            json!({"phase":"stopped","snapshot":null,"process":null,"generations":generations}),
-        )?;
+        self.record(json!({
+            "phase":"stopped","snapshot":null,"process":null,"generations":generations,"retention":retained
+        }))?;
         Ok(())
     }
 }

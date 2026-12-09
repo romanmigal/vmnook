@@ -37,15 +37,7 @@ impl Image {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .canonicalize()?;
-        for component in directory.ancestors() {
-            let metadata = fs::symlink_metadata(component)?;
-            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-                return Err(Failure::refused(format!(
-                    "Unsafe template directory: {}",
-                    component.display()
-                )));
-            }
-        }
+        secure_directory(&directory)?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -53,26 +45,7 @@ impl Image {
                 !["SHA256SUMS", "template.json", "vmlinux", "versions.txt"].contains(name)
             })
             .ok_or_else(|| Failure::refused("Invalid template image path"))?;
-        let sums = platform::open_owned(&directory.join("SHA256SUMS"), 0o022, false)?;
-        let sums = String::from_utf8(platform::read_bounded(sums, 64 << 10)?)
-            .map_err(|_| Failure::refused("Invalid SHA256SUMS"))?;
-        let mut files = BTreeMap::new();
-        for line in sums.lines() {
-            let invalid = || Failure::refused("Invalid or duplicate path in SHA256SUMS");
-            let (digest, name) = line
-                .split_once("  ")
-                .or_else(|| line.split_once(" *"))
-                .ok_or_else(invalid)?;
-            let digest = digest.to_ascii_lowercase();
-            if !lower_hex(&digest, 64)
-                || name.is_empty()
-                || matches!(name, "." | ".." | "SHA256SUMS")
-                || name.contains(['/', '\\'])
-                || files.insert(name, digest).is_some()
-            {
-                return Err(invalid());
-            }
-        }
+        let files = checksums(&directory)?;
         if exact_files {
             for entry in fs::read_dir(&directory)? {
                 let entry = entry?;
@@ -90,19 +63,7 @@ impl Image {
         let mut descriptors = BTreeMap::new();
         let mut buffer = vec![0_u8; 1 << 20];
         for (name, expected) in files {
-            let mut file = platform::open_owned(&directory.join(name), 0o022, false)?;
-            let mut digest = Context::new(&SHA256);
-            loop {
-                let read = file.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                digest.update(&buffer[..read]);
-            }
-            if crate::identity::hex(digest.finish().as_ref()) != expected {
-                return Err(Failure::refused(format!("SHA256 mismatch: {name}")));
-            }
-            file.rewind()?;
+            let file = verified_file(&directory, name.as_str(), &expected, &mut buffer)?;
             descriptors.insert(name, file);
         }
         let mut required = |name| {
@@ -136,6 +97,81 @@ impl Image {
             .open(disk)?;
         expand(self.compressed, output, DISK_SIZE)
     }
+}
+
+pub(crate) fn kernel_versions(kernel: &Path) -> Result<String> {
+    let directory = kernel
+        .parent()
+        .ok_or_else(|| Failure::refused("Invalid kernel path"))?;
+    if kernel.file_name().is_none_or(|name| name != "vmlinux") {
+        return Err(Failure::refused("Kernel is not a template vmlinux"));
+    }
+    secure_directory(directory)?;
+    let sums = checksums(directory)?;
+    let mut buffer = vec![0_u8; 1 << 20];
+    let mut checked = |name| {
+        let expected = sums
+            .get(name)
+            .ok_or_else(|| Failure::refused(format!("Missing {name} in SHA256SUMS")))?;
+        verified_file(directory, name, expected, &mut buffer)
+    };
+    checked("vmlinux")?;
+    let text = platform::read_bounded(checked("versions.txt")?, 64 << 10)?;
+    String::from_utf8(text).map_err(|error| io::Error::other(error).into())
+}
+
+fn secure_directory(directory: &Path) -> Result<()> {
+    for component in directory.ancestors() {
+        let metadata = fs::symlink_metadata(component)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(Failure::refused(format!(
+                "Unsafe template directory: {}",
+                component.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn checksums(directory: &Path) -> Result<BTreeMap<String, String>> {
+    let sums = platform::open_owned(&directory.join("SHA256SUMS"), 0o022, false)?;
+    let sums = String::from_utf8(platform::read_bounded(sums, 64 << 10)?)
+        .map_err(|_| Failure::refused("Invalid SHA256SUMS"))?;
+    let mut files = BTreeMap::new();
+    for line in sums.lines() {
+        let invalid = || Failure::refused("Invalid or duplicate path in SHA256SUMS");
+        let (digest, name) = line
+            .split_once("  ")
+            .or_else(|| line.split_once(" *"))
+            .ok_or_else(invalid)?;
+        let digest = digest.to_ascii_lowercase();
+        if !lower_hex(&digest, 64)
+            || name.is_empty()
+            || matches!(name, "." | ".." | "SHA256SUMS")
+            || name.contains(['/', '\\'])
+            || files.insert(name.to_owned(), digest).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(files)
+}
+
+fn verified_file(directory: &Path, name: &str, expected: &str, buffer: &mut [u8]) -> Result<File> {
+    let mut file = platform::open_owned(&directory.join(name), 0o022, false)?;
+    let mut digest = Context::new(&SHA256);
+    loop {
+        let read = file.read(buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    if crate::identity::hex(digest.finish().as_ref()) != expected {
+        return Err(Failure::refused(format!("SHA256 mismatch: {name}")));
+    }
+    file.rewind()?;
+    Ok(file)
 }
 
 fn expand(compressed: impl Read, mut output: File, expected: u64) -> Result<()> {

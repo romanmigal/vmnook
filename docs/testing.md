@@ -206,16 +206,15 @@ See the [permissions matrix](permissions.md) for the intended policy.
 
 ### Internet grants
 
-The Linux namespace test runs two guest interfaces and a routed upstream with a controlled DNS server. Run it in a disposable Linux container with its own mount and network namespaces.
+The Linux namespace test runs two guest interfaces and a routed upstream with a controlled DNS server. The `linux-network` CI job builds the test executable before entering private mount and network namespaces. Run the same check in a disposable Linux container.
 
 ```sh
 docker run --rm --privileged -v "$PWD:/source:ro" -w /source rust:1.88.0-alpine3.22 sh -ec '
-  apk add --no-cache conntrack-tools curl iproute2 iptables musl-dev nftables openssh openssl python3
+  apk add --no-cache ca-certificates curl iproute2 iptables musl-dev nftables openssh openssl python3 util-linux
   mkdir -p /etc/netns
   ssh-keygen -A
   export CARGO_TARGET_DIR=/tmp/vmnook-target
-  cargo test --locked
-  unshare --mount --net cargo test --locked isolated_linux_internet -- --ignored --nocapture
+  sh tests/run_internet_network.sh
 '
 ```
 

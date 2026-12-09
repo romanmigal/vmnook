@@ -107,6 +107,9 @@ impl Schema {
             let child: Self = serde_json::from_value(child.clone()).expect("valid embedded CLI");
             command = command.subcommand(child.command(name));
         }
+        if name == "versions" {
+            command = command.mut_arg("verify_backup", |arg| arg.requires("preflight"));
+        }
         if name == "model" {
             command = command.subcommand(proxy::managed::command());
         }
@@ -435,6 +438,14 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             let (action, args) = args.subcommand().expect("policy action");
             crate::policy::show(&host, args.get_one::<String>("name").unwrap(), action)
         }
+        Some(("policy", args)) if args.subcommand_name() == Some("prune-snapshots") => {
+            let (_, args) = args.subcommand().expect("snapshot retention");
+            crate::lifecycle::prune_snapshots(
+                &host,
+                args.get_one::<String>("name").unwrap(),
+                args.get_flag("dry_run"),
+            )
+        }
         Some(("policy", args)) => {
             let (action, args) = args.subcommand().expect("policy action");
             crate::policy::change(&host, args.get_one::<String>("name").unwrap(), action, true)
@@ -541,6 +552,7 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             args.get_flag("json"),
             args.get_flag("preflight"),
             args.get_flag("record"),
+            args.get_flag("verify_backup"),
         ),
         Some(("slot", args)) => match args.subcommand() {
             Some(("status", args)) => inspect::slot_status(
@@ -595,6 +607,7 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
     let schema: Schema = serde_json::from_str(CLI).expect("valid embedded CLI");
     let mut command = schema
         .command("vmnook")
+        .version(env!("CARGO_PKG_VERSION"))
         .subcommand(guest::command())
         .subcommand(
             Command::new("host")
@@ -684,7 +697,12 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
         );
     let matches = match command.try_get_matches_from_mut(&argv) {
         Ok(matches) => matches,
-        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
             let _ = error.print();
             return 0;
         }

@@ -7,8 +7,10 @@ RequiresMountsFor=@SSD@
 ConditionPathIsMountPoint=@SSD@
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=/usr/local/bin/vmnook host vm-lifecycle --config @CONFIG@ watch
+KillMode=mixed
+TimeoutStopSec=30min
 Restart=on-failure
 RestartSec=5
 UMask=0077

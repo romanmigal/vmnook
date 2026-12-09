@@ -122,14 +122,9 @@ pub fn health(host: &Host, as_json: bool) -> Result<u8> {
 }
 
 fn exports_check(host: &Host, share: &Path) -> std::result::Result<usize, String> {
-    let expected = expected_exports(host, share);
-    let output = platform::run(&host.exportfs, &["-s"], Duration::from_secs(30))
-        .map_err(|error| format!("exportfs -s failed: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("exportfs -s failed: {}", output.status));
-    }
-    let actual = parse_exports(&String::from_utf8_lossy(&output.stdout), share)?;
-    let expected = expected?;
+    let expected = expected_exports(host, share)?;
+    let ids = storage_ids().map_err(|error| error.message)?;
+    let actual = active_exports(host, share, ids).map_err(|error| error.message)?;
     if actual == expected {
         return Ok(expected.len());
     }
@@ -163,42 +158,24 @@ fn expected_exports(
     host: &Host,
     share: &Path,
 ) -> std::result::Result<BTreeSet<(PathBuf, IpNet)>, String> {
-    let mut expected = BTreeSet::new();
+    let expected: BTreeSet<_> = member_addresses(host, None, None)
+        .map_err(|error| error.message)?
+        .into_iter()
+        .flat_map(|(name, guest)| {
+            let client = IpNet::from(IpAddr::V4(guest));
+            [(share.join(name), client), (share.join("exchange"), client)]
+        })
+        .collect();
     let mut problems = Vec::new();
-    for row in inventory(host)
-        .map_err(|error| format!("cannot read the VM inventory: {}", error.message))?
-    {
-        if row["class"] != "member" || row["slot"].is_null() {
-            continue;
-        }
-        let name = row["name"].as_str().expect("validated inventory name");
-        let slot = row["slot"].as_u64().filter(|slot| *slot < 64);
-        let guest = row["guest"]
-            .as_str()
-            .and_then(|guest| guest.parse::<Ipv4Addr>().ok());
-        match (slot, guest) {
-            (Some(slot), Some(guest))
-                if guest == Ipv4Addr::new(172, 16, 0, (slot * 4 + 2) as u8) =>
-            {
-                let net = IpNet::from(IpAddr::V4(guest));
-                expected.insert((share.join(name), net));
-                expected.insert((share.join("exchange"), net));
-            }
-            (Some(_), Some(_)) => problems.push(format!(
-                "{name}: guest address does not match the slot assignment"
-            )),
-            _ => problems.push(format!("{name}: invalid slot or guest address")),
-        }
-    }
     for (path, _) in &expected {
-        if !path.is_dir() {
+        if !path.symlink_metadata().is_ok_and(|info| info.is_dir()) {
             problems.push(format!(
                 "storage export directory is missing: {}",
                 path.display()
             ));
         }
     }
-    if !share.is_dir() {
+    if !share.symlink_metadata().is_ok_and(|info| info.is_dir()) {
         problems.push(format!(
             "storage export directory is missing: {}",
             share.display()
@@ -211,63 +188,136 @@ fn expected_exports(
     }
 }
 
+fn active_exports(
+    host: &Host,
+    share: &Path,
+    ids: (u32, u32),
+) -> Result<BTreeSet<(PathBuf, IpNet)>> {
+    let output = platform::run(&host.exportfs, &["-v"], Duration::from_secs(30))?;
+    if !output.status.success() {
+        return Err(Failure::failed(format!(
+            "exportfs -v failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )));
+    }
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| Failure::failed("Invalid UTF-8 in exportfs -v output"))?;
+    parse_exports(text, share, ids).map_err(Failure::failed)
+}
+
 fn parse_exports(
     text: &str,
     share: &Path,
-) -> std::result::Result<BTreeSet<(PathBuf, IpNet)>, String> {
-    parse_export_rules(text, share, false)
-}
-
-fn parse_export_rules(
-    text: &str,
-    share: &Path,
-    strict: bool,
+    (uid, gid): (u32, u32),
 ) -> std::result::Result<BTreeSet<(PathBuf, IpNet)>, String> {
     let mut actual = BTreeSet::new();
-    for line in text.lines() {
-        let words = shlex::split(line).ok_or("invalid exportfs output")?;
-        let Some((path, rules)) = words.split_first() else {
-            continue;
-        };
-        let path = Path::new(path);
-        if share.starts_with(path) {
-            return Err("refusing a parent export of private VM storage".into());
+    let mut path = None;
+    let mut has_rule = false;
+    let is_managed = |path: &Path| path.starts_with(share);
+    let no_selector = |path: Option<&Path>, has_rule: bool| {
+        if let Some(path) = path.filter(|path| is_managed(path) && !has_rule) {
+            return Err(format!("{}: missing client selector", path.display()));
         }
-        if !path.starts_with(share) {
-            continue;
-        }
-        for rule in rules {
-            let Some((address, options)) =
-                rule.strip_suffix(')').and_then(|rule| rule.split_once('('))
-            else {
-                if strict {
-                    return Err("unexpected client selector in VM storage exports".into());
-                }
-                continue;
-            };
-            let options: Vec<_> = options.split(',').collect();
-            if !options.contains(&"all_squash") || !options.contains(&"rw") {
-                if strict {
-                    return Err("unexpected permissions in VM storage exports".into());
-                }
-                continue;
+        Ok(())
+    };
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let rules = if line.starts_with('/') {
+            no_selector(path.as_deref(), has_rule)?;
+            // exportfs -v uses a tab between the path and its selector. Long
+            // paths are printed on their own line.
+            let (name, rules) = line
+                .split_once('\t')
+                .or_else(|| {
+                    line.split_once(char::is_whitespace)
+                        .filter(|(_, rule)| rule.contains('('))
+                })
+                .unwrap_or((line, ""));
+            let name = Path::new(name.trim_end());
+            let resolved = name.canonicalize().unwrap_or_else(|_| name.to_owned());
+            if share.starts_with(name) || share.starts_with(&resolved) {
+                return Err(format!(
+                    "{}: parent export of private VM storage",
+                    name.display()
+                ));
             }
+            path = Some(if name.starts_with(share) {
+                name.to_owned()
+            } else {
+                resolved
+            });
+            has_rule = false;
+            rules
+        } else {
+            if path.is_none() || !line.starts_with(char::is_whitespace) {
+                return Err(format!("Invalid exportfs -v line: {line}"));
+            }
+            line
+        };
+        let path = path.as_deref().unwrap();
+        if !is_managed(path) {
+            continue;
+        }
+        for rule in rules.split_whitespace() {
+            has_rule = true;
+            let (address, options) = rule
+                .strip_suffix(')')
+                .and_then(|rule| rule.split_once('('))
+                .ok_or_else(|| format!("{}: invalid client rule {rule}", path.display()))?;
+            let context = || format!("{} {address}", path.display());
             let network = address
                 .parse::<IpNet>()
                 .ok()
-                .filter(|net| net.trunc() == *net)
-                .or_else(|| address.parse::<IpAddr>().ok().map(IpNet::from));
-            if let Some(network) = network {
-                actual.insert((path.into(), network));
-            } else if strict {
-                return Err("unexpected client selector in VM storage exports".into());
+                .or_else(|| address.parse::<IpAddr>().ok().map(IpNet::from))
+                .filter(|net| matches!(net, IpNet::V4(net) if net.prefix_len() == 32))
+                .ok_or_else(|| format!("{}: expected a single IPv4 client", context()))?;
+            let options: Vec<_> = options.split(',').collect();
+            for required in ["rw", "sync", "all_squash"] {
+                if !options.contains(&required) {
+                    return Err(format!("{}: missing {required}", context()));
+                }
+            }
+            // nfs-utils omits subtree_check from both -v and -s when enabled.
+            if options.contains(&"no_subtree_check") {
+                return Err(format!("{}: export requires subtree_check", context()));
+            }
+            if let Some(option) = options.iter().find(|option| {
+                matches!(
+                    **option,
+                    "ro" | "async"
+                        | "no_root_squash"
+                        | "no_all_squash"
+                        | "insecure"
+                        | "crossmnt"
+                        | "nohide"
+                ) || (option.starts_with("sec=") && **option != "sec=sys")
+            }) {
+                return Err(format!("{}: unexpected option {option}", context()));
+            }
+            for (key, expected) in [("anonuid=", uid), ("anongid=", gid)] {
+                let mut values = options.iter().filter_map(|option| option.strip_prefix(key));
+                if values.next().and_then(|id| id.parse().ok()) != Some(expected)
+                    || values.next().is_some()
+                {
+                    return Err(format!(
+                        "{}: expected exactly one {key}{expected}",
+                        context()
+                    ));
+                }
+            }
+            if !actual.insert((path.into(), network)) {
+                return Err(format!("{}: duplicate export rule", context()));
             }
         }
     }
+    no_selector(path.as_deref(), has_rule)?;
     Ok(actual)
 }
 
-pub(crate) fn refresh(host: &Host, candidate: Option<&str>, exclude: Option<&str>) -> Result<()> {
+fn member_addresses(
+    host: &Host,
+    candidate: Option<&str>,
+    exclude: Option<&str>,
+) -> Result<Vec<(String, Ipv4Addr)>> {
     let mut members = Vec::new();
     for row in inventory(host)? {
         let name = row["name"].as_str().expect("validated inventory name");
@@ -295,6 +345,11 @@ pub(crate) fn refresh(host: &Host, candidate: Option<&str>, exclude: Option<&str
             })?;
         members.push((name.to_owned(), address));
     }
+    Ok(members)
+}
+
+pub(crate) fn refresh(host: &Host, candidate: Option<&str>, exclude: Option<&str>) -> Result<()> {
+    let members = member_addresses(host, candidate, exclude)?;
     let mount = host.vms.parent().expect("VM storage mount");
     let exports = crate::install::release::exports_file(host);
     publish_exports(host, mount, &exports, members, true, || Ok(()))
@@ -334,21 +389,7 @@ pub(crate) fn publish_exports(
             mount.display()
         )));
     }
-    let storage = platform::run(
-        Path::new("/usr/bin/getent"),
-        &["passwd", "storage"],
-        Duration::from_secs(5),
-    )?;
-    let entry = String::from_utf8_lossy(&storage.stdout);
-    let ids = entry.lines().next().and_then(|line| {
-        let fields: Vec<_> = line.split(':').collect();
-        (fields.len() == 7 && fields[0] == "storage" && storage.status.success())
-            .then(|| (fields[2].parse::<u32>().ok(), fields[3].parse::<u32>().ok()))
-    });
-    let Some((Some(uid), Some(gid))) = ids.filter(|ids| ids.0 != Some(0) && ids.1 != Some(0))
-    else {
-        return Err(Failure::failed("No user storage — run the SSD setup first"));
-    };
+    let (uid, gid) = storage_ids()?;
     storage_dir(&share, uid, gid)?;
     storage_dir(&share.join("exchange"), uid, gid)?;
     for (name, _) in &members {
@@ -394,32 +435,45 @@ pub(crate) fn publish_exports(
     for (name, address) in members {
         for folder in [&*name, "exchange"] {
             let path = share.join(folder);
-            contents.push_str(&format!("{}/{folder} {address}/32(rw,sync,no_subtree_check,all_squash,anonuid={uid},anongid={gid})\n", share.display()));
+            contents.push_str(&format!("{}/{folder} {address}/32(rw,sync,subtree_check,all_squash,anonuid={uid},anongid={gid})\n", share.display()));
             expected.insert((path, IpNet::from(IpAddr::V4(address))));
         }
     }
     contents.push_str(END);
     contents.push('\n');
     platform::write_atomic(exports, contents.as_bytes(), 0o644)?;
-    for verb in ["-ra"].into_iter().chain(verify.then_some("-s")) {
-        let output = platform::run(&host.exportfs, &[verb], Duration::from_secs(30))?;
-        if !output.status.success() {
-            return Err(Failure::failed(format!(
-                "exportfs {verb} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim_end()
-            )));
-        }
-        if verb == "-s"
-            && parse_export_rules(&String::from_utf8_lossy(&output.stdout), &share, true)
-                .map_err(Failure::failed)?
-                != expected
-        {
-            return Err(Failure::failed(
-                "Active VM storage exports do not match slot assignments",
-            ));
-        }
+    let output = platform::run(&host.exportfs, &["-ra"], Duration::from_secs(30))?;
+    if !output.status.success() {
+        return Err(Failure::failed(format!(
+            "exportfs -ra failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )));
+    }
+    if verify && active_exports(host, &share, (uid, gid))? != expected {
+        return Err(Failure::failed(
+            "Active VM storage exports do not match slot assignments",
+        ));
     }
     Ok(())
+}
+
+fn storage_ids() -> Result<(u32, u32)> {
+    let storage = platform::run(
+        Path::new("/usr/bin/getent"),
+        &["passwd", "storage"],
+        Duration::from_secs(5),
+    )?;
+    let entry = String::from_utf8_lossy(&storage.stdout);
+    let ids = entry.lines().next().and_then(|line| {
+        let fields: Vec<_> = line.split(':').collect();
+        (fields.len() == 7 && fields[0] == "storage" && storage.status.success())
+            .then(|| (fields[2].parse::<u32>().ok(), fields[3].parse::<u32>().ok()))
+    });
+    let Some((Some(uid), Some(gid))) = ids.filter(|ids| ids.0 != Some(0) && ids.1 != Some(0))
+    else {
+        return Err(Failure::failed("No user storage — run the SSD setup first"));
+    };
+    Ok((uid, gid))
 }
 
 pub(crate) fn storage_dir(path: &Path, uid: u32, gid: u32) -> Result<()> {
@@ -450,10 +504,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_private_rw_all_squash_exports_are_counted() {
+    fn checks_all_managed_clients_in_verbose_exportfs_output() {
         let share = Path::new("/srv/ssd/storage");
-        let text = "/srv/ssd/storage/sample 172.16.0.2(rw,all_squash) 172.16.0.6(ro,all_squash)";
-        assert_eq!(parse_exports(text, share).unwrap().len(), 1);
-        assert!(parse_exports("/srv/ssd *(rw)", share).is_err());
+        let ids = (1234, 2345);
+        let options =
+            "sync,wdelay,hide,anonuid=1234,anongid=2345,sec=sys,rw,root_squash,all_squash";
+        let text = format!(
+            "/srv/ssd/storage/sample\n\t\t172.16.0.2/32({options})\n/srv/ssd/storage/exchange\t172.16.0.2({options})\n/var/unrelated data \t<world>(rw,no_root_squash)\n"
+        );
+        assert_eq!(parse_exports(&text, share, ids).unwrap().len(), 2);
+        for (old, new, detail) in [
+            ("172.16.0.2/32", "<world>", "single IPv4 client"),
+            ("172.16.0.2/32", "172.16.0.0/24", "single IPv4 client"),
+            ("root_squash", "no_root_squash", "no_root_squash"),
+            ("rw", "ro", "missing rw"),
+            ("all_squash", "no_all_squash", "missing all_squash"),
+            ("sync", "async", "missing sync"),
+            ("hide", "no_subtree_check", "requires subtree_check"),
+            ("anonuid=1234", "anonuid=99", "anonuid=1234"),
+            ("anongid=2345", "anongid=2345,anongid=99", "anongid=2345"),
+        ] {
+            let bad = text.replacen(old, new, 1);
+            assert!(
+                parse_exports(&bad, share, ids)
+                    .unwrap_err()
+                    .contains(detail),
+                "{bad}"
+            );
+        }
+        let wildcard = format!("{text}/srv/ssd/storage/pending\t<world>(rw,no_root_squash)\n");
+        assert!(
+            parse_exports(&wildcard, share, ids)
+                .unwrap_err()
+                .contains("pending <world>")
+        );
+        let parent = format!("{text}/srv/ssd\t<world>(rw)\n");
+        assert!(
+            parse_exports(&parent, share, ids)
+                .unwrap_err()
+                .contains("parent export")
+        );
     }
 }

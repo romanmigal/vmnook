@@ -85,6 +85,11 @@ case "$*" in
         printf '%s\n' build >> /fixtures/build.log
         cp -a /fixtures/template "$3"
         test ! -f /fixtures/fail-build ;;
+    'host install-vmnook-entry --preserve-gateway-state --dry-run')
+        if [ -f /fixtures/pinned-gateway ]; then
+            printf '%s\n' 'Gateway overrides the managed Gateway ExecStart' >&2
+            exit 1
+        fi ;;
     'host install-vmnook-entry --preserve-gateway-state')
         test "$(cat /etc/vm-lifecycle.json)" = '{"vms":{}}'
         printf '# Managed by vmnook host install-vmnook-entry\n' > /etc/systemd/system/vm-lifecycle.service
@@ -228,6 +233,7 @@ printf '{"inputs":{"/usr/local/lib/vmnook/firecracker":{"sha256":"%s"}}}\n' "${f
 mkdir /fixtures/releases/v0.2.0
 sed 's/v0\.1\.0/v0.2.0/' /fixtures/install.sh > /fixtures/install-next.sh
 printf '# Changed Firecracker\n' >> /fixtures/bundle/firecracker
+printf '# Changed VMNook\n' >> /fixtures/bundle/vmnook
 tar -C /fixtures/bundle -cf "/fixtures/releases/v0.2.0/$bundle" LICENSE vmnook firecracker firecracker-notices \
     vmnook-alerts.json.example vmnook-model-proxy.json.example
 (
@@ -264,6 +270,13 @@ if grep -Eq '^(start|enable --now) harness-gateway@always\.service$|^(start|enab
     exit 1
 fi
 printf '{"phase":"stopped","snapshot":null}\n' > "$registry/registry.json"
+cp /usr/local/lib/vmnook/vmnook /fixtures/previous-vmnook
+touch /fixtures/pinned-gateway
+if run '' 'sh /fixtures/install-next.sh'; then exit 1; fi
+grep -Fq 'Gateway overrides the managed Gateway ExecStart' /fixtures/output
+cmp /usr/local/lib/vmnook/vmnook /fixtures/previous-vmnook
+test ! -e "$mount/template/$release_two"
+rm /fixtures/pinned-gateway
 touch /fixtures/fail-build
 if run '' 'sh /fixtures/install-next.sh'; then exit 1; fi
 grep -Fq 'Guest template build failed' /fixtures/output

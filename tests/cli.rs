@@ -42,6 +42,22 @@ fn public_help_parsing_and_non_root_contract() {
 }
 
 #[test]
+fn host_version_without_root() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vmnook"));
+    command.arg("--version");
+    if unsafe { libc::geteuid() } == 0 {
+        command.uid(65534).gid(65534);
+    }
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        output.stdout,
+        concat!("vmnook ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn internet_requires_one_mode_and_exact_dns_names() {
     let check = |args: &[&str], code, message: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vmnook"));

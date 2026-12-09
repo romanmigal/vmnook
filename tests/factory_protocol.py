@@ -144,7 +144,17 @@ fi
         "usr/bin/mountpoint": "exit 0",
         "usr/bin/findmnt": 'test "$1 $2" = "--mountpoint /srv/ssd" && test -f /tmp/ssd-mounted',
         "usr/bin/getent": """printf 'storage:x:2000:2000::/srv/ssd/storage:/usr/sbin/nologin\\n'""",
-        "usr/bin/systemctl": """if [ "$1" = daemon-reload ]; then
+        "usr/bin/systemctl": """start_fixture_watcher() {
+    if [ -f /tmp/fail-watcher-start ]; then
+        /bin/busybox rm -f /tmp/active-vm-lifecycle.service
+        /bin/busybox touch /tmp/failed-watcher
+        exit 1
+    fi
+    /bin/busybox mkdir -p /proc/10
+    /bin/busybox ln -sf /usr/local/bin/vmnook /proc/10/exe
+    /bin/busybox touch /tmp/active-vm-lifecycle.service
+}
+if [ "$1" = daemon-reload ]; then
     printf '%s\\n' "$1" >> /tmp/factory-actions
 elif [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
     for unit do :; done
@@ -169,6 +179,22 @@ elif [ "$1" = show ] && [ "$2" = --property=MainPID,ActiveState ]; then
     else
         printf 'MainPID=0\\nActiveState=inactive\\n'
     fi
+elif [ "$1" = show ] && [ "$2" = --property=ActiveState,MainPID,FragmentPath,ExecStart,Type ]; then
+    test "$3" = vm-lifecycle.service || exit 1
+    fragment=/etc/systemd/system/vm-lifecycle.service
+    printf 'FragmentPath=%s\\n' "$fragment"
+    /bin/busybox grep -E '^(Type|ExecStart)=' "$fragment"
+    if [ -f /tmp/active-vm-lifecycle.service ]; then
+        printf 'ActiveState=active\\nMainPID=10\\n'
+    elif [ -f /tmp/failed-watcher ]; then
+        printf 'ActiveState=failed\\nMainPID=0\\n'
+    else
+        printf 'ActiveState=inactive\\nMainPID=0\\n'
+    fi
+elif [ "$1" = show ] && [ "$2" = --property=FragmentPath,ExecStart ]; then
+    test "$3" = harness-gateway@detached.service || exit 1
+    printf 'FragmentPath=/etc/systemd/system/harness-gateway@.service\\n'
+    /bin/busybox cat /tmp/pinned-gateway-command
 elif [ "$1" = show ] && { [ "$2" = --property=ExecStart ] || [ "$2" = --property=ExecStop ]; }; then
     if [ "$3" = vm-lifecycle.service ] || [ "${3#vmnook-model-proxy}" != "$3" ] || [ "${3#backup-to-synology}" != "$3" ]; then
         /bin/busybox grep "^${2#--property=}=" "/etc/systemd/system/$3"
@@ -183,6 +209,7 @@ elif [ "$1" = show ] && { [ "$2" = --property=ExecStart ] || [ "$2" = --property
     fi
 elif [ "$1" = stop ]; then
     printf '%s\\n' "$*" >> /tmp/factory-actions
+    case "$2" in firecracker-*) printf 'stop\\n' >> /tmp/stop-order ;; esac
     case "$2" in
     harness-gateway@*)
         pid="/tmp/pid-$2"
@@ -195,13 +222,27 @@ elif [ "$1" = stop ]; then
     /bin/busybox rm -f "/tmp/active-$2"
     /bin/busybox rm -f /proc/9/stat
 elif [ "$1" = start ]; then
+    if [ "$2" = vm-lifecycle.service ]; then
+        printf '%s\\n' "$*" >> /tmp/factory-actions
+        start_fixture_watcher
+        exit
+    fi
     if [ "$2" = firecracker-proxy-guest.service ] && [ -f /tmp/fail-proxy-guest-start ]; then exit 1; fi
     /bin/busybox touch "/tmp/active-$2"
     /bin/busybox mkdir -p /proc/9
     printf '9 (firecracker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99\\n' > /proc/9/stat
 elif [ "$1" = restart ]; then
     printf '%s\\n' "$*" >> /tmp/factory-actions
+    if [ "$2" = vm-lifecycle.service ]; then start_fixture_watcher; fi
+elif [ "$1" = reset-failed ] && [ "$2" = vm-lifecycle.service ]; then
+    printf '%s\\n' "$*" >> /tmp/factory-actions
+    /bin/busybox rm -f /tmp/failed-watcher
 elif [ "$1" = is-active ]; then
+    if [ "$2" = vm-lifecycle.service ]; then
+        if [ -f /tmp/active-vm-lifecycle.service ]; then printf 'active\\n'; exit 0; fi
+        printf 'inactive\\n'
+        exit 3
+    fi
     if [ "$2" = --quiet ] && [ "$3" = rsyslog ]; then exit 0; fi
     if [ "$2" = --quiet ]; then test -f "/tmp/pid-$3"; exit $?; fi
     if [ "${2#vmnook-model-proxy}" != "$2" ]; then printf 'active\n'; exit 0; fi
@@ -218,6 +259,9 @@ elif [ "$1" = is-enabled ]; then
 elif [ "$1" = enable ]; then
     printf '%s\\n' "$*" >> /tmp/factory-actions
     case "$2 $3" in
+    '--now vm-lifecycle.service')
+        test ! -f /tmp/watcher-died-after-enable || exit 0
+        test -f /tmp/active-vm-lifecycle.service || start_fixture_watcher ;;
     '--now harness-gateway@'*)
         test ! -f /tmp/fail-gateway-enable || exit 1
         [ -f "/tmp/pid-$3" ] && exit 0
@@ -247,9 +291,21 @@ test ! -f /tmp/fail-rsyslog-full-config""",
 esac""",
         "usr/bin/ssh": """for operation do :; done
 case "$operation" in
-probe) if test -f /tmp/unknown-probe; then exit 2; fi
+probe) printf 'probe\\n' >> /tmp/stop-order
+       if test -f /tmp/unknown-probe; then exit 2; fi
        printf '{"result":"idle","sessions":0}\\n' ;;
-flush) exit 0 ;;
+idle-guard) if test -f /tmp/guard-busy; then exit 1; fi
+            printf 'guard\\n' >> /tmp/stop-order
+            printf 'ready\\n'
+            /bin/busybox cat >/dev/null ;;
+flush) printf 'flush\\n' >> /tmp/stop-order
+       if test -f /tmp/slow-flush; then exec /bin/busybox sleep 90; fi
+       while test -f /tmp/block-flush; do /bin/busybox sleep 0.02; done
+       if test -f /tmp/fail-flush; then exit 64; fi
+       if test -f /tmp/flush-destination; then
+           printf 'flushed-guest-write' | /bin/busybox dd conv=notrunc bs=1 seek=512 \\
+               of="$(/bin/busybox cat /tmp/flush-destination)" 2>/dev/null || exit 1
+       fi ;;
 web-cookie) printf 'guest-fixture=trusted\n' ;;
 web-tunnel) exec /bin/busybox nc 127.0.0.1 "$(/bin/busybox cat /tmp/gateway-upstream-port)" ;;
 rpc|web-rpc|web-terminal-rpc) if [ "$operation" = web-terminal-rpc ] && test -f /tmp/legacy-web-helper; then exit 64; fi
@@ -283,7 +339,7 @@ esac""",
         "usr/sbin/tune2fs": """printf '%s\\n' "$*" >> /tmp/factory-actions""",
         "usr/sbin/exportfs": """case "$1" in
 -ra) test ! -f /tmp/fail-exports ;;
--s) /bin/busybox awk '!/^#/ && NF' /etc/exports ;;
+-v) /bin/busybox awk '!/^#/ && NF { print $1; print "\\t\\t" $2 }' /etc/exports ;;
 *) exit 7 ;;
 esac""",
         "usr/sbin/iptables": """printf 'iptables %s\\n' "$*" >> /tmp/factory-actions
@@ -516,12 +572,54 @@ esac""",
     result = run("host", "install-vmnook-entry", "--dry-run")
     assert result.returncode == 0 and "disable firecracker-detached.service" in result.stdout, result
     assert not watcher.exists() and boot_enabled.exists()
+    dead_watcher = root / "tmp/watcher-died-after-enable"
+    dead_watcher.touch()
+    result = run("host", "install-vmnook-entry")
+    assert result.returncode == 1 and "is-active vm-lifecycle.service failed: inactive" in result.stderr, result
+    dead_watcher.unlink()
     result = run("host", "install-vmnook-entry")
     assert result.returncode == 0 and watcher.is_file() and not boot_enabled.exists(), result
     inode = watcher.stat().st_ino
     assert "ExecStart=/usr/local/bin/vmnook host vm-lifecycle --config /etc/vm-lifecycle.json watch" in watcher.read_text()
     result = run("host", "install-vmnook-entry")
     assert result.returncode == 0 and watcher.stat().st_ino == inode and "Install " not in result.stdout, result
+
+    update = ("host", "install-vmnook-entry", "--preserve-gateway-state")
+    pinned_gateway = put(root, "etc/harness-gateway/detached.json", b"{}", 0o600)
+    pinned_command = put(root, "tmp/pinned-gateway-command", b"ExecStart=/staged/vmnook host harness-gateway detached\n")
+    actions_before = (root / "tmp/factory-actions").read_bytes()
+    result = run(*update)
+    assert result.returncode == 1 and "harness-gateway@detached.service overrides" in result.stderr, result
+    assert (root / "tmp/factory-actions").read_bytes() == actions_before
+    pinned_gateway.unlink()
+    pinned_command.unlink()
+
+    watcher_exe = root / "proc/10/exe"
+    retry = root / "etc/vmnook/package/units/vm-lifecycle.service.refresh"
+    boot_enabled.touch()
+    watcher_exe.unlink()
+    watcher_exe.write_bytes(b"previous executable")
+    result = run(*update)
+    assert result.returncode == 0 and "restart vm-lifecycle.service" in result.stdout, result
+    assert "disable firecracker-detached.service" in result.stdout and not boot_enabled.exists(), result
+    assert watcher_exe.readlink() == Path("/usr/local/bin/vmnook") and not retry.exists()
+    result = run(*update)
+    assert result.returncode == 0 and "restart vm-lifecycle.service" not in result.stdout, result
+
+    watcher_exe.unlink()
+    watcher_exe.write_bytes(b"previous executable")
+    failed_watcher = root / "tmp/fail-watcher-start"
+    failed_watcher.touch()
+    result = run(*update)
+    assert result.returncode == 1 and "restart vm-lifecycle.service failed" in result.stderr, result
+    assert retry.is_file()
+    failed_watcher.unlink()
+    result = run(*update)
+    assert result.returncode == 0 and "reset-failed vm-lifecycle.service" in result.stdout, result
+    assert "systemctl start vm-lifecycle.service" in result.stdout and not retry.exists(), result
+    assert watcher_exe.readlink() == Path("/usr/local/bin/vmnook")
+    retry.parent.rmdir()
+    retry.parent.parent.rmdir()
     if "VMNOOK_TEST_UNITS" in os.environ:
         target = Path(os.environ["VMNOOK_TEST_UNITS"])
         shutil.copytree(root / "etc/systemd/system", target, dirs_exist_ok=True)
@@ -706,6 +804,8 @@ esac""",
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             ops.append(("PUT", self.path, data))
             if self.path == "/snapshot/create":
+                with (root / "tmp/stop-order").open("a") as log:
+                    log.write("snapshot\n")
                 assert data["snapshot_type"] == "Full" and data["sync_snapshot_files"] is True
                 with (root / data["mem_file_path"].lstrip("/")).open("wb") as file:
                     file.truncate(1024 << 20)
@@ -835,20 +935,41 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert ops[0][2]["resume_vm"] is False and ops[1][2]["state"] == "Resumed", ops
             assert json.loads(registry.read_text())["snapshot"] is None
 
+            fc_config = assigned_vm / "firecracker.json"
+            original = fc_config.read_bytes()
+            oversized = json.loads(original)
+            oversized["machine-config"]["mem_size_mib"] = 1 << 43
+            try:
+                fc_config.write_text(json.dumps(oversized))
+                result = run("suspend", assigned)
+                assert result.returncode == 1 and "insufficient space for memory snapshot" in result.stderr, result
+                assert json.loads(registry.read_text())["phase"] == "running"
+                assert len(ops) == 2, ops
+            finally:
+                fc_config.write_bytes(original)
+
             result = run("suspend", assigned)
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: suspended\n"), result
             assert [(verb, path) for verb, path, _ in ops[-2:]] == [("PATCH", "/vm"), ("PUT", "/snapshot/create")], ops
             suspended = json.loads(registry.read_text())
             assert suspended["phase"] == "suspended" and suspended["process"] is None, suspended
-            assert (registry.parent / suspended["snapshot"] / "manifest.json").is_file()
+            retained = registry.parent / suspended["snapshot"]
+            assert (retained / "manifest.json").is_file()
+            assert suspended["retention"] == [retained.name], suspended
             power[0] = "Not started"
             assert run("start", assigned).returncode == 0
+            before_preview = registry.read_bytes()
+            preview = run("policy", "prune-snapshots", assigned, "--dry-run")
+            assert preview.returncode == 0 and "0 eligible for pruning" in preview.stdout, preview
+            assert retained.is_dir() and registry.read_bytes() == before_preview
             refused = run("force-suspend", "--below-priority", "0")
             assert refused.returncode == 3 and "no running VM below priority 0" in refused.stderr, refused
             result = run("force-suspend", "--below-priority", "100")
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: suspended (forced below priority 100)\n"), result
             state = json.loads(registry.read_text())
             assert state["phase"] == "suspended"
+            assert not retained.exists() and generation.is_dir()
+            assert state["retention"] == [state["snapshot"]] and state["pruning"] == [], state
             refused = run("stop", assigned, "--abandon-snapshot", input="y\n")
             assert refused.returncode == 3 and "Snapshot retirement cancelled" in refused.stderr, refused
             master, slave = pty.openpty()
@@ -866,6 +987,121 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             result = run("stop", assigned)
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: stopped\n"), result
             assert json.loads(registry.read_text())["phase"] == "stopped"
+
+            tick = ("host", "vm-lifecycle", "tick", assigned)
+            trace = root / "tmp/stop-order"
+            block_flush = root / "tmp/block-flush"
+            fail_flush = root / "tmp/fail-flush"
+            assigned_config_data = json.loads(config.read_text())
+
+            def expired_idle():
+                trace.write_text("")
+                current = json.loads(registry.read_text())
+                registry.write_text(json.dumps(dict(current, idle_since=-1000)))
+
+            def wait_for(predicate):
+                deadline = time.monotonic() + 5
+                while not predicate():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+
+            assert run("start", assigned).returncode == 0
+            assigned_config_data["vms"][assigned]["idle_mode"] = "poweroff"
+            config.write_text(json.dumps(assigned_config_data))
+            assigned_owner_keys = put(assigned_vm, ".lifecycle/ssh-admin.keys", owner_key.read_bytes(), 0o600)
+            busy_guard = root / "tmp/guard-busy"
+            expired_idle()
+            busy_guard.touch()
+            previous_ops = list(ops)
+            result = run(*tick)
+            busy_guard.unlink()
+            assert result.returncode == 1 and "owner SSH is active" in result.stderr, result
+            assert trace.read_text().splitlines() == ["probe"] and ops == previous_ops
+            assert json.loads(registry.read_text())["phase"] == "running"
+            assigned_owner_keys.write_bytes(b"")
+
+            expired_idle()
+            fail_flush.touch()
+            result = run(*tick)
+            fail_flush.unlink()
+            assert result.returncode == 1 and "upgrade the managed guest helper" in result.stderr, result
+            assert trace.read_text().splitlines() == ["probe", "flush"]
+            assert json.loads(registry.read_text())["phase"] == "running"
+
+            if os.environ.get("VMNOOK_TEST_FLUSH_TIMEOUT"):
+                expired_idle()
+                slow_flush = root / "tmp/slow-flush"
+                slow_flush.touch()
+                result = subprocess.run([*public, *tick], capture_output=True, text=True, timeout=65)
+                slow_flush.unlink()
+                assert result.returncode == 1 and "timed out after 55 seconds" in result.stderr, result
+                assert trace.read_text().splitlines() == ["probe", "flush"]
+                assert json.loads(registry.read_text())["phase"] == "running"
+
+            expired_idle()
+            block_flush.touch()
+            with subprocess.Popen([*public, *tick], stderr=subprocess.PIPE, text=True) as auto:
+                try:
+                    wait_for(lambda: "flush\n" in trace.read_text())
+                    request = []
+                    work = threading.Thread(target=lambda: request.append(rpc("session/list")))
+                    work.start()
+                    wait_for(lambda: bool(json.loads((registry.parent / "waiting.json").read_text())))
+                finally:
+                    block_flush.unlink()
+                _, error = auto.communicate(timeout=10)
+                work.join(timeout=10)
+            assert request[0].returncode == 0, request
+            assert auto.returncode == 1 and "work queued during the flush" in error, error
+            assert trace.read_text().splitlines() == ["probe", "flush"]
+
+            process_stat = root / "proc/9/stat"
+            original_stat = process_stat.read_text()
+            for path, replacement, message in [
+                (activity, str(json.loads(activity.read_text()) + 1), "work queued during the flush"),
+                (process_stat, original_stat.replace("99\n", "100\n"), "Firecracker changed during the flush"),
+            ]:
+                expired_idle()
+                block_flush.touch()
+                with subprocess.Popen([*public, *tick], stderr=subprocess.PIPE, text=True) as auto:
+                    try:
+                        wait_for(lambda: "flush\n" in trace.read_text())
+                        path.write_text(replacement)
+                    finally:
+                        block_flush.unlink()
+                    _, error = auto.communicate(timeout=10)
+                assert auto.returncode != 0 and message in error, error
+                assert trace.read_text().splitlines() == ["probe", "flush"]
+                assert json.loads(registry.read_text())["phase"] == "running"
+            process_stat.write_text(original_stat)
+
+            expired_idle()
+            assert run(*tick).returncode == 0
+            assert trace.read_text().splitlines() == ["probe", "flush", "stop"]
+            assert json.loads(registry.read_text())["phase"] == "stopped"
+
+            assert run("start", assigned).returncode == 0
+            assigned_config_data["vms"][assigned]["idle_mode"] = "suspend"
+            config.write_text(json.dumps(assigned_config_data))
+            expired_idle()
+            assigned_owner_keys.write_bytes(owner_key.read_bytes())
+            flush_disk = put(root, "tmp/flush-destination",
+                             ("/" + str((assigned_vm / "rootfs.ext4").relative_to(root))).encode())
+            result = run(*tick)
+            flush_disk.unlink()
+            assigned_owner_keys.write_bytes(b"")
+            assert result.returncode == 0 and trace.read_text().splitlines() == ["probe", "guard", "flush", "snapshot", "stop"], result
+            assert json.loads(registry.read_text())["phase"] == "suspended"
+            result = run("host", "vm-disk-backup", "snapshot", assigned, "/tmp/auto-backup")
+            assert result.returncode == 0, result
+            saved = root / result.stdout.strip().lstrip("/")
+            manifest = json.loads((saved / "manifest.json").read_text())
+            data = (saved / "chunks" / manifest["chunks"][0]).read_bytes()
+            assert data[512:].startswith(b"flushed-guest-write")
+            assert not any(path.name in ("memory", "state") for path in saved.rglob("*"))
+            power[0] = "Not started"
+            assert run("start", assigned).returncode == 0
+            assert run("stop", assigned).returncode == 0
 
             check_gateway(root, public, assigned, password)
             delivery_log = root / "tmp/rpc-deliveries"

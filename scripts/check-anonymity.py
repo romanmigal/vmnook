@@ -44,10 +44,12 @@ RESERVED_TLDS = ("test", "invalid", "localhost", "example")
 UNIT_SUFFIXES = ("service", "socket", "target", "device", "mount", "automount",
                  "swap", "path", "timer", "slice", "scope")
 
+GATEWAY_LIMIT_MESSAGE = "\u0414\u043e\u0441\u0442\u0438\u0433\u043d\u0443\u0442 \u043b\u0438\u043c\u0438\u0442 \u0440\u0430\u0431\u043e\u0442\u0430\u044e\u0449\u0438\u0445 VM. \u041e\u0441\u0442\u0430\u043d\u043e\u0432\u0438 \u0438\u043b\u0438 \u0443\u0441\u044b\u043f\u0438 \u043e\u0434\u043d\u0443 \u0438 \u043f\u043e\u0432\u0442\u043e\u0440\u0438."
+
 # Localized strings carried over from the Gateway and one policy digest input.
 PUBLIC_TEXT = {
     "src/gateway/server.rs": (
-        "\u041b\u0438\u043c\u0438\u0442 VM: \u0434\u0432\u0430 \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f \u0443\u0436\u0435 \u0437\u0430\u043f\u0443\u0449\u0435\u043d\u044b. \u041e\u0441\u0442\u0430\u043d\u043e\u0432\u0438 \u0438\u043b\u0438 \u0443\u0441\u044b\u043f\u0438 \u043e\u0434\u043d\u043e \u0438 \u043f\u043e\u0432\u0442\u043e\u0440\u0438.",
+        GATEWAY_LIMIT_MESSAGE,
         "VM \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442, \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0430\u044e\u0441\u044c",
         "\u0432\u0441\u0451 \u0435\u0449\u0451 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0430\u0435\u0442\u0441\u044f",
         "VM \u043f\u0440\u043e\u0441\u044b\u043f\u0430\u0435\u0442\u0441\u044f, \u043e\u0431\u044b\u0447\u043d\u043e 10–20 \u0441\u0435\u043a\u0443\u043d\u0434",
@@ -57,6 +59,7 @@ PUBLIC_TEXT = {
         " \u0441</p>",
     ),
     "src/policy.rs": ("\u0416😀",),
+    "tests/gateway_protocol.py": (GATEWAY_LIMIT_MESSAGE,),
 }
 FIXTURE_USERS = {"capture-source", "fixture", "person", "sample"}
 

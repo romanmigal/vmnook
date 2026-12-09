@@ -123,25 +123,35 @@ pub(crate) fn check_units(
         (format!("firecracker-{name}.service"), "launch"),
         (format!("firecracker-network-{name}.service"), "network"),
     ] {
-        let output = platform::run(
-            &host.systemctl,
-            &["show", "--property=ExecStart", &unit],
-            Duration::from_secs(5),
-        )
-        .map_err(|_| HOST_ERROR)?;
-        if !output.status.success() {
-            return Err(HOST_ERROR);
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let native = format!("/usr/local/bin/vmnook host vm-lifecycle {entry} {name}");
-        let legacy = format!("/usr/bin/python3 /usr/local/libexec/vm-lifecycle.py {entry} {name}");
-        if !(matches_exec_start(&text, &native)
-            || !native_only && matches_exec_start(&text, &legacy))
-        {
-            return Err("unit_changed");
-        }
+        check_unit(host, name, &unit, entry, native_only)?;
     }
     Ok(())
+}
+
+pub(crate) fn check_unit(
+    host: &Host,
+    name: &str,
+    unit: &str,
+    entry: &str,
+    native_only: bool,
+) -> std::result::Result<(), &'static str> {
+    let output = platform::run(
+        &host.systemctl,
+        &["show", "--property=ExecStart", unit],
+        Duration::from_secs(5),
+    )
+    .map_err(|_| HOST_ERROR)?;
+    if !output.status.success() {
+        return Err(HOST_ERROR);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let native = format!("/usr/local/bin/vmnook host vm-lifecycle {entry} {name}");
+    let legacy = format!("/usr/bin/python3 /usr/local/libexec/vm-lifecycle.py {entry} {name}");
+    if matches_exec_start(&text, &native) || !native_only && matches_exec_start(&text, &legacy) {
+        Ok(())
+    } else {
+        Err("unit_changed")
+    }
 }
 
 pub(crate) fn matches_exec_start(text: &str, expected: &str) -> bool {

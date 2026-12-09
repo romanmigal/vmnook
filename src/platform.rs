@@ -3,10 +3,10 @@ use serde_json::Value;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
@@ -20,6 +20,23 @@ pub async fn shutdown_signal() -> io::Result<()> {
     tokio::select! {
         _ = interrupt.recv() => (),
         _ = terminate.recv() => (),
+    }
+    Ok(())
+}
+
+pub fn service_ready() -> io::Result<()> {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let address = match path.as_bytes().strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name)?,
+            None => SocketAddr::from_pathname(path)?,
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
     }
     Ok(())
 }
@@ -66,18 +83,23 @@ impl Default for Host {
             journalctl: "/usr/bin/journalctl".into(),
             gateway: "/etc/harness-gateway".into(),
             debugfs: "/usr/sbin/debugfs".into(),
-            firecracker: if Path::new("/usr/local/bin/firecracker-gicv2-test").is_file() {
-                "/usr/local/bin/firecracker-gicv2-test".into()
-            } else if Path::new(RELEASE_FIRECRACKER).is_file() {
-                RELEASE_FIRECRACKER.into()
-            } else {
-                "/usr/local/bin/firecracker-gicv2-test".into()
-            },
+            firecracker: select_firecracker(
+                Path::new("/usr/local/bin/firecracker-gicv2-test"),
+                Path::new(RELEASE_FIRECRACKER),
+            ),
             ssh_keygen: "/usr/bin/ssh-keygen".into(),
             mountpoint: "/usr/bin/mountpoint".into(),
             ss: "/usr/bin/ss".into(),
             exportfs: "/usr/sbin/exportfs".into(),
         }
+    }
+}
+
+pub(crate) fn select_firecracker(legacy: &Path, release: &Path) -> PathBuf {
+    if !legacy.is_file() && release.is_file() {
+        release.into()
+    } else {
+        legacy.into()
     }
 }
 
@@ -122,6 +144,15 @@ impl Host {
             .and_then(|pid| self.identity(pid))
             .is_some_and(|candidate| candidate == *identity)
     }
+}
+
+pub fn available_space(directory: &File) -> io::Result<u128> {
+    let mut space = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(directory.as_raw_fd(), space.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let space = unsafe { space.assume_init() };
+    Ok(u128::from(space.f_bavail) * u128::from(space.f_frsize))
 }
 
 pub fn read_json(path: &Path) -> Result<Value> {
@@ -406,23 +437,76 @@ pub fn create_private_json(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
+pub fn open_dir(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+pub fn open_relative(root: &File, path: &Path, directory: bool) -> io::Result<File> {
+    let mut current = root.try_clone()?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a relative path",
+            ));
+        };
+        let name = CString::new(name.as_bytes())?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if parts.peek().is_some() || directory {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        current = unsafe { File::from_raw_fd(fd) };
+    }
+    if !directory && !current.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(current)
+}
+
 pub fn rename_new(staging: &Path, destination: &Path) -> io::Result<()> {
+    rename_new_at(libc::AT_FDCWD, staging, libc::AT_FDCWD, destination)
+}
+
+pub fn rename_new_at(
+    source_parent: RawFd,
+    staging: &Path,
+    target_parent: RawFd,
+    destination: &Path,
+) -> io::Result<()> {
     let staging = CString::new(staging.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
     #[cfg(target_os = "linux")]
     let status = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            source_parent,
             staging.as_ptr(),
-            libc::AT_FDCWD,
+            target_parent,
             destination.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
     #[cfg(target_os = "macos")]
-    let status =
-        unsafe { libc::renamex_np(staging.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    let status = unsafe {
+        libc::renameatx_np(
+            source_parent,
+            staging.as_ptr(),
+            target_parent,
+            destination.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
     if status < 0 {
         return Err(io::Error::last_os_error());
     }

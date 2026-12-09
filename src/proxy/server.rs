@@ -22,10 +22,18 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_LIMIT: usize = 4 * 1024 * 1024;
 const SSE_LIMIT: usize = 1024 * 1024;
+// Two requests per VM let a guest stream and issue a second request. The
+// usual two-VM host gets four slots, or at most 128 MiB of raw request bodies.
+const GUEST_SLOTS: usize = 2;
+const REQUEST_SLOTS: usize = 4;
+const WAITING_SLOTS: usize = 4;
+const ADMISSION_WAIT: Duration = Duration::from_secs(1);
+const BODY_DEADLINE: Duration = Duration::from_secs(15);
 
 struct Route {
     name: String,
@@ -53,6 +61,58 @@ struct Proxy {
     budget: Option<Budget>,
     log: File,
     client: reqwest::Client,
+    admission: Admission,
+}
+
+struct Admission {
+    requests: Arc<Semaphore>,
+    waiting: Semaphore,
+    guests: std::sync::Mutex<BTreeMap<IpAddr, std::sync::Weak<Semaphore>>>,
+    body_deadline: Duration,
+}
+
+impl Admission {
+    fn new(body_deadline: Duration) -> Self {
+        Self {
+            requests: Arc::new(Semaphore::new(REQUEST_SLOTS)),
+            waiting: Semaphore::new(WAITING_SLOTS),
+            guests: Default::default(),
+            body_deadline,
+        }
+    }
+
+    async fn acquire(
+        &self,
+        address: IpAddr,
+    ) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let guest = {
+            let mut guests = self.guests.lock().unwrap();
+            guests.retain(|_, slots| slots.strong_count() > 0);
+            guests
+                .get(&address)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let slots = Arc::new(Semaphore::new(GUEST_SLOTS));
+                    guests.insert(address, Arc::downgrade(&slots));
+                    slots
+                })
+        };
+        if let Ok(permit) = guest.clone().try_acquire_owned()
+            && let Ok(shared) = self.requests.clone().try_acquire_owned()
+        {
+            return Some((permit, shared));
+        }
+        let _waiting = self.waiting.try_acquire().ok()?;
+        // A guest waiting for its own slot must never hold a shared slot.
+        tokio::time::timeout(ADMISSION_WAIT, async {
+            let guest = guest.acquire_owned().await.ok()?;
+            let shared = self.requests.clone().acquire_owned().await.ok()?;
+            Some((guest, shared))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String> {
@@ -172,6 +232,7 @@ pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String>
         budget,
         log: budget::append(log_path).map_err(|_| "cannot open model proxy log")?,
         client,
+        admission: Admission::new(BODY_DEADLINE),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -188,19 +249,38 @@ pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String>
     let router = Router::new().fallback(handle).with_state(app);
     let serve = router.into_make_service_with_connect_info::<SocketAddr>();
     runtime.block_on(async {
-        if let Some((certificate, key)) = tls_paths(&config["tls"])? {
+        let shutdown = axum_server::Handle::new();
+        let tls = if let Some((certificate, key)) = tls_paths(&config["tls"])? {
             let open = |path| File::open(path).map_err(|_| "cannot open TLS cert/key");
             let tls = crate::gateway::tls(open(certificate)?, open(key)?)
                 .map_err(|error: Failure| error.message)?;
-            let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
-            tokio::select! {
-                result = axum_server::from_tcp_rustls(listener, tls).serve(serve) => result,
-                signal = crate::platform::shutdown_signal() => signal,
-            }
+            Some(axum_server::tls_rustls::RustlsConfig::from_config(
+                Arc::new(tls),
+            ))
         } else {
-            tokio::select! {
-                result = axum_server::from_tcp(listener).serve(serve) => result,
-                signal = crate::platform::shutdown_signal() => signal,
+            None
+        };
+        let server = async {
+            if let Some(tls) = tls {
+                axum_server::from_tcp_rustls(listener, tls)
+                    .handle(shutdown.clone())
+                    .serve(serve)
+                    .await
+            } else {
+                axum_server::from_tcp(listener)
+                    .handle(shutdown.clone())
+                    .serve(serve)
+                    .await
+            }
+        };
+        tokio::pin!(server);
+        crate::platform::service_ready().map_err(|error| error.to_string())?;
+        tokio::select! {
+            result = &mut server => result,
+            signal = crate::platform::shutdown_signal() => {
+                signal.map_err(|error| error.to_string())?;
+                shutdown.graceful_shutdown(Some(Duration::from_secs(60)));
+                server.await
             }
         }
         .map_err(|error| format!("model proxy listener stopped: {error}"))?;
@@ -278,10 +358,25 @@ async fn handle(
     }
     let id = crate::identity::hex(&random);
     let started = Instant::now();
-    let (parts, body) = request.into_parts();
-    let Ok(mut body) = to_bytes(body, BODY_LIMIT).await else {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "request is too large\n").into_response();
+    let Some(permits) = app.admission.acquire(guest.address).await else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &id,
+            (
+                [(header::RETRY_AFTER, "1")],
+                "model proxy is busy; retry shortly\n",
+            ),
+        );
     };
+    let (parts, body) = request.into_parts();
+    let mut body =
+        match tokio::time::timeout(app.admission.body_deadline, to_bytes(body, BODY_LIMIT)).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) => {
+                return reply(StatusCode::PAYLOAD_TOO_LARGE, &id, "request is too large\n");
+            }
+            Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, &id, "request body timed out\n"),
+        };
     let mut payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if matches!(
         payload["model"].as_str(),
@@ -335,21 +430,28 @@ async fn handle(
             return reply(status, &id, axum::Json(response));
         }
         accounting.record["policy"] = json!("allow");
-        // Send the same JSON that was checked by the policy.
+    }
+    if app.models.is_some() || route.managed_default_model.is_some() || app.budget.is_some() {
+        // The upstream must see the same fields that the policy and budget checked.
         let Ok(checked_payload) = serde_json::to_vec(&payload) else {
             return (StatusCode::BAD_REQUEST, "invalid request payload\n").into_response();
         };
         body = checked_payload.into();
     }
     if let Some(budget) = &app.budget {
-        match budget.reserve(
-            &guest.name,
-            model,
-            &payload,
-            body.len(),
-            &id,
-            Timestamp::now(),
-        ) {
+        let reservation = budget
+            .output_cap(parts.uri.path(), &payload)
+            .and_then(|output| {
+                budget.reserve(
+                    &guest.name,
+                    model,
+                    output,
+                    body.len(),
+                    &id,
+                    Timestamp::now(),
+                )
+            });
+        match reservation {
             Ok(reservation) => accounting.reservation = Some(reservation),
             Err(budget::Denial(status, message)) => {
                 accounting.record["error"] = json!("budget");
@@ -372,10 +474,18 @@ async fn handle(
     for (name, value) in route.headers.iter().chain(guest.headers.iter()) {
         headers.insert(name, value.clone());
     }
+    if app.budget.is_some() {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.remove(header::CONTENT_ENCODING);
+    }
     let mut send = app
         .client
         .request(route.method.clone(), &route.upstream)
         .headers(headers);
+    drop(payload);
     if route.method == Method::POST {
         send = send.body(body);
     }
@@ -427,6 +537,7 @@ async fn handle(
         accounting,
         usage: Usage::new(streaming),
         failed: false,
+        _permits: permits,
     };
     let stream = stream::unfold(state, |mut state| async move {
         if state.failed {
@@ -467,6 +578,7 @@ struct ResponseStream {
     accounting: Accounting,
     usage: Usage,
     failed: bool,
+    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
 struct Accounting {
@@ -575,6 +687,118 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bounds_request_bodies_and_holds_slots_through_response_streams() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+        let server = Router::new().route(
+            "/",
+            axum::routing::post(|| async {
+                let response = stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    Ok::<_, io::Error>(Bytes::from_static(b"data: [DONE]\n\n"))
+                });
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(response),
+                )
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(upstream, server).await.unwrap() });
+        let app = Arc::new(Proxy {
+            routes: BTreeMap::from([(
+                "/chat".into(),
+                Route {
+                    name: "test".into(),
+                    method: Method::POST,
+                    upstream: upstream_url,
+                    managed_default_model: None,
+                    bearer: true,
+                    headers: HeaderMap::new(),
+                    forward: Vec::new(),
+                },
+            )]),
+            guests: ["demo", "other"]
+                .into_iter()
+                .zip(["127.0.0.2", "127.0.0.3"])
+                .map(|(name, address)| Guest {
+                    name: name.into(),
+                    token: sha256(name.as_bytes()),
+                    address: address.parse().unwrap(),
+                    headers: HeaderMap::new(),
+                })
+                .collect(),
+            managed_vms: None,
+            models: None,
+            budget: None,
+            log: tempfile::tempfile().unwrap(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            admission: Admission::new(Duration::from_millis(250)),
+        });
+        let request = |guest, body| {
+            let index = if guest == "demo" { 2 } else { 3 };
+            let remote = ConnectInfo(SocketAddr::from(([127, 0, 0, index], 40000)));
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/chat")
+                .header(header::AUTHORIZATION, format!("Bearer {guest}"))
+                .body(body)
+                .unwrap();
+            handle(State(app.clone()), remote, request)
+        };
+        let polls = Arc::new(AtomicUsize::new(0));
+        let slow = || {
+            let polls = polls.clone();
+            Body::from_stream(stream::poll_fn(move |_| {
+                polls.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::<Option<Result<Bytes, io::Error>>>::Pending
+            }))
+        };
+        let first = tokio::spawn(request("demo", slow()));
+        let second = tokio::spawn(request("demo", slow()));
+        tokio::time::timeout(Duration::from_millis(150), async {
+            while polls.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.admission.requests.available_permits(), 2);
+
+        let other = request("other", Body::from("{}")).await;
+        assert_eq!(other.status(), StatusCode::OK);
+        assert_eq!(app.admission.requests.available_permits(), 1);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(second.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(app.admission.requests.available_permits(), 3);
+        assert_eq!(
+            to_bytes(other.into_body(), SSE_LIMIT).await.unwrap(),
+            "data: [DONE]\n\n"
+        );
+        assert_eq!(app.admission.requests.available_permits(), 4);
+
+        let first = request("demo", Body::from("{}")).await;
+        let second = request("demo", Body::from("{}")).await;
+        let busy = request("demo", slow()).await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+        drop(first);
+        drop(second);
+        assert_eq!(app.admission.requests.available_permits(), 4);
+        let large = Body::from(vec![b'x'; BODY_LIMIT + 1]);
+        assert_eq!(
+            request("demo", large).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(app.admission.requests.available_permits(), 4);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn managed_guest_reaches_the_default_model() {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -620,6 +844,7 @@ mod tests {
             budget: None,
             log: tempfile::tempfile().unwrap(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            admission: Admission::new(BODY_DEADLINE),
         });
         let request = |model| {
             Request::builder()

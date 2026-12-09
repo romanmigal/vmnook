@@ -132,6 +132,7 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
             headers(&vm["headers"], &format!("vm {name} headers"))?;
         }
     }
+    let budget = parse_budget(&data["budget"], log)?;
     let routes = object(&data["routes"]).ok_or("routes must be a non-empty object")?;
     let mut paths = HashSet::new();
     for (name, route) in routes {
@@ -162,6 +163,15 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
             }),
             format!("route {name} method must be POST or GET"),
         )?;
+        if budget.is_some() {
+            require(
+                method.is_some_and(|method| method.eq_ignore_ascii_case("POST"))
+                    && (path.ends_with("/chat/completions") || path.ends_with("/messages")),
+                format!(
+                    "route {name} must be a Chat Completions or Messages POST when budget is configured"
+                ),
+            )?;
+        }
         require(
             matches!(route["auth"].as_str(), Some("bearer" | "x-api-key")),
             format!("route {name} auth must be bearer or x-api-key"),
@@ -206,7 +216,6 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
         tls.is_some() || host.parse::<IpAddr>().is_ok_and(|host| host.is_loopback()),
         "tls is required when listen is not a loopback address",
     )?;
-    let budget = parse_budget(&data["budget"], log)?;
     if !data["models"].is_null() {
         let models = &data["models"];
         require(models.is_object(), "models must be an object")?;
