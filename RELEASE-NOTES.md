@@ -1,12 +1,16 @@
 # VMNook release notes
 
-## v0.2.2
+## v0.2.2 · 2026-12-09
 
 - Improved VM shutdown and snapshot recovery checks. Completed inactive snapshots created under the retention policy can be pruned while active and recovery snapshots are kept. Use `vmnook policy prune-snapshots NAME --dry-run` to preview disk usage and eligibility.
 - Improved update preflight and backup verification, added stricter NFS health checks, and made interrupted Harness session archives and restores retryable.
 - Bounded concurrent model proxy requests and upload sizes. When a monthly budget is configured, clients must send an explicit output-token limit for each request.
 - The release installer refreshes active managed services during upgrades, preserving their startup settings. Reconcile any per-instance Gateway `ExecStart` override before upgrading. Existing guests can keep running when Firecracker stays the same.
 - Added `vmnook --version` for the host CLI and corrected the Gateway message when the configured running-VM limit is reached.
+
+CI verified the static VMNook binary, factory protocol, and native guest template builds on ARM64 and x86_64. The ARM64 binaries passed two suspend/resume cycles and snapshot-retention checks in an isolated KVM guest on Raspberry Pi 4 (Debian 13, Linux 6.18.64, Firecracker v1.18.0). Full installation and browser acceptance on clean KVM hosts remain pending.
+
+[Published v0.2.2 release](https://github.com/romanmigal/vmnook/releases/tag/v0.2.2)
 
 ## v0.2.1 · 2026-12-08
 
