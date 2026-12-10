@@ -44,7 +44,7 @@ The permissions below apply to the bundled Harness **0.2.2-rc.5**. A `read` or `
 | `session/cancel` | mutation | Cancel the running turn. |
 | `session/selectModel` | mutation | Choose the model for a session. |
 | `session/initializeDefaultModel` | mutation | Set the default model for a new session. |
-| `$events/result` | mutation | Submit or skip a model question, or answer a tool approval with Allow once or Reject. The request must have been delivered to this Gateway login on its active `$events` stream. Tool approvals require the web terminal grant. |
+| `$events/result` | mutation | Submit or skip a model question, or answer a tool approval with Allow once or Reject. The request must have been delivered to this Gateway login on its active `$events` stream. Tool approvals require the approval grant. |
 | `userQuestions/answer` | mutation | Answer a model question after its foreground wait ends. Any Gateway account assigned to the VM can answer it in the shared Harness session, including after reconnecting. |
 | `workspace/archiveSession` | mutation | Hide a session in the UI; its data is kept. |
 | `workspace/initializeDefault` | mutation | Create and initialize the default workspace. |
@@ -75,11 +75,33 @@ In the chat, select `/force-suspend`, type `confirm`, and submit. The Gateway re
 
 ## Web terminal access
 
-To grant shell access to one Gateway account, set `terminal_user` to its username in `/etc/harness-gateway/<vm>.json`, run `sudo vmnook access check`, and restart that Gateway. Update the VM's managed guest helper to the same release. The account must be assigned to that VM. The shell runs as the VM's shared Harness user and can access every file and mounted share available to that user, including workspaces opened by other Gateway accounts on the same VM. Terminal input is accepted only on an open `terminal/attach` stream.
+For a new Gateway, `vmnook gateway setup` gives the initial account both web terminal access and the right to answer tool approvals. To disable either permission for future Gateways, set it to `false` in `gateway_defaults` in `/etc/vm-lifecycle.json`. Add the object alongside the existing fields, including `vms`. This example disables both permissions.
 
-To revoke terminal access alone, remove `terminal_user` and restart the Gateway. `vmnook access revoke` removes the account and clears its terminal grant. Use the updated CLI for account management when deploying a staged binary to a single VM.
+```json
+{
+  "gateway_defaults": {
+    "terminal": false,
+    "tool_approvals": false
+  }
+}
+```
 
-That account can also use the Files panel to list directories, preview text, and watch for changes. Preview and metadata requests can reach files outside the workspace if the Harness filesystem can read them. File watches are observation-only.
+To change an existing Gateway, edit `/etc/harness-gateway/<vm>.json`, run `sudo vmnook access check`, and restart that Gateway. Each grant accepts one username assigned to the VM.
+
+- `terminal_user` grants the web terminal and Files panel. Remove the field to disable that access. The shell runs as the VM's shared Harness user and can access every file and mounted share available to that user, including workspaces opened by other Gateway accounts on the same VM. Use a matching release of the VM's managed guest helper. Terminal input is accepted only on an open `terminal/attach` stream.
+- `approval_user` grants **Allow once** and **Reject** for tool approvals. Set the field to `null` to disable those buttons. On an older Gateway whose config omits the field, the account in `terminal_user` retains both grants. Set `approval_user` explicitly to manage them independently. Each tool approval still requires a manual answer. **Submit** and **Skip** for ordinary questions are available to any signed-in account assigned to the VM.
+
+`vmnook access revoke` removes the account and clears its grants. Use the updated CLI for account management when deploying a staged binary to a single VM.
+
+The Files panel lists directories, reads text and binary files, and watches for changes. Harness converts supported Office documents to PDF for preview inside the VM. Preview and metadata requests can reach files outside the workspace if the Harness filesystem can read them. File watches are observation-only.
+
+New release templates include the LibreOffice WASM engine and Liberation fonts. If Office previews are unavailable in an existing Ubuntu guest, check the engine inside the guest.
+
+```bash
+PATH=/opt/node/bin:$PATH /opt/harness/bin/dsoffice capabilities --json
+```
+
+If the engine is missing, update Harness from a release template. If the guest has no usable fonts, install `fonts-liberation` inside the guest. [Update guest software](runbook.md#update-guest-software-kernel-and-firecracker)
 
 ## Acceptance on a dedicated guest
 

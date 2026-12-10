@@ -62,6 +62,14 @@ def check_gateway(root, public, vm, password):
                   "mediaType": "image/png", "width": 1, "height": 1, "bytes": len(preview)}
     receipt = {"ok": True, "value": {"receiptId": "fixture-image", "image": attachment}}
     upload = "/api/session/uploadFileBinary?sessionId=fixture&mediaType=image%2Fpng&name=Screen+Shot.png"
+    office_type = "multipart/form-data; boundary=office-preview"
+    # Exercise an Office reply beyond the ordinary RPC time and size limits.
+    office_preview = b"".join((
+        b"--office-preview\r\nContent-Disposition: form-data; name=pdf\r\n",
+        b"Content-Type: application/pdf\r\n\r\n%PDF-1.7\r\n",
+        b"\0" * (64 << 20),
+        b"\r\n--office-preview--\r\n",
+    ))
 
     class Upstream(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -69,11 +77,11 @@ def check_gateway(root, public, vm, password):
         def log_message(self, *_):
             pass
 
-        def reply(self, body):
+        def reply(self, body, content_type="application/json"):
             assert self.headers["Cookie"] == "guest-fixture=trusted", self.headers
             assert self.headers["Origin"] == "http://127.0.0.1:8765", self.headers
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -88,6 +96,10 @@ def check_gateway(root, public, vm, password):
                 return
             envelope = json.loads(data)
             deliveries.append((self.path, envelope))
+            if self.path == "/api/officeKit/render":
+                time.sleep(11)
+                self.reply(office_preview, office_type)
+                return
             if self.path == "/api/$events/result":
                 event_id = envelope["payload"]["args"]["eventId"]
                 result = {"ok": True}
@@ -182,11 +194,11 @@ def check_gateway(root, public, vm, password):
     config.write_text(json.dumps({"origin":origin, "listen":"127.0.0.1",
                                   "certificate":"/etc/harness-gateway/host.crt",
                                   "key":"/etc/harness-gateway/host.key",
-                                  "terminal_user":"terminal-fixture"}))
+                                  "terminal_user":"terminal-fixture", "approval_user":"fixture"}))
     tls = ssl.create_default_context(cafile=str(cert))
 
-    def request(method="GET", path="/", body=None, headers=None):
-        link = http.client.HTTPSConnection("localhost", port, context=tls, timeout=5)
+    def request(method="GET", path="/", body=None, headers=None, *, timeout=5):
+        link = http.client.HTTPSConnection("localhost", port, context=tls, timeout=timeout)
         try:
             link.request(method, path, body=body, headers=headers or {})
             response = link.getresponse()
@@ -337,9 +349,15 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert status == 303
                     terminal_token = headers["set-cookie"].split(";", 1)[0]
                     terminal_headers = {**common, "Cookie":terminal_token}
-                    for method in ("workspaceFiles/list", "workspaceFiles/read", "workspaceFiles/stat"):
+                    for method in ("workspaceFiles/list", "workspaceFiles/read", "workspaceFiles/readBytes",
+                                   "workspaceFiles/stat", "officeKit/generation"):
                         assert request("POST", f"/api/{method}", rpc(method), common)[0] == 403
                         assert request("POST", f"/api/{method}", rpc(method), terminal_headers)[2] == b'{"passive":true}'
+                    render = "/api/officeKit/render"
+                    assert request("POST", render, rpc("officeKit/render"), common)[0] == 403
+                    status, headers, pdf = request("POST", render, rpc("officeKit/render"), terminal_headers, timeout=20)
+                    assert status == 200, (status, pdf[:200])
+                    assert headers["content-type"] == office_type and pdf == office_preview
                     assert request("POST", "/api/terminal/environment", rpc("terminal/environment"), terminal_headers)[2] == b'{"passive":true}'
                     legacy_helper = root / "tmp/legacy-web-helper"
                     legacy_helper.touch()
@@ -377,8 +395,13 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         open_events(ws, stream)
                         selected = {"answers": [{"id": "q", "selected": ["A"]}]}
                         assert answer("submit", selected, terminal_headers) == 403
-                        assert answer("allow", "allowed-once") == 403
-                        assert answer("deny", "rejected") == 403
+                        grants = config.read_bytes()
+                        try:
+                            config.write_text(json.dumps({**json.loads(grants), "approval_user": None}))
+                            assert answer("allow", "allowed-once") == 403
+                            assert answer("deny", "rejected") == 403
+                        finally:
+                            config.write_bytes(grants)
                         assert answer("permission", selected) == 403
                         assert answer("submit", selected, ok=False) == 200
                         assert answer("submit", selected) == 200
@@ -387,6 +410,15 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         replies = [body["payload"]["args"]["outcome"]["value"]["answers"][0]["selected"]
                                    for path, body in deliveries if path == "/api/$events/result"]
                         assert replies == [["A"], ["A"], []]
+                        assert answer("allow", "allow-always") == 403
+                        assert answer("unknown", "allowed-once") == 403
+                        assert answer("allow", "allowed-once", ok=False) == 200
+                        assert answer("allow", "allowed-once") == 200
+                        assert answer("deny", "rejected") == 200
+                        assert answer("allow", "allowed-once") == 403
+                        replies = [body["payload"]["args"]["outcome"]["value"]
+                                   for path, body in deliveries if path == "/api/$events/result"]
+                        assert replies[-3:] == ["allowed-once", "allowed-once", "rejected"]
                         ws.sendall(frame(1, b'{"type":"open","streamId":"w","endpoint":"userQuestions/attachWait","payload":{"args":{}}}', True))
                         assert read_frame(stream) == (1, b'{"type":"ack"}')
                         assert deliveries[-1][1]["endpoint"] == "userQuestions/attachWait"
@@ -394,16 +426,8 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     with websocket(terminal_token) as (ws, stream):
                         open_events(ws, stream)
                         assert answer("allow", "allowed-once") == 403
-                        assert answer("allow", "allow-always", terminal_headers) == 403
+                        assert answer("deny", "rejected", terminal_headers) == 403
                         assert answer("permission", selected, terminal_headers) == 403
-                        assert answer("unknown", "allowed-once", terminal_headers) == 403
-                        assert answer("allow", "allowed-once", terminal_headers, ok=False) == 200
-                        assert answer("allow", "allowed-once", terminal_headers) == 200
-                        assert answer("deny", "rejected", terminal_headers) == 200
-                        assert answer("allow", "allowed-once", terminal_headers) == 403
-                        replies = [body["payload"]["args"]["outcome"]["value"]
-                                   for path, body in deliveries if path == "/api/$events/result"]
-                        assert replies[-3:] == ["allowed-once", "allowed-once", "rejected"]
                         ws.sendall(frame(1, b'{"type":"open","streamId":"3","endpoint":"terminal/attach","payload":{}}', True))
                         ws.sendall(frame(1, b'{"type":"item","streamId":"3","value":{"type":"write","sequence":1,"data":"test"}}', True))
                         end = frame(1, b'{"type":"end","streamId":"3"}', True)
@@ -419,7 +443,8 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         assert deliveries[-2] == ("ws", {"type": "end", "streamId": "3"})
                         assert deliveries[-1][1]["endpoint"] == "workspaceFiles/changes"
                     subprocess.run([*public, "access", "revoke", "terminal-fixture"], check=True, capture_output=True)
-                    assert "terminal_user" not in json.loads(config.read_bytes())
+                    grants = json.loads(config.read_bytes())
+                    assert "terminal_user" not in grants and grants["approval_user"] == "fixture"
                     status, _, text = request("POST", "/api/terminal/environment", rpc("terminal/environment"), terminal_headers)
                     assert (status, text) == (403, b""), (status, text)
                     assert request("POST", "/api/terminal/environment", rpc("terminal/environment"), terminal_headers)[0] == 401
@@ -516,12 +541,21 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     status, _, refused = execute_command("/force-suspend confirm", recent)
                     assert status == 200 and json.loads(refused)["result"]["error"]["code"] == "vmnook/suspend-refused"
                     assert delivery_log.read_bytes() == before_ack
+                    grants = json.loads(config.read_bytes())
+                    grants["terminal_user"] = "terminal-fixture"
+                    config.write_text(json.dumps(grants))
+                    store.write_text(json.dumps(accounts))
+                    subprocess.run([*public, "access", "revoke", "fixture"], check=True, capture_output=True)
+                    grants = json.loads(config.read_bytes())
+                    assert grants["terminal_user"] == "terminal-fixture" and grants["approval_user"] is None
+                    assert request(path="/assets/example.js", headers=recent)[0] == 403
                 assert [path for path, _ in deliveries] == [
                     "/api/session/list", "/api/commands/list", upload, "/api/session/attachment",
-                    "/api/workspaceFiles/list", "/api/workspaceFiles/read", "/api/workspaceFiles/stat",
-                    "/api/terminal/environment", "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result", "ws",
-                    "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result",
-                    "ws", "ws", "ws", "ws", "/api/session/list", "ws",
+                    "/api/workspaceFiles/list", "/api/workspaceFiles/read", "/api/workspaceFiles/readBytes",
+                    "/api/workspaceFiles/stat", "/api/officeKit/generation", "/api/officeKit/render",
+                    "/api/terminal/environment", "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result",
+                    "/api/$events/result", "/api/$events/result", "/api/$events/result",
+                    "ws", "ws", "ws", "ws", "ws", "ws", "/api/session/list", "ws",
                 ], deliveries
             finally:
                 upstream.shutdown()

@@ -263,9 +263,12 @@ elif [ "$1" = enable ]; then
         test ! -f /tmp/watcher-died-after-enable || exit 0
         test -f /tmp/active-vm-lifecycle.service || start_fixture_watcher ;;
     '--now harness-gateway@'*)
-        test ! -f /tmp/fail-gateway-enable || exit 1
-        [ -f "/tmp/pid-$3" ] && exit 0
         vm=$(/bin/busybox echo "$3" | /bin/busybox sed 's/^harness-gateway@//;s/[.]service$//')
+        if [ -f /tmp/fail-gateway-enable ]; then
+            /bin/cp "/etc/harness-gateway/$vm.setup" /tmp/interrupted-gateway.setup
+            exit 1
+        fi
+        [ -f "/tmp/pid-$3" ] && exit 0
         /bin/busybox setsid /usr/local/bin/vmnook host harness-gateway "$vm" --config "/etc/harness-gateway/$vm.json" </dev/null >/tmp/gateway-logs 2>&1 &
         printf '%s\\n' "$!" > "/tmp/pid-$3"
         /bin/busybox touch "/tmp/enabled-$3" ;;
@@ -698,6 +701,10 @@ esac""",
     gateway_dir = root / "etc/harness-gateway"
     assigned_config = gateway_dir / f"{assigned}.json"
     before_policy = gateway_policy.read_bytes()
+    before_accounts = account_path.read_bytes()
+    lifecycle_path = root / "etc/vm-lifecycle.json"
+    before_lifecycle = lifecycle_path.read_bytes()
+    pending_path = assigned_config.with_suffix(".setup")
     cert, key = gateway_dir / "host.crt", gateway_dir / "host.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
@@ -711,25 +718,60 @@ esac""",
     invalid_tls = run(*setup, "--certificate", "/etc/harness-gateway/host.crt")
     assert invalid_tls.returncode == 3 and "Specify both --certificate and --key" in invalid_tls.stderr, invalid_tls
     failure = root / "tmp/fail-gateway-enable"
-    failure.touch()
-    transcript = password_pty([*public, *setup], b"Gateway password: ", password, code=1)
-    assert b"systemctl enable --now" in transcript and not assigned_config.exists(), transcript
-    assert gateway_policy.read_bytes() == before_policy and json.loads(account_path.read_bytes()) == {}
-    assert not assigned_config.with_suffix(".setup").exists()
-    failure.unlink()
+    lifecycle_path.write_text(json.dumps({**json.loads(before_lifecycle),
+                                          "gateway_defaults": {"terminal": False, "tool_approvals": False}}))
+    try:
+        failure.touch()
+        transcript = password_pty([*public, *setup], b"Gateway password: ", password, code=1)
+        assert b"systemctl enable --now" in transcript and not assigned_config.exists(), transcript
+        assert gateway_policy.read_bytes() == before_policy
+        assert json.loads(account_path.read_bytes()) == json.loads(before_accounts)
+        assert not pending_path.exists()
+    finally:
+        failure.unlink()
+        lifecycle_path.write_bytes(before_lifecycle)
+
     unit = f"harness-gateway@{assigned}.service"
+    # Replay the saved setup plan from before rollback, with the original host defaults restored.
+    interrupted = (root / "tmp/interrupted-gateway.setup").read_bytes()
+    put(root, pending_path.relative_to(root), interrupted, 0o600)
+    planned = json.loads(interrupted)["config"]
+    assert "terminal_user" not in planned and planned["approval_user"] is None, planned
+    try:
+        result = run(*setup)
+        assert result.returncode == 0 and not pending_path.exists(), result
+        assert json.loads(assigned_config.read_bytes()) == planned
+        ident = assigned_config.stat().st_ino
+        result = run(*setup)
+        assert result.returncode == 0 and assigned_config.stat().st_ino == ident, result
+    finally:
+        subprocess.run([*public[:-1], "/usr/bin/systemctl", "stop", unit], check=True)
+        subprocess.run([*public[:-1], "/usr/bin/systemctl", "disable", unit], check=True)
+    assigned_config.unlink()
+    account_path.write_bytes(before_accounts)
+    gateway_policy.write_bytes(before_policy)
+
     try:
         try:
             transcript = password_pty([*public, *setup], b"Gateway password: ", password)
         except AssertionError as error:
             logs = root / "tmp/gateway-logs"
             raise AssertionError(f"{error}\nGateway service log: {logs.read_text() if logs.exists() else '(empty)'}") from error
-        assert b"Gateway URL:" in transcript and json.loads(assigned_config.read_text())["origin"] == origin, transcript
+        configured = json.loads(assigned_config.read_text())
+        assert b"Gateway URL:" in transcript and configured["origin"] == origin, transcript
+        assert configured["terminal_user"] == configured["approval_user"] == "fixture", configured
         ident = assigned_config.stat().st_ino
         result = run(*setup)
         assert result.returncode == 0 and assigned_config.stat().st_ino == ident, result
         result = run("access", "check")
         assert result.returncode == 0 and "access check: ok" in result.stdout, result
+        try:
+            lifecycle_path.write_text(json.dumps({**json.loads(before_lifecycle),
+                                                  "gateway_defaults": {"tool_aprovals": False}}))
+            result = run("access", "check")
+            assert result.returncode == 3 and "Invalid gateway_defaults" in result.stderr, result
+        finally:
+            lifecycle_path.write_bytes(before_lifecycle)
         original_config = assigned_config.read_bytes()
         try:
             config = json.loads(original_config)
@@ -745,6 +787,14 @@ esac""",
             rejected = password_pty([*public, "access", "grant", "missing-fixture", "--vm", assigned],
                                     b"Gateway password: ", password, code=3)
             assert b"remove the stale terminal_user grant" in rejected, rejected
+            config["terminal_user"] = "fixture"
+            config["approval_user"] = "missing-fixture"
+            assigned_config.write_text(json.dumps(config))
+            result = run("access", "check")
+            assert result.returncode == 3 and 'approval_user "missing-fixture" is not assigned' in result.stderr, result
+            rejected = password_pty([*public, "access", "grant", "missing-fixture", "--vm", assigned],
+                                    b"Gateway password: ", password, code=3)
+            assert b"remove the stale approval_user grant" in rejected, rejected
         finally:
             assigned_config.write_bytes(original_config)
     finally:

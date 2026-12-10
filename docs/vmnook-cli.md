@@ -282,6 +282,8 @@ sudo vmnook policy recover demo && sudo vmnook cold-boot demo
 
 `gateway setup NAME --user USER (--port PORT | --origin HTTPS_URL) [--listen IP] [--certificate PATH --key PATH]` configures and enables browser access. The VM must be stopped, enrolled, assigned a slot and have no active snapshot.
 
+For a new Gateway, setup grants the initial account web terminal access and manual tool approvals. Set the [host defaults](lan-gateway.md#web-terminal-access) to configure these permissions independently.
+
 Use `--port` to select the port on the host's LAN address. An explicit `--origin` must include HTTPS and a port. Use `--listen` for a DNS origin or when the host has multiple candidate addresses. A preissued certificate and key must reside under `/etc/harness-gateway/` and cover the origin.
 
 ```sh
@@ -299,7 +301,7 @@ Set the new account's password at the prompt. Trust the generated certificate on
 | `access grant USER --vm NAME` | Adds a Gateway account for one stopped VM with a configured Gateway and matching policy. Prompts for a password. |
 | `access reset-password USER` | Sets a new password and requires existing sessions to sign in again. |
 | `access revoke USER` | Removes the grant. Live HTTP and WebSocket sessions lose access at the next authorization check. |
-| `access check` | Checks Gateway config, accounts, session key and enrollment. Exits `3` on a failed check. |
+| `access check` | Checks Gateway config, host defaults, accounts, session key and enrollment. Exits `3` on a failed check. |
 
 After revoking an account on a running VM, stop the VM and run `policy bump` to record the new policy. Use `policy init` if policy is missing.
 

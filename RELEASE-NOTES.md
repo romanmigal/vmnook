@@ -1,5 +1,10 @@
 # VMNook release notes
 
+## v0.2.3 · Draft
+
+- New Gateways grant the first account access to the web terminal, Files, and manual tool approvals by default. Hosts can disable terminal and approval access independently for future Gateways.
+- Fixed binary file and Office previews in Files. Office rendering has a dedicated timeout and response limit. New guest templates include the LibreOffice WASM engine and Liberation fonts.
+
 ## v0.2.2 · 2026-12-09
 
 - Improved VM shutdown and snapshot recovery checks. Completed inactive snapshots created under the retention policy can be pruned while active and recovery snapshots are kept. Use `vmnook policy prune-snapshots NAME --dry-run` to preview disk usage and eligibility.
@@ -8,7 +13,14 @@
 - The release installer refreshes active managed services during upgrades, preserving their startup settings. Reconcile any per-instance Gateway `ExecStart` override before upgrading. Existing guests can keep running when Firecracker stays the same.
 - Added `vmnook --version` for the host CLI and corrected the Gateway message when the configured running-VM limit is reached.
 
-CI verified the static VMNook binary, factory protocol, and native guest template builds on ARM64 and x86_64. The ARM64 binaries passed two suspend/resume cycles and snapshot-retention checks in an isolated KVM guest on Raspberry Pi 4 (Debian 13, Linux 6.18.64, Firecracker v1.18.0). Full installation and browser acceptance on clean KVM hosts remain pending.
+CI verified the static VMNook binary, factory protocol, and native guest template builds on ARM64 and x86_64.
+
+Post-release hardware checks for v0.2.2 passed on both architectures with Firecracker v1.18.0.
+
+- **Raspberry Pi 4 (ARM64), Debian 13, Linux 6.18.64.** The v0.2.2 binaries passed two suspend/resume cycles and snapshot-retention checks in an isolated KVM guest.
+- **Intel Core i5-8600T (x86_64), Debian 12, Linux 6.1.0-58-amd64.** After release, the installer built the native Ubuntu template. A VM created from it booted successfully, and the migrated workspace opened in the browser with its Harness session history.
+
+The full [release acceptance matrix](docs/testing.md#release-installation-acceptance) still has pending clean-host and VPS scenarios.
 
 [Published v0.2.2 release](https://github.com/romanmigal/vmnook/releases/tag/v0.2.2)
 

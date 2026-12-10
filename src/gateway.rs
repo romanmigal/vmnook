@@ -17,6 +17,44 @@ use std::path::{Path, PathBuf};
 pub mod server;
 pub mod setup;
 
+pub(crate) const GRANT_FIELDS: [&str; 2] = ["terminal_user", "approval_user"];
+
+pub(crate) fn approval_user(config: &Map<String, Value>) -> Option<&str> {
+    // Older Gateways used the terminal grant for both capabilities.
+    config
+        .get("approval_user")
+        .or_else(|| config.get("terminal_user"))
+        .and_then(Value::as_str)
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Defaults {
+    terminal: bool,
+    tool_approvals: bool,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            terminal: true,
+            tool_approvals: true,
+        }
+    }
+}
+
+impl Defaults {
+    fn read(lifecycle: &Value) -> Result<Self> {
+        lifecycle.get("gateway_defaults").map_or_else(
+            || Ok(Self::default()),
+            |value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| Failure::refused(format!("Invalid gateway_defaults: {error}")))
+            },
+        )
+    }
+}
+
 struct Object(Map<String, Value>);
 
 impl<'de> Deserialize<'de> for Object {
@@ -141,12 +179,16 @@ pub fn check(host: &Host) -> Result<u8> {
     });
     if !host.config.exists() {
         errors.push(format!("lifecycle: missing {}", host.config.display()));
+    } else if let Ok(config) = platform::read_json(&host.config)
+        && let Err(error) = Defaults::read(&config)
+    {
+        errors.push(error.message);
     }
     let mut origins = BTreeMap::new();
     let mut ports = BTreeMap::new();
     let mut duplicates = Vec::new();
     let mut configured = BTreeSet::new();
-    let mut terminal_users = Vec::new();
+    let mut grants = Vec::new();
     for path in paths {
         let name = path
             .file_stem()
@@ -157,8 +199,10 @@ pub fn check(host: &Host) -> Result<u8> {
         let Some(config) = load_config(&path, &name, &mut errors) else {
             continue;
         };
-        if let Some(user) = config.get("terminal_user").and_then(Value::as_str) {
-            terminal_users.push((name.clone(), user.to_owned()));
+        for field in GRANT_FIELDS {
+            if let Some(user) = config.get(field).and_then(Value::as_str) {
+                grants.push((name.clone(), field, user.to_owned()));
+            }
         }
         match lifecycle.get(&name) {
             None => errors.push(format!(
@@ -196,13 +240,13 @@ pub fn check(host: &Host) -> Result<u8> {
     let users_path = host.gateway.join("users.yaml");
     let users = identity::read_users(&users_path);
     if let Some(users) = &users {
-        for (vm, user) in terminal_users {
+        for (vm, field, user) in grants {
             if !users
                 .iter()
                 .any(|(name, account)| *name == user && account.vms[0] == vm)
             {
                 errors.push(format!(
-                    "{vm}.json: terminal_user {user:?} is not assigned to {vm}"
+                    "{vm}.json: {field} {user:?} is not assigned to {vm}"
                 ));
             }
         }
@@ -284,12 +328,13 @@ fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<
             "{name}.json: origin must be https://host[:port] without a path, query or fragment"
         ));
     }
-    if let Some(value) = config.get("terminal_user")
-        && !value.as_str().is_some_and(identity::valid_name)
-    {
-        errors.push(format!(
-            "{name}.json: terminal_user must be a Gateway username"
-        ));
+    for field in GRANT_FIELDS {
+        if let Some(value) = config.get(field)
+            && !(value.as_str().is_some_and(identity::valid_name)
+                || field == "approval_user" && value.is_null())
+        {
+            errors.push(format!("{name}.json: invalid {field}"));
+        }
     }
     let mut open = |field: &str| {
         let value = config.get(field)?;

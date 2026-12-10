@@ -16,6 +16,8 @@ const UBUNTU: &str = "24.04.5";
 const UBUNTU_BASE: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
 const NODE: &str = "24.22.3";
 const HARNESS: &str = "0.2.2-rc.5";
+// Match the LibreOffice Kit version used by the bundled Harness profile.
+const LIBREOFFICE_KIT_WASM: &str = "0.2.3";
 const KERNELS: &str =
     "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261118-6d7cfa9c6b53-0";
 const KERNEL_VERSION: &str = "6.18.62";
@@ -71,6 +73,7 @@ const PACKAGES: &[&str] = &[
     "nano",
     "nfs-common",
     "ca-certificates",
+    "fonts-liberation",
 ];
 
 pub fn command() -> Command {
@@ -300,7 +303,10 @@ fn prepare(
         npm.path().join("package.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "name":"harness-bundle","private":true,
-            "dependencies":{"@deepseek-ai/dsh":HARNESS},
+            "dependencies":{
+                "@deepseek-ai/dsh":HARNESS,
+                "@deepseek-ai/libreoffice-kit-wasm":LIBREOFFICE_KIT_WASM
+            },
             "overrides":{"@aws-sdk/middleware-websocket":"3.972.67"}
         }))?,
     )?;
@@ -401,6 +407,7 @@ fn prepare(
             "-e",
             "const load = require('node:module').createRequire('/opt/harness/lib/node_modules/@deepseek-ai/dsh/package.json'); load('node-pty'); load('koffi'); console.log('Native addons loaded');",
         ],
+        &["dsoffice", "capabilities", "--json"],
         &["/usr/bin/python3", "--version"],
         &["/usr/bin/gcc", "--version"],
         &["/usr/bin/make", "--version"],

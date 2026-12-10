@@ -2,7 +2,7 @@ use super::{User, password_verifier, read_users, valid_name};
 use crate::{
     audit,
     cli::{Failure, Result},
-    enrollment, inspect,
+    enrollment, gateway, inspect,
     platform::{self, Host},
     policy,
 };
@@ -68,25 +68,37 @@ fn gateway_config(path: &Path) -> Result<Option<Map<String, Value>>> {
     }
 }
 
-pub(crate) fn check_new_account_terminal_grant(
-    terminal_user: Option<&str>,
+pub(crate) fn check_new_account_grants(
+    config: &Map<String, Value>,
     name: &str,
     user: &str,
 ) -> Result<()> {
-    if terminal_user == Some(user) {
+    if let Some(field) = gateway::GRANT_FIELDS
+        .into_iter()
+        .find(|field| config.get(*field).and_then(Value::as_str) == Some(user))
+    {
         return Err(Failure::refused(format!(
-            "{name}: remove the stale terminal_user grant for {user} before creating the account"
+            "{name}: remove the stale {field} grant for {user} before creating the account"
         )));
     }
     Ok(())
 }
 
-fn clear_terminal_grant(host: &Host, name: &str, user: &str) -> Result<()> {
+fn clear_gateway_grants(host: &Host, name: &str, user: &str) -> Result<()> {
     let path = host.gateway.join(format!("{name}.json"));
-    if let Some(mut config) = gateway_config(&path)?
-        && config.get("terminal_user").and_then(Value::as_str) == Some(user)
-    {
+    let Some(mut config) = gateway_config(&path)? else {
+        return Ok(());
+    };
+    let terminal = config.get("terminal_user").and_then(Value::as_str) == Some(user);
+    let approval = config.get("approval_user").and_then(Value::as_str) == Some(user);
+    if terminal {
         config.remove("terminal_user");
+    }
+    if approval {
+        // Keep approvals disabled even when another account has the terminal grant.
+        config.insert("approval_user".into(), Value::Null);
+    }
+    if terminal || approval {
         platform::write_json(&path, &Value::Object(config))?;
     }
     Ok(())
@@ -159,11 +171,7 @@ pub fn grant(host: &Host, name: &str, user: &str) -> Result<u8> {
                 "account {user} already exists; choose a different user name"
             )));
         }
-        check_new_account_terminal_grant(
-            config.get("terminal_user").and_then(Value::as_str),
-            name,
-            user,
-        )?;
+        check_new_account_grants(&config, name, user)?;
         let report = policy::report(host, &vm, name)?;
         if report.is_mismatch()
             || report
@@ -259,7 +267,7 @@ pub fn revoke(host: &Host, user: &str) -> Result<u8> {
         }
         users.retain(|(entry, _)| entry != user);
         replace(host, &users)?;
-        let terminal = clear_terminal_grant(host, &name, user);
+        let grants = clear_gateway_grants(host, &name, user);
         rotation = Some("none");
         if managed {
             rotation = Some("pending");
@@ -285,10 +293,10 @@ pub fn revoke(host: &Host, user: &str) -> Result<u8> {
                 reason = Some("policy_update_failed");
             }
         }
-        terminal.map_err(|error| {
-            reason = Some("terminal_access_cleanup_failed");
+        grants.map_err(|error| {
+            reason = Some("gateway_grant_cleanup_failed");
             Failure::failed(format!(
-                "{user}: access revoked, but could not clean up terminal_user in {name}.json: {}",
+                "{user}: access revoked, but could not clear Gateway grants in {name}.json: {}",
                 error.message
             ))
         })

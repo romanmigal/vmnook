@@ -6,7 +6,7 @@ VMNook runs personal DeepSeek Harness workspaces in Firecracker microVMs on an A
 
 Start with the [quick setup guide](docs/quick-setup-guide.md). The installer builds the Ubuntu guest template with DeepSeek Harness on your Linux host. Bring a DeepSeek API key for the first model response and use a host on a trusted network.
 
-Guest template build and reuse were verified in a Debian ARM64 container. Verification on x86_64 is pending.
+VMNook passed hardware checks on Raspberry Pi 4 (ARM64) and Intel Core i5 (x86_64). [Tested configurations and results](RELEASE-NOTES.md#v022--2026-12-09)
 
 - [CLI reference](docs/vmnook-cli.md) — commands, options and examples.
 - [Runbook](docs/runbook.md) — manage access, backups, updates and recovery.

@@ -18,7 +18,7 @@ Use this runbook to operate, update and recover an installed host. Examples use 
 | &nbsp;&nbsp;↳ [Interrupted turns and connection breaks](#interrupted-turns-and-connection-breaks) | The browser or Gateway lost its connection around submission, and you need to work out whether the turn ran before retrying. |
 | [Open the Harness UI](#open-the-harness-ui) | You want to open a workspace from a browser on the LAN and need its Gateway URL or first-time Gateway setup. |
 | &nbsp;&nbsp;↳ [Grant, reset or revoke browser access](#grant-reset-or-revoke-browser-access) | A member needs a Gateway account, has lost their password, or should no longer have access to the workspace. |
-| &nbsp;&nbsp;↳ [Enable the web terminal and Files panel](#enable-the-web-terminal-and-files-panel) | A Gateway account needs an interactive shell and text-file previews in its VM. |
+| &nbsp;&nbsp;↳ [Disable the web terminal or tool approvals](#disable-the-web-terminal-or-tool-approvals) | Change the defaults for new Gateways or disable access on an existing Gateway. |
 | &nbsp;&nbsp;↳ [Owner SSH access](#owner-ssh-access) | You need a temporary SSH login to the guest. |
 | &nbsp;&nbsp;↳ [Serial console access](#serial-console-access) | You need to log in to the guest from the host when SSH is unavailable. |
 | &nbsp;&nbsp;↳ [Policy version and key rotation](#policy-version-and-key-rotation) | The VM reports policy drift or an obsolete snapshot after a host policy change, or you need to replace a direct provider key. |
@@ -276,35 +276,22 @@ sudo vmnook access check
 
 After revoke on a running VM, stop it and record pending policy with `sudo vmnook policy bump demo`. If policy is missing, use `policy init` on the stopped VM after confirming the account store is intact.
 
-### Enable the web terminal and Files panel
+### Disable the web terminal or tool approvals
 
-> **When to use**
->
-> A Gateway account needs to open a terminal or preview text files in the browser. The restricted profile returns HTTP 403 for these requests until access is configured.
+The first account on a new Gateway gets the web terminal, the Files panel and manual tool approvals (**Allow once** and **Reject**) by default.
 
-The grant applies to one Gateway username. The shell runs as the VM's shared Harness user and can access every file and mounted share available to that user, including workspaces opened by other Gateway accounts on the same VM. Previews can also reach files outside the workspace that Harness can read. See the [Gateway access policy](lan-gateway.md#web-terminal-access).
+**New Gateways.** In `/etc/vm-lifecycle.json`, set `terminal`, `tool_approvals` or both to `false` inside `gateway_defaults`. See the [host configuration example](lan-gateway.md#web-terminal-access).
 
-1. Run `sudo vmnook access list --vm demo` and choose an account assigned to `demo`. Add the `terminal_user` field to the existing `/etc/harness-gateway/demo.json`. For example, set `"terminal_user": "demo-user"` if the account is `demo-user`.
-2. Use a build that supports the web terminal and Files panel for the Gateway and the managed guest helper. If the helper needs updating, close any open terminals, pause the Gateway with `sudo systemctl stop harness-gateway@demo.service`, and wait for guest work to finish. If the VM is suspended, resume it with `sudo vmnook start demo`. Then stop it normally and enroll it with the updated executable.
+**Existing Gateway.** Edit `/etc/harness-gateway/demo.json`.
 
-   ```bash
-   sudo vmnook stop demo
-   sudo vmnook enroll demo
-   ```
+- To disable the web terminal and Files panel, remove `terminal_user`. If `approval_user` is missing and you want to keep tool approvals, first copy the terminal username to `approval_user`.
+- To disable **Allow once** and **Reject**, set `"approval_user": null`.
 
-   For a rollout to one VM, use the absolute path of the verified staged executable for `enroll`. For example, run `sudo /root/vmnook-stage enroll demo` and point the instance at that same binary with `sudo systemctl edit harness-gateway@demo.service`.
+Check the config and restart the Gateway.
 
-   ```ini
-   [Service]
-   ExecStart=
-   ExecStart=/root/vmnook-stage host harness-gateway demo --config /etc/harness-gateway/demo.json --lifecycle /etc/vm-lifecycle.json
-   ```
-
-   Keep the staged binary available while the override is in use. Remove the instance override when the installed Gateway binary includes the feature, before reconciling the standard entry units.
-
-3. Run `sudo vmnook access check`, restart the Gateway with `sudo systemctl restart harness-gateway@demo.service`, and sign in again as the selected account. Open a terminal, run `pwd`, and open a text file in the Files panel.
-
-To revoke terminal access alone, remove `terminal_user` and restart the Gateway. `vmnook access revoke` removes the account and clears its terminal grant. For a single-VM rollout, use the staged executable for `access check` and `access revoke`.
+```bash
+sudo vmnook access check && sudo systemctl restart harness-gateway@demo.service
+```
 
 ### Owner SSH access
 
@@ -1007,6 +994,8 @@ Assign the clone a free slot and configure fresh credentials before use.
 2. Build and verify the new release. Apply only the intended guest changes offline. For Node.js and Harness updates, copy `/opt/node` and `/opt/harness` from the release image into the mounted guest disk. Keep guest home directories, identity and network settings. Run the [offline guest checks](testing.md#offline-guest-checks) before unmounting. If changing the managed SSH setup or lifecycle helper, run `vmnook enroll demo --invalidate` before editing the disk and `vmnook enroll demo` after unmounting it.
 3. For a guest kernel update, place the new `vmlinux` in a versioned directory and point `boot-source.kernel_image_path` in `/srv/ssd/vms/demo/firecracker.json` at it. When replacing Firecracker or the host kernel, stop all guests and run the [KVM checks](testing.md#kvm-regression) on the target combination.
 4. Cold boot and check the assistant end to end using the [smoke checks](testing.md#cold-boot-smoke). Bring the Gateway up for the operator's smoke test. When idle, verify a fresh suspend and resume. Restart the watcher and end the maintenance window after verification.
+
+   For Office previews on an existing Ubuntu guest, install `fonts-liberation` inside the guest if it has no usable fonts, then open an Office document from Files. [Check the Office engine](lan-gateway.md#web-terminal-access)
 
    ```bash
    sudo vmnook cold-boot demo

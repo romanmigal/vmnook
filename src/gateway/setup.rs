@@ -1,4 +1,4 @@
-use super::{origin, tls};
+use super::{Defaults, origin, tls};
 use crate::{
     cli::{Failure, Result},
     identity::{self, User, accounts},
@@ -18,7 +18,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::ParsedCertificate,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -38,6 +38,18 @@ struct Config {
     key: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_user: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_approval_user",
+        skip_serializing_if = "Option::is_none"
+    )]
+    approval_user: Option<Option<String>>,
+}
+
+fn deserialize_approval_user<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -119,6 +131,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         .map(serde_json::from_value)
         .transpose()?;
     let old = read_optional(&path)?;
+    let existing_config: Option<Config> = old.clone().map(serde_json::from_value).transpose()?;
     let mut pairs = BTreeSet::new();
     let (hostname, port) = origin(endpoint).unwrap();
     for entry in fs::read_dir(&host.gateway)? {
@@ -148,9 +161,8 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     }
     let (certificate, key) = if let Some(pair) = explicit {
         pair.clone()
-    } else if let Some(config) = &old {
-        let config: Config = serde_json::from_value(config.clone())?;
-        (config.certificate, config.key)
+    } else if let Some(config) = &existing_config {
+        (config.certificate.clone(), config.key.clone())
     } else if pairs.len() == 1 {
         pairs.iter().next().unwrap().clone()
     } else if !pairs.is_empty() {
@@ -160,16 +172,26 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     } else {
         (host.gateway.join("host.crt"), host.gateway.join("host.key"))
     };
+    let (terminal_user, approval_user) = match existing_config
+        .as_ref()
+        .or_else(|| pending.as_ref().map(|plan| &plan.config))
+    {
+        Some(config) => (config.terminal_user.clone(), config.approval_user.clone()),
+        None => {
+            let defaults = Defaults::read(&platform::read_json(&host.config)?)?;
+            (
+                defaults.terminal.then(|| (*user).to_owned()),
+                Some(defaults.tool_approvals.then(|| (*user).to_owned())),
+            )
+        }
+    };
     let config = Config {
         origin: endpoint.clone(),
         listen: listen.clone(),
         certificate,
         key,
-        terminal_user: old
-            .as_ref()
-            .and_then(|config| config.get("terminal_user"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        terminal_user,
+        approval_user,
     };
     let data = serde_json::to_value(&config)?;
     if pending
@@ -213,8 +235,11 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     if existing.is_some_and(|record| record.vms[0] != *name) {
         return Err(Failure::refused("Gateway username is bound to another VM"));
     }
-    if existing.is_none() {
-        accounts::check_new_account_terminal_grant(config.terminal_user.as_deref(), name, user)?;
+    if existing.is_none()
+        && pending.is_none()
+        && let Some(old) = old.as_ref().and_then(Value::as_object)
+    {
+        accounts::check_new_account_grants(old, name, user)?;
     }
     let policy_dir = accounts::policy_dir(host);
     let policy_file = policy_dir.join(format!("{name}.json"));
@@ -774,4 +799,60 @@ fn verify_endpoint(
 #[allow(deprecated)]
 fn algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
     rustls::crypto::ring::default_provider().signature_verification_algorithms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_defaults_are_independent() {
+        for (settings, terminal, tool_approvals) in [
+            (json!({}), true, true),
+            (json!({"gateway_defaults":{"terminal":false}}), false, true),
+            (
+                json!({"gateway_defaults":{"tool_approvals":false}}),
+                true,
+                false,
+            ),
+            (
+                json!({"gateway_defaults":{"terminal":false,"tool_approvals":false}}),
+                false,
+                false,
+            ),
+        ] {
+            let defaults = Defaults::read(&settings).unwrap();
+            assert_eq!(
+                (defaults.terminal, defaults.tool_approvals),
+                (terminal, tool_approvals)
+            );
+        }
+        assert!(Defaults::read(&json!({"gateway_defaults":{"terminal":"false"}})).is_err());
+    }
+
+    #[test]
+    fn gateway_preserves_approval_grants_and_legacy_configs() {
+        let legacy = json!({
+            "origin":"https://localhost:8443", "listen":"127.0.0.1",
+            "certificate":"/etc/harness-gateway/host.crt", "key":"/etc/harness-gateway/host.key",
+            "terminal_user":"member",
+        });
+        for (field, expected) in [
+            (None, Some("member")),
+            (Some(Value::Null), None),
+            (Some(json!("owner")), Some("owner")),
+        ] {
+            let mut original = legacy.clone();
+            if let Some(field) = field {
+                original["approval_user"] = field;
+            }
+            let config: Config = serde_json::from_value(original.clone()).unwrap();
+            let encoded = serde_json::to_value(config).unwrap();
+            assert_eq!(encoded, original);
+            assert_eq!(
+                super::super::approval_user(encoded.as_object().unwrap()),
+                expected
+            );
+        }
+    }
 }

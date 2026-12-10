@@ -1,4 +1,4 @@
-use super::{load_config, origin, regular, tls};
+use super::{approval_user, load_config, origin, regular, tls};
 use crate::{
     cli::{Failure, Result},
     guest::access,
@@ -42,6 +42,11 @@ const UPLOAD: &str = "/api/session/uploadFileBinary";
 const OCTET_STREAM: &str = "application/octet-stream";
 const JSON: &str = "application/json";
 const EVENT_RESULT: &str = "$events/result";
+const OFFICE_RENDER: &str = "officeKit/render";
+// Harness gives the converter 60 seconds after it leaves the queue.
+const OFFICE_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
+// Harness allows a 100 MiB PDF before multipart metadata is added.
+const OFFICE_RENDER_MAX_RESPONSE: usize = 101 << 20;
 const SUSPEND_COMMAND: &str = "force-suspend";
 const RESTRICTED: &str = "This route is disabled in the restricted Harness profile.";
 const LOGIN: &str = concat!(
@@ -82,11 +87,14 @@ const OBSERVE: &[&str] = &[
     "userQuestions/attachWait",
 ];
 const TERMINAL_USER_READ: &[&str] = &[
+    "officeKit/generation",
+    OFFICE_RENDER,
     "terminal/environment",
     "terminal/list",
     "terminal/shells",
     "workspaceFiles/list",
     "workspaceFiles/read",
+    "workspaceFiles/readBytes",
     "workspaceFiles/stat",
 ];
 const TERMINAL_USER_STREAMS: &[&str] = &[
@@ -176,9 +184,10 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         .get("terminal_user")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if terminal_user.is_some() && !matches!(auth, Auth::Accounts(_)) {
+    let approval_user = approval_user(&config).map(str::to_owned);
+    if (terminal_user.is_some() || approval_user.is_some()) && !matches!(auth, Auth::Accounts(_)) {
         return Err(Failure::refused(
-            "Web terminal access requires Gateway accounts",
+            "Terminal and tool approval grants require Gateway accounts",
         ));
     }
     let directory = tempfile::Builder::new()
@@ -199,6 +208,7 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         origin: endpoint.to_owned(),
         auth,
         terminal_user,
+        approval_user,
         config_path: path.clone(),
         client,
         socket,
@@ -253,6 +263,7 @@ struct Gateway {
     origin: String,
     auth: Auth,
     terminal_user: Option<String>,
+    approval_user: Option<String>,
     config_path: PathBuf,
     client: reqwest::Client,
     socket: PathBuf,
@@ -340,7 +351,7 @@ impl Gateway {
             PendingEvent::Approval => Some(client).filter(|_| {
                 outcome["kind"] == "result"
                     && matches!(outcome["value"].as_str(), Some("allowed-once" | "rejected"))
-                    && self.terminal_allowed(&authorized.principal)
+                    && self.approval_allowed(&authorized.principal)
             }),
         }
     }
@@ -353,6 +364,13 @@ impl Gateway {
                 .is_ok_and(|config| {
                     config.get("terminal_user").and_then(Value::as_str) == Some(user)
                 })
+    }
+
+    fn approval_allowed(&self, user: &str) -> bool {
+        self.approval_user.as_deref() == Some(user)
+            && regular(&self.config_path)
+                .and_then(super::read_config)
+                .is_ok_and(|config| approval_user(&config) == Some(user))
     }
 
     fn authenticate(&self, client: &Client) -> std::result::Result<String, Denied> {
@@ -491,6 +509,12 @@ impl Gateway {
             .request(request.client.method.clone(), format!("{UPSTREAM}{target}"))
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, UPSTREAM);
+        let response_limit = if target.strip_prefix("/api/") == Some(OFFICE_RENDER) {
+            call = call.timeout(OFFICE_RENDER_TIMEOUT);
+            OFFICE_RENDER_MAX_RESPONSE
+        } else {
+            MAX_RESPONSE
+        };
         if let Some((content_type, body)) = body {
             call = call.header(header::CONTENT_TYPE, content_type).body(body);
         }
@@ -507,7 +531,7 @@ impl Gateway {
         let mut stream = reply;
         let mut output = Vec::new();
         while let Some(chunk) = stream.chunk().await.map_err(|_| Error::Backend)? {
-            if MAX_RESPONSE - output.len() < chunk.len() {
+            if response_limit - output.len() < chunk.len() {
                 return Err(Error::Backend);
             }
             output.extend_from_slice(&chunk);

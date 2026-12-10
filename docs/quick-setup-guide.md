@@ -11,7 +11,7 @@ For one VM, start with this host configuration.
 ## Before you start
 
 - Use a 64-bit ARM64 or x86_64 Debian, Ubuntu or Raspberry Pi OS host with systemd and root or `sudo` access. The ARM64 release includes the Raspberry Pi 4 snapshot fix.
-- Verification on x86_64 is pending.
+- VMNook was tested on Raspberry Pi 4 (ARM64) and Intel Core i5 (x86_64). [Tested configurations and results](../RELEASE-NOTES.md#v022--2026-12-09)
 - Leave memory for the host. A 4 GiB ARM64 reference host ran two idle guests in [capacity tests](testing.md#capacity-and-start-to-ready-latency).
 - Use a trusted network between the browser and the host. Have a DeepSeek API key ready for the first prompt. The example sends model requests directly to DeepSeek from the guest.
 
