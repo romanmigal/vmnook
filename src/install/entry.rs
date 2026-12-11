@@ -13,6 +13,7 @@ use std::time::Duration;
 
 const WATCHER: &str = include_str!("vm-lifecycle.service");
 const GATEWAY: &str = include_str!("harness-gateway@.service");
+const PORTAL: &str = include_str!("vmnook-gateway-portal.service");
 const MANAGED: &str = "# Managed by vmnook host install-vmnook-entry\n";
 const WATCHER_UNIT: &str = "vm-lifecycle.service";
 const PROXY_UNIT: &str = "vmnook-model-proxy.service";
@@ -109,6 +110,9 @@ pub(super) fn run(host: &Host, ssd: &Path, dry_run: bool, preserve_services: boo
         }
     }
     let watch = host.units.join(WATCHER_UNIT);
+    let portal_unit = crate::gateway::portal::UNIT;
+    let portal = host.units.join(portal_unit);
+    let portal_masked = masked(host, portal_unit)?;
     let watcher_masked = preserve_services && masked(host, WATCHER_UNIT)?;
     let enable_watcher = !watcher_masked
         && (!preserve_services
@@ -120,6 +124,7 @@ pub(super) fn run(host: &Host, ssd: &Path, dry_run: bool, preserve_services: boo
     for (path, template, masked) in [
         (&watch, WATCHER, watcher_masked),
         (&gateway_unit, GATEWAY, gateway_masked),
+        (&portal, PORTAL, portal_masked),
     ] {
         if masked {
             continue;
@@ -231,6 +236,9 @@ pub(super) fn run(host: &Host, ssd: &Path, dry_run: bool, preserve_services: boo
         }
     }
     action(host, &["daemon-reload"], dry_run)?;
+    if !portal_masked {
+        action(host, &["enable", portal_unit], dry_run)?;
+    }
     let watch_command =
         format!("/usr/local/bin/vmnook host vm-lifecycle --config {config_value} watch");
     if enable_watcher && !dry_run {
@@ -279,6 +287,18 @@ pub(super) fn run(host: &Host, ssd: &Path, dry_run: bool, preserve_services: boo
             }
         }
         action(host, &["enable", "--now", &unit], dry_run)?;
+    }
+    if !portal_masked {
+        if preserve_services
+            && ctl(host, &["is-active", "--quiet", portal_unit], false)?
+                .status
+                .success()
+        {
+            action(host, &["restart", "--no-block", portal_unit], dry_run)?;
+        }
+        if !dry_run && !gateways.is_empty() {
+            crate::gateway::portal::start_if_enabled(host);
+        }
     }
     for unit in enabled {
         action(host, &["disable", &unit], dry_run)?;

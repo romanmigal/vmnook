@@ -36,7 +36,7 @@ case "$*" in
         printf '%s\n' harness-gateway@always.service harness-gateway@disabled.service harness-gateway@manual.service ;;
     'show -p FragmentPath --value harness-gateway@'*)
         printf '%s\n' /etc/systemd/system/harness-gateway@.service ;;
-    'is-enabled harness-gateway@always.service')
+    'is-enabled harness-gateway@always.service'|'is-enabled vmnook-gateway-portal.service')
         printf 'enabled\n' ;;
     'is-active --quiet harness-gateway@always.service'|'is-active --quiet harness-gateway@disabled.service')
         exit 3 ;;
@@ -93,7 +93,8 @@ case "$*" in
     'host install-vmnook-entry --preserve-gateway-state')
         test "$(cat /etc/vm-lifecycle.json)" = '{"vms":{}}'
         printf '# Managed by vmnook host install-vmnook-entry\n' > /etc/systemd/system/vm-lifecycle.service
-        cp /etc/systemd/system/vm-lifecycle.service /etc/systemd/system/harness-gateway@.service ;;
+        cp /etc/systemd/system/vm-lifecycle.service /etc/systemd/system/harness-gateway@.service
+        cp /etc/systemd/system/vm-lifecycle.service /etc/systemd/system/vmnook-gateway-portal.service ;;
     'host install-vmnook-entry') exit 1 ;;
     'suspend demo') test ! -f /fixtures/busy; rm /fixtures/running; touch /fixtures/stop-backup ;;
     uninstall) exec sh /usr/local/lib/vmnook/install.sh --uninstall ;;
@@ -266,6 +267,7 @@ test -e /etc/systemd/system/firecracker-demo.service
 test ! -e /etc/vmnook/package/units/firecracker-demo.service
 grep -Fxq 'enable harness-gateway@always.service' /fixtures/systemctl.log
 grep -Fxq 'start harness-gateway@manual.service' /fixtures/systemctl.log
+grep -Fxq 'enable --now vmnook-gateway-portal.service' /fixtures/systemctl.log
 if grep -Eq '^(start|enable --now) harness-gateway@always\.service$|^(start|enable( --now)?) harness-gateway@disabled\.service$|^enable( --now)? harness-gateway@manual\.service$' /fixtures/systemctl.log; then
     exit 1
 fi

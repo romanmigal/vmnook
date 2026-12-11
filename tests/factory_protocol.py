@@ -574,6 +574,7 @@ esac""",
     watcher = root / "etc/systemd/system/vm-lifecycle.service"
     result = run("host", "install-vmnook-entry", "--dry-run")
     assert result.returncode == 0 and "disable firecracker-detached.service" in result.stdout, result
+    assert "enable vmnook-gateway-portal.service" in result.stdout, result
     assert not watcher.exists() and boot_enabled.exists()
     dead_watcher = root / "tmp/watcher-died-after-enable"
     dead_watcher.touch()
@@ -582,6 +583,8 @@ esac""",
     dead_watcher.unlink()
     result = run("host", "install-vmnook-entry")
     assert result.returncode == 0 and watcher.is_file() and not boot_enabled.exists(), result
+    portal = root / "etc/systemd/system/vmnook-gateway-portal.service"
+    assert "ExecStart=/usr/local/bin/vmnook host harness-portal --config-dir /etc/harness-gateway" in portal.read_text()
     inode = watcher.stat().st_ino
     assert "ExecStart=/usr/local/bin/vmnook host vm-lifecycle --config /etc/vm-lifecycle.json watch" in watcher.read_text()
     result = run("host", "install-vmnook-entry")
@@ -715,6 +718,10 @@ esac""",
         reservation.bind(("127.0.0.1", 0))
         origin = f"https://localhost:{reservation.getsockname()[1]}"
     setup = ["gateway", "setup", assigned, "--user", "fixture", "--listen", "127.0.0.1", "--origin", origin]
+    for port_option in (("--port", "8440"), ("--origin", "https://localhost:8440")):
+        reserved = run(*setup[:-2], *port_option)
+        assert reserved.returncode == 3 and "Port 8440 is reserved" in reserved.stderr, reserved
+        assert not assigned_config.exists() and not pending_path.exists()
     invalid_tls = run(*setup, "--certificate", "/etc/harness-gateway/host.crt")
     assert invalid_tls.returncode == 3 and "Specify both --certificate and --key" in invalid_tls.stderr, invalid_tls
     failure = root / "tmp/fail-gateway-enable"

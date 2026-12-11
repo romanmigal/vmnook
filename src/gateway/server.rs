@@ -1601,7 +1601,7 @@ fn redirect(path: &'static str) -> Response {
         .insert(header::LOCATION, HeaderValue::from_static(path));
     reply
 }
-fn form(status: StatusCode, title: &str, form: &str) -> Response {
+pub(super) fn form(status: StatusCode, title: &str, form: &str) -> Response {
     let mut reply = html(
         status,
         format!(

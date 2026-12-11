@@ -1,0 +1,19 @@
+# Managed by vmnook host install-vmnook-entry
+[Unit]
+Description=VMNook Gateway sign-in
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=@GATEWAY@/users.yaml
+ConditionPathExistsGlob=@GATEWAY@/*.json
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/vmnook host harness-portal --config-dir @GATEWAY@
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

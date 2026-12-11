@@ -53,7 +53,7 @@ impl Identity {
         let root_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
         let scoped_key = hmac::sign(&root_key, scope.as_bytes());
         let identity = Self {
-            cookie_name: format!("__Host-Harness-{}", sha256(scope.as_bytes())),
+            cookie_name: cookie_name(&scope),
             store: store.into(),
             vm: vm.into(),
             key: hmac::Key::new(hmac::HMAC_SHA256, scoped_key.as_ref()),
@@ -179,6 +179,16 @@ impl Identity {
             .remove(nonce)
             .map(|session| session.principal)
     }
+}
+
+pub(crate) fn session_cookie_name(origin: &str, vm: &str) -> Option<String> {
+    python_json(&[origin, vm], true)
+        .ok()
+        .map(|scope| cookie_name(&scope))
+}
+
+fn cookie_name(scope: &str) -> String {
+    format!("__Host-Harness-{}", sha256(scope.as_bytes()))
 }
 
 fn decode_hex(input: &str, output: &mut [u8]) {

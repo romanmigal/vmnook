@@ -1,9 +1,12 @@
 # VMNook release notes
 
-## v0.2.3 · Draft
+## v0.2.4 · 2026-12-11
 
+- Added a shared HTTPS sign-in page for the Gateways on each host. Open port `8440`, enter the VM name and your Gateway credentials, and continue to that VM's workspace. The installer enables the portal automatically. [Configure the shared sign-in page](docs/lan-gateway.md#shared-sign-in-on-one-host)
 - New Gateways grant the first account access to the web terminal, Files, and manual tool approvals by default. Hosts can disable terminal and approval access independently for future Gateways.
 - Fixed binary file and Office previews in Files. Office rendering has a dedicated timeout and response limit. New guest templates include the LibreOffice WASM engine and Liberation fonts.
+
+[Published v0.2.4 release](https://github.com/romanmigal/vmnook/releases/tag/v0.2.4)
 
 ## v0.2.2 · 2026-12-09
 

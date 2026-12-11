@@ -14,6 +14,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+pub mod portal;
 pub mod server;
 pub mod setup;
 

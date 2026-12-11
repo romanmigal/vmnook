@@ -135,7 +135,7 @@ sudo ss -ltn 'sport = :8443'
 
 The first command lists host IPv4 addresses. Choose a private LAN or VPN address that your browser can reach.
 
-The second command checks for TCP listeners on port 8443. If it prints only the table header, no TCP socket is listening on that port. If it lists a listener, choose another port and use it in both the check and the setup command below. Before starting the Gateway, restrict incoming traffic to that port to trusted clients in the host firewall and any VPS firewall.
+The second command checks for TCP listeners on port 8443. If it prints only the table header, no TCP socket is listening on that port. If it lists a listener, choose another port and use it in both the check and the setup command below. Reserve port `8440` for the shared sign-in page. Restrict incoming traffic to both ports to trusted clients in the host firewall and any VPS firewall.
 
 ### 3.4. Set up the HTTPS Gateway
 
@@ -148,6 +148,8 @@ sudo vmnook gateway setup demo --user demo-user --port 8443 \
 Setup starts an HTTPS Gateway for `demo` on the chosen address and port and creates the browser account `demo-user`. Enter a separate Gateway password at the prompt. Setup prints the HTTPS URL and, if it creates a self-signed certificate, the path to the public certificate.
 
 ## 4. Open the workspace
+
+Use the [shared sign-in page](lan-gateway.md#shared-sign-in-on-one-host) on port `8440` to choose a VM on this host. You can also open the Gateway URL printed during setup.
 
 ### 4.1. Trust the Gateway certificate
 

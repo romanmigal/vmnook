@@ -616,6 +616,7 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
                 .subcommand(console::command())
                 .subcommand(install::permission_command())
                 .subcommand(crate::gateway::check_command())
+                .subcommand(crate::gateway::portal::command())
                 .subcommand(crate::gateway::server::command())
                 .subcommand(crate::factory::template::command())
                 .subcommand(crate::factory::capture::command())
@@ -747,6 +748,7 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
         return finish(match action {
             "check-vm-permissions" => install::check_permissions(args),
             "check-gateway-enrollment" => crate::gateway::check_dispatch(args),
+            "harness-portal" => crate::gateway::portal::dispatch(args),
             "harness-gateway" => crate::gateway::server::dispatch(args),
             "check-guest-template" => crate::factory::template::dispatch(args),
             "vmnook-template" => crate::factory::capture::dispatch(&Host::default(), args),

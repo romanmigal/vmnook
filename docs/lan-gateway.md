@@ -2,6 +2,22 @@
 
 The Gateway serves the Harness UI over HTTPS. One origin is assigned to one VM. The Gateway checks the account and forwards allowed requests through managed SSH to Harness on the guest's loopback interface.
 
+## Shared sign-in on one host
+
+VMNook installs a shared sign-in page on HTTPS port `8440`. It starts when the host has a configured Gateway. For example, if the Gateway URLs use `https://192.0.2.10`, open `https://192.0.2.10:8440`. Enter the VM name, Gateway username and password. VMNook looks up the VM's current Gateway configuration, signs in there, and redirects the browser to the workspace.
+
+Use the same IPv4 listen address and the same IP address or DNS name in the Gateway origins on that host. At startup the portal uses the first Gateway with usable TLS files, in VM name order. The browser shares the session cookie across HTTPS ports on that address. Newly configured Gateways appear automatically. After changing the listen address, hostname or TLS certificate, run `sudo systemctl restart vmnook-gateway-portal.service`. Direct Gateway URLs also work.
+
+VMNook reserves port `8440` when setting up a new Gateway. Allow access to the portal port from trusted clients in the host firewall. If an existing Gateway or another service already uses `8440`, run `sudo systemctl edit vmnook-gateway-portal.service` and set a free port, for example `9440`.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/vmnook host harness-portal --config-dir /etc/harness-gateway --port 9440
+```
+
+Run `sudo systemctl restart vmnook-gateway-portal.service` and open the sign-in page on the new port.
+
 ## Personal accounts
 
 Install the host services using the [quick setup guide](quick-setup-guide.md). With the VM stopped, enrolled and assigned a slot, choose a free HTTPS port. Run setup with an initial account and enter its password at the prompt.

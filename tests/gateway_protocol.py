@@ -238,6 +238,67 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
             "Content-Type":"application/x-www-form-urlencoded","Origin":origin,
         })
 
+    def check_portal():
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            portal_port = reservation.getsockname()[1]
+        portal_origin = f"https://localhost:{portal_port}"
+
+        def portal_request(method="GET", body=None, *, source=portal_origin):
+            headers = {"Content-Type":"application/x-www-form-urlencoded", "Origin":source} if body else {}
+            link = http.client.HTTPSConnection("localhost", portal_port, context=tls, timeout=5)
+            try:
+                link.request(method, "/login", body, headers)
+                response = link.getresponse()
+                return response.status, {key.lower():value for key, value in response.getheaders()}, response.read()
+            finally:
+                link.close()
+
+        def credentials(name, secret=password, username="fixture"):
+            return urllib.parse.urlencode({"vm":name, "username":username, "password":secret.decode()})
+
+        broken = gateway_dir / "aaa-broken.json"
+        broken.write_text(json.dumps({**json.loads(config.read_bytes()), "certificate":"/missing.crt"}))
+        with subprocess.Popen([*public[:-1], "/usr/local/bin/vmnook", "host", "harness-portal", "--port", str(portal_port)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        status, headers, page = portal_request()
+                        assert status == 200 and b'name="vm"' in page, page
+                        assert headers["referrer-policy"] == "same-origin"
+                        break
+                    except ConnectionError:
+                        if process.poll() is not None or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                assert portal_request("POST", credentials(vm), source="https://other.invalid")[0] == 403
+                assert portal_request("POST", credentials(vm), source="null")[0] == 403
+                assert portal_request("POST", credentials("../outside"))[0] == 401
+                assert portal_request("POST", credentials("missing"))[0] == 401
+                assert portal_request("POST", credentials(vm, b"wrong-password"))[0] == 401
+                foreign = {**accounts["fixture"], "vms":["another-vm"]}
+                store.write_text(json.dumps({**accounts, "foreign-fixture":foreign}))
+                try:
+                    assert portal_request("POST", credentials(vm, username="foreign-fixture"))[0] == 401
+                finally:
+                    store.write_text(json.dumps(accounts))
+                status, headers, _ = portal_request("POST", credentials(vm))
+                assert status == 303 and headers["location"] == f"{origin}/", (status, headers)
+                assert headers["cache-control"] == "no-store"
+                cookie = headers["set-cookie"].split(";", 1)[0]
+                envelope = json.dumps({"type":"client-request", "method":"session/list", "rpcId":"portal-test"})
+                status, _, text = request("POST", "/api/session/list", envelope,
+                                          {"Cookie":cookie, "Origin":origin, "Content-Type":"application/json"})
+                assert status == 503 and b"Harness is sleeping" in text, (status, text)
+            finally:
+                process.terminate()
+                _, logs = process.communicate(timeout=10)
+                broken.unlink()
+                assert b"Skipping Gateway aaa-broken for portal TLS" in logs, logs
+                assert password not in logs and b"wrong-password" not in logs, logs
+
     @contextmanager
     def websocket(token):
         with tls.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5),
@@ -266,6 +327,7 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert request()[0] == 303
                     assert request(path="/login", headers={"Host":"wrong.test"})[0] == 421
                     assert request("POST", "/login", headers={"Origin":"https://wrong.test"})[0] == 403
+                    check_portal()
                     status, headers, _ = sign_in()
                     assert status == 303 and headers["location"] == "/", (status, headers)
                     cookie = headers["set-cookie"]

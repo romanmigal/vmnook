@@ -91,6 +91,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         let password = identity::password_verifier()?;
         configure(&options, Some(password))?;
     }
+    super::portal::start_if_enabled(host);
     Ok(0)
 }
 
@@ -132,8 +133,13 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         .transpose()?;
     let old = read_optional(&path)?;
     let existing_config: Option<Config> = old.clone().map(serde_json::from_value).transpose()?;
-    let mut pairs = BTreeSet::new();
     let (hostname, port) = origin(endpoint).unwrap();
+    if port == super::portal::DEFAULT_PORT && old.is_none() && pending.is_none() {
+        return Err(Failure::refused(format!(
+            "Port {port} is reserved for the shared sign-in page; choose another Gateway port"
+        )));
+    }
+    let mut pairs = BTreeSet::new();
     for entry in fs::read_dir(&host.gateway)? {
         let item = entry?.path();
         if item.extension().is_none_or(|ext| ext != "json") {
@@ -762,19 +768,12 @@ fn verify_endpoint(
     socket: SocketAddr,
     leaf: CertificateDer<'static>,
 ) -> Result<()> {
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pin {
-            leaf,
-            algorithms: algorithms(),
-        }))
-        .with_no_client_auth();
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .resolve(host, socket)
         .timeout(Duration::from_secs(1))
         .redirect(reqwest::redirect::Policy::none())
-        .use_preconfigured_tls(config)
+        .use_preconfigured_tls(pinned_tls(leaf))
         .build()
         .map_err(|_| Failure::failed("Unable to create Gateway verification client"))?;
     for _ in 0..20 {
@@ -794,6 +793,16 @@ fn verify_endpoint(
     Err(Failure::failed(
         "Gateway HTTPS sign-in page did not become ready",
     ))
+}
+
+pub(super) fn pinned_tls(leaf: CertificateDer<'static>) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pin {
+            leaf,
+            algorithms: algorithms(),
+        }))
+        .with_no_client_auth()
 }
 
 #[allow(deprecated)]

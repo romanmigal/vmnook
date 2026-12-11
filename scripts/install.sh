@@ -82,7 +82,7 @@ managed_unit() {
     [ -f "$1" ] && regular "$1" || return 1
     name=${1##*/}
     case "$name" in
-        vm-lifecycle.service|harness-gateway@.service)
+        vm-lifecycle.service|harness-gateway@.service|vmnook-gateway-portal.service)
             head -n 1 "$1" | grep -Fxq '# Managed by vmnook host install-vmnook-entry' ;;
         vmnook-alerts.service|vmnook-alerts.timer|vmnook-alert-sink.service)
             case "$name" in
@@ -256,6 +256,9 @@ uninstall() {
     fi
     if managed_unit "$units/vm-lifecycle.service"; then
         pause_unit vm-lifecycle.service
+    fi
+    if managed_unit "$units/vmnook-gateway-portal.service"; then
+        pause_unit vmnook-gateway-portal.service
     fi
     for file in "$units"/vmnook-*.timer "$units"/backup-to-synology.timer; do
         managed_unit "$file" || continue
