@@ -49,6 +49,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`backup status`](#backups)
 - [`backup unpin`](#backups)
 - [`cold-boot`](#start-stop-and-suspend)
+- [`capacity`](#start-stop-and-suspend)
 - [`console`](#local-console)
 - [`create`](#create-and-enroll)
 - [`destroy`](#templates-and-removal)
@@ -223,6 +224,7 @@ After revocation, the guest keeps its resolver configuration and CA so a later g
 
 | Command | What it does |
 | --- | --- |
+| `capacity [COUNT]` | Shows or sets the host's maximum number of running VMs. The default is 2. Choose a value from 1 to 64. |
 | `start NAME` | Boots or resumes an enrolled VM with a network slot. |
 | `stop NAME [--abandon-snapshot]` | Flushes the guest disk and mounted shares before powering off an idle VM. For a suspended VM, `--abandon-snapshot` asks for confirmation and retires its snapshot. |
 | `suspend NAME` | Saves an idle running VM's state and frees runtime capacity. The VM keeps its network slot. |
@@ -233,7 +235,11 @@ After revocation, the guest keeps its resolver configuration and CA so a later g
 
 Stop and suspend require an idle guest. Queued work, an active tracked shell or an unresolved request can block them. Use `status` to inspect the state. If a request reads `uncertain`, see [interrupted turns](runbook.md#interrupted-turns-and-connection-breaks).
 
+Capacity changes apply immediately to start requests, including starts from the Gateway. A lower limit keeps running VMs in their slots and defers further starts until capacity is available.
+
 ```sh
+sudo vmnook capacity
+sudo vmnook capacity 5
 sudo vmnook start demo
 sudo vmnook idle set demo --after 15m
 sudo vmnook suspend demo

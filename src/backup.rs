@@ -251,6 +251,15 @@ pub(crate) fn latest(store: &Path, name: &str) -> io::Result<Option<(String, Off
         .map(|row| (row.id, row.time)))
 }
 
+pub(crate) fn check_generation(store: &Path, vm: &str, id: &str) -> Result<()> {
+    if generation_time(id).is_some_and(|time| time > OffsetDateTime::now_utc()) {
+        return Err(Failure::failed(format!(
+            "Backup {id} is dated in the future; check the host clock"
+        )));
+    }
+    restore::verify_generation(store, vm, id, false)
+}
+
 fn generations(store: &Path, name: &str) -> io::Result<Vec<Backup>> {
     let entries = match store.join(name).read_dir() {
         Ok(entries) => entries,
@@ -355,6 +364,11 @@ pub fn inspect(
         println!("store: {} ({kind}, available)", store.display());
         return Ok(3);
     };
+    if let Err(error) = check_generation(store, name, &last.id) {
+        println!("{name}: invalid backup {}: {}", last.id, error.message);
+        println!("store: {} ({kind}, available)", store.display());
+        return Ok(3);
+    }
     let limit = max_age.unwrap_or(if classify_local { "26" } else { "192" });
     let age = (OffsetDateTime::now_utc() - last.time).as_seconds_f64();
     let overdue = age >= limit.parse::<f64>().unwrap_or(f64::INFINITY) * 3600.0;
@@ -442,4 +456,43 @@ fn read_timer(host: &Host) -> Option<[String; 3]> {
                 .unwrap_or_else(|| "unknown".into())
         }),
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fixture_backup(store: &Path, id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let vm = store.join("demo");
+    let generation = vm.join(id);
+    let mut metadata = serde_json::Map::new();
+    for (relative, bytes) in [
+        ("vm/vm.json", r#"{"name":"demo"}"#),
+        (
+            "vm/firecracker.json",
+            r#"{"drives":[{"drive_id":"rootfs"}]}"#,
+        ),
+        ("vm/network.sh", "#!/bin/sh"),
+        ("vm/.lifecycle/registry.json", r#"{"phase":"stopped"}"#),
+        ("systemd/firecracker-demo.service", "[Unit]"),
+        ("systemd/firecracker-network-demo.service", "[Unit]"),
+    ] {
+        let path = generation.join("metadata").join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        metadata.insert(
+            relative.into(),
+            json!({"mode":384,"sha256":crate::identity::sha256(bytes.as_bytes())}),
+        );
+    }
+    let bytes = b"disk";
+    let digest = crate::identity::sha256(bytes);
+    let chunk = generation.join("chunks").join(&digest);
+    fs::create_dir_all(chunk.parent().unwrap()).unwrap();
+    fs::write(&chunk, bytes).unwrap();
+    platform::write_json(
+        &generation.join("manifest.json"),
+        &json!({
+            "schema":2, "chunk_size":4, "size":8, "chunks":[digest, null], "metadata":metadata
+        }),
+    )
+    .unwrap();
+    (generation, chunk)
 }

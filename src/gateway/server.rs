@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_tungstenite::tungstenite::{
     Message as UpstreamMessage, client::IntoClientRequest, protocol::WebSocketConfig,
 };
@@ -194,13 +195,6 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         .prefix("harness-")
         .tempdir_in("/run")?;
     let socket = directory.path().join("guest.sock");
-    let client = reqwest::Client::builder()
-        .unix_socket(socket.as_path())
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| Failure::failed(error.to_string()))?;
     let listener = TcpListener::bind((address, port))?;
     let app = Arc::new(Gateway {
         name: name.to_owned(),
@@ -210,9 +204,8 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         terminal_user,
         approval_user,
         config_path: path.clone(),
-        client,
         socket,
-        web_cookie: tokio::sync::Mutex::new(None),
+        upstream: tokio::sync::Mutex::new(UpstreamCache::default()),
         event_clients: Mutex::new(HashMap::new()),
         startup: Mutex::new(None),
         login_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -265,14 +258,114 @@ struct Gateway {
     terminal_user: Option<String>,
     approval_user: Option<String>,
     config_path: PathBuf,
-    client: reqwest::Client,
     socket: PathBuf,
-    web_cookie: tokio::sync::Mutex<Option<(Value, String)>>,
+    upstream: tokio::sync::Mutex<UpstreamCache>,
     event_clients: Mutex<HashMap<String, Weak<EventClient>>>,
     startup: Mutex<Option<Startup>>,
     login_slots: Arc<tokio::sync::Semaphore>,
     upload_slots: tokio::sync::Semaphore,
     invalid_audit: Mutex<HashMap<(std::net::IpAddr, Option<String>), Instant>>,
+}
+
+// A pooled connection owns an SSH tunnel to one particular VM process.
+// Keep the credentials and the pool together, including during a refresh.
+struct Upstream {
+    process: Value,
+    generation: String,
+    cookie: String,
+    client: reqwest::Client,
+}
+
+impl Upstream {
+    fn matches(&self, process: &Value, generation: &str) -> bool {
+        &self.process == process && self.generation == generation
+    }
+
+    async fn send(
+        &self,
+        request: &Authorized,
+        target: &str,
+        body: Option<(&'static str, Bytes)>,
+    ) -> WebResult<Response> {
+        let mut call = self
+            .client
+            .request(request.client.method.clone(), format!("{UPSTREAM}{target}"))
+            .header(header::COOKIE, &self.cookie)
+            .header(header::ORIGIN, UPSTREAM);
+        let response_limit = if target.strip_prefix("/api/") == Some(OFFICE_RENDER) {
+            call = call.timeout(OFFICE_RENDER_TIMEOUT);
+            OFFICE_RENDER_MAX_RESPONSE
+        } else {
+            MAX_RESPONSE
+        };
+        if let Some((content_type, body)) = body {
+            call = call.header(header::CONTENT_TYPE, content_type).body(body);
+        }
+        let reply = call.send().await.map_err(|_| Error::Backend)?;
+        let status = reply.status();
+        if status.is_redirection() || status == StatusCode::UNAUTHORIZED {
+            return Err(Error::Backend);
+        }
+        let content = reply
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
+        let mut stream = reply;
+        let mut output = Vec::new();
+        while let Some(chunk) = stream.chunk().await.map_err(|_| Error::Backend)? {
+            if response_limit - output.len() < chunk.len() {
+                return Err(Error::Backend);
+            }
+            output.extend_from_slice(&chunk);
+        }
+        Ok(response(status, content, output))
+    }
+}
+
+#[derive(Default)]
+struct UpstreamCache {
+    entry: Option<Arc<Upstream>>,
+}
+
+impl UpstreamCache {
+    fn refresh(
+        &mut self,
+        socket: &Path,
+        process: Value,
+        generation: &str,
+        cookie: String,
+    ) -> WebResult<Arc<Upstream>> {
+        let client = match &self.entry {
+            Some(current) if current.matches(&process, generation) => current.client.clone(),
+            _ => reqwest::Client::builder()
+                .unix_socket(socket)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|_| Error::Backend)?,
+        };
+        let entry = Arc::new(Upstream {
+            process,
+            generation: generation.to_owned(),
+            cookie,
+            client,
+        });
+        self.entry = Some(entry.clone());
+        Ok(entry)
+    }
+
+    fn invalidate(&mut self, failed: &Arc<Upstream>) {
+        // The request may have finished after another wake or cookie refresh.
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(entry, failed))
+        {
+            self.entry = None;
+        }
+    }
 }
 
 enum Startup {
@@ -300,8 +393,9 @@ struct Authorized {
 }
 
 struct EventClient {
+    process: Value,
     authorized: Arc<Authorized>,
-    pending: Mutex<HashMap<String, PendingEvent>>,
+    pending: Mutex<HashMap<String, Arc<AsyncMutex<PendingEvent>>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -327,13 +421,13 @@ impl From<Denied> for Error {
 }
 
 impl Gateway {
-    fn event_client(
+    fn claim_event(
         &self,
         authorized: &Authorized,
         client_id: &str,
         event_id: &str,
         outcome: &Value,
-    ) -> Option<Arc<EventClient>> {
+    ) -> Option<(Arc<EventClient>, OwnedMutexGuard<PendingEvent>)> {
         let client = self
             .event_clients
             .lock()
@@ -345,15 +439,24 @@ impl Gateway {
         {
             return None;
         }
-        let event = client.pending.lock().unwrap().get(event_id).copied()?;
-        match event {
-            PendingEvent::Question => Some(client),
-            PendingEvent::Approval => Some(client).filter(|_| {
-                outcome["kind"] == "result"
-                    && matches!(outcome["value"].as_str(), Some("allowed-once" | "rejected"))
-                    && self.approval_allowed(&authorized.principal)
-            }),
+        // Reserve only this answer, through the guest's acknowledgement.
+        // Reject a concurrent answer instead of queuing it for a later replay.
+        let event = client
+            .pending
+            .lock()
+            .unwrap()
+            .get(event_id)?
+            .clone()
+            .try_lock_owned()
+            .ok()?;
+        if matches!(*event, PendingEvent::Approval)
+            && !(outcome["kind"] == "result"
+                && matches!(outcome["value"].as_str(), Some("allowed-once" | "rejected"))
+                && self.approval_allowed(&authorized.principal))
+        {
+            return None;
         }
+        Some((client, event))
     }
 
     fn terminal_allowed(&self, user: &str) -> bool {
@@ -453,7 +556,7 @@ impl Gateway {
         Ok(vm)
     }
 
-    async fn running(&self, request: &Authorized, wait: bool) -> WebResult<(File, String)> {
+    async fn running(&self, request: &Authorized, wait: bool) -> WebResult<(File, Arc<Upstream>)> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let gate = loop {
             if let Some(lock) =
@@ -466,20 +569,20 @@ impl Gateway {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        let mut cache = self.upstream.lock().await;
         let vm = self.running_state(request)?;
-        let mut cache = self.web_cookie.lock().await;
-        let Some((process, value)) = cache.as_ref() else {
+        let Some(entry) = cache.entry.as_ref() else {
             return Err(Error::Sleeping);
         };
-        let value = if process == &vm["process"] {
-            value.clone()
+        let entry = if entry.matches(&vm["process"], &request.generation) {
+            entry.clone()
         } else {
             if !wait {
                 return Err(Error::Busy);
             }
             let host = self.host.clone();
             let name = self.name.clone();
-            let value = tokio::task::spawn_blocking(move || web::cookie(&host, &name))
+            let cookie = tokio::task::spawn_blocking(move || web::cookie(&host, &name))
                 .await
                 .map_err(|_| Error::Backend)?
                 .map_err(|_| {
@@ -488,12 +591,20 @@ impl Gateway {
                         "Harness is starting. Try again shortly.",
                     )
                 })?;
-            *cache = Some((vm["process"].clone(), value.clone()));
-            value
+            let current = self.running_state(request)?;
+            if current["process"] != vm["process"] {
+                return Err(Error::Backend);
+            }
+            cache.refresh(
+                &self.socket,
+                vm["process"].clone(),
+                &request.generation,
+                cookie,
+            )?
         };
         drop(cache);
         self.validate(request)?;
-        Ok((gate, value))
+        Ok((gate, entry))
     }
 
     async fn proxy_running(
@@ -501,43 +612,16 @@ impl Gateway {
         request: &Authorized,
         target: &str,
         body: Option<(&'static str, Bytes)>,
-        wait: bool,
     ) -> WebResult<Response> {
-        let (_gate, cookie) = self.running(request, wait).await?;
-        let mut call = self
-            .client
-            .request(request.client.method.clone(), format!("{UPSTREAM}{target}"))
-            .header(header::COOKIE, cookie)
-            .header(header::ORIGIN, UPSTREAM);
-        let response_limit = if target.strip_prefix("/api/") == Some(OFFICE_RENDER) {
-            call = call.timeout(OFFICE_RENDER_TIMEOUT);
-            OFFICE_RENDER_MAX_RESPONSE
-        } else {
-            MAX_RESPONSE
-        };
-        if let Some((content_type, body)) = body {
-            call = call.header(header::CONTENT_TYPE, content_type).body(body);
+        let document = target == "/";
+        let (_gate, upstream) = self.running(request, !document).await?;
+        let reply = upstream.send(request, target, body).await;
+        if document && reply.is_err() {
+            self.upstream.lock().await.invalidate(&upstream);
         }
-        let reply = call.send().await.map_err(|_| Error::Backend)?;
-        let status = reply.status();
-        if status.is_redirection() || status == StatusCode::UNAUTHORIZED {
-            return Err(Error::Backend);
-        }
-        let content = reply
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
-        let mut stream = reply;
-        let mut output = Vec::new();
-        while let Some(chunk) = stream.chunk().await.map_err(|_| Error::Backend)? {
-            if response_limit - output.len() < chunk.len() {
-                return Err(Error::Backend);
-            }
-            output.extend_from_slice(&chunk);
-        }
+        let reply = reply?;
         self.validate(request)?;
-        Ok(response(status, content, output))
+        Ok(reply)
     }
 
     async fn page(self: &Arc<Self>, request: Arc<Authorized>, retry: bool) -> WebResult<Response> {
@@ -563,11 +647,10 @@ impl Gateway {
                 _ => *startup = None,
             }
         }
-        match self.proxy_running(&request, "/", None, false).await {
+        match self.proxy_running(&request, "/", None).await {
             Ok(reply) => return Ok(reply),
             Err(Error::Sleeping | Error::Busy) => (),
             Err(Error::Backend) => {
-                *self.web_cookie.lock().await = None;
                 return Err(Error::Http(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Harness connection failed. Reload to retry.",
@@ -600,20 +683,22 @@ impl Gateway {
                         .map_err(|_| Failure::refused("Gateway access changed"))
                 },
             );
-            let mut startup = gateway.startup.lock().unwrap();
-            *startup = match result {
-                Ok(cookie) => {
-                    *gateway.web_cookie.blocking_lock() = Some(cookie);
-                    None
-                }
+            let outcome = match result {
+                Ok((_gate, process, cookie)) => gateway
+                    .upstream
+                    .blocking_lock()
+                    .refresh(&gateway.socket, process, &request.generation, cookie)
+                    .err()
+                    .map(|_| Startup::Failed(false)),
                 Err(error) => match gateway.authenticate(&request.client) {
                     Err(denial) => {
                         gateway.audit(&request.client, denial.outcome, denial.principal.as_deref());
                         None
                     }
-                    Ok(_) => Some(Startup::Failed(error.message.contains("VM limit reached"))),
+                    Ok(_) => Some(Startup::Failed(web::at_capacity(&error))),
                 },
             };
+            *gateway.startup.lock().unwrap() = outcome;
         });
         Ok(starting_page(mode, Duration::ZERO))
     }
@@ -796,9 +881,7 @@ async fn route(
         } else {
             path
         };
-        return gateway
-            .proxy_running(&authorized, &target, None, true)
-            .await;
+        return gateway.proxy_running(&authorized, &target, None).await;
     }
     if client.method == Method::POST && path == UPLOAD {
         return upload_image(gateway, &authorized, &query, request).await;
@@ -859,7 +942,7 @@ async fn upload_image(
         .await
         .map_err(|_| Error::Http(StatusCode::REQUEST_TIMEOUT, "Image upload timed out"))??;
     gateway
-        .proxy_running(authorized, &target, Some((OCTET_STREAM, data)), true)
+        .proxy_running(authorized, &target, Some((OCTET_STREAM, data)))
         .await
 }
 
@@ -985,12 +1068,14 @@ async fn rpc(
         let args = &envelope["payload"]["args"];
         let client_id = args["clientId"].as_str().ok_or_else(restricted)?;
         let event_id = args["eventId"].as_str().ok_or_else(restricted)?;
-        let client = gateway
-            .event_client(&authorized, client_id, event_id, &args["outcome"])
+        // Admission can wait. Check the live stream, grant and process after it.
+        let (_gate, upstream) = gateway.running(&authorized, true).await?;
+        let (client, event) = gateway
+            .claim_event(&authorized, client_id, event_id, &args["outcome"])
+            .filter(|(client, _)| client.process == upstream.process)
             .ok_or_else(restricted)?;
-        let reply = gateway
-            .proxy_running(&authorized, path, Some((JSON, body)), true)
-            .await?;
+        let reply = upstream.send(&authorized, path, Some((JSON, body))).await?;
+        gateway.validate(&authorized)?;
         if !reply.status().is_success() {
             return Ok(reply);
         }
@@ -1003,7 +1088,13 @@ async fn rpc(
             && ack["rpcId"] == envelope["rpcId"]
             && ack["result"]["ok"] == true
         {
-            client.pending.lock().unwrap().remove(event_id);
+            let mut pending = client.pending.lock().unwrap();
+            if pending
+                .get(event_id)
+                .is_some_and(|current| Arc::ptr_eq(current, OwnedMutexGuard::mutex(&event)))
+            {
+                pending.remove(event_id);
+            }
         }
         return Ok(Response::from_parts(parts, Body::from(output)));
     }
@@ -1012,7 +1103,7 @@ async fn rpc(
     }
     if read {
         let reply = gateway
-            .proxy_running(&authorized, path, Some((JSON, body)), true)
+            .proxy_running(&authorized, path, Some((JSON, body)))
             .await?;
         if account_commands && method == "commands/list" && reply.status().is_success() {
             return add_suspend_command(reply, &envelope["rpcId"]).await;
@@ -1057,6 +1148,10 @@ async fn rpc(
         web::SubmissionError::Rejected(_) => Error::Http(
             StatusCode::BAD_GATEWAY,
             "The managed guest rejected the request. Check that the guest helper supports this operation.",
+        ),
+        web::SubmissionError::Failed(error) if web::at_capacity(&error) => Error::Http(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Running VM limit reached. The request was not sent. Try again when a slot is free.",
         ),
         web::SubmissionError::Failed(_) => Error::Http(
             StatusCode::BAD_GATEWAY,
@@ -1175,14 +1270,15 @@ async fn observe(
     authorized: Arc<Authorized>,
     ws: WebSocketUpgrade,
 ) -> WebResult<Response> {
-    let (_gate, cookie) = gateway.running(&authorized, true).await?;
+    let (_gate, upstream) = gateway.running(&authorized, true).await?;
+    let process = upstream.process.clone();
     let mut request = "ws://127.0.0.1:8765/api/remote.mux"
         .into_client_request()
         .map_err(|_| Error::Backend)?;
     let headers = request.headers_mut();
     headers.insert(
         header::COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| Error::Backend)?,
+        HeaderValue::from_str(&upstream.cookie).map_err(|_| Error::Backend)?,
     );
     headers.insert(header::ORIGIN, HeaderValue::from_static(UPSTREAM));
     let stream = UnixStream::connect(&gateway.socket)
@@ -1203,7 +1299,8 @@ async fn observe(
         .max_message_size(MAX_REQUEST)
         .max_frame_size(MAX_REQUEST)
         .on_upgrade(move |mut browser| async move {
-            let result = observe_frames(&gateway, &authorized, &mut browser, upstream).await;
+            let result =
+                observe_frames(&gateway, &authorized, &process, &mut browser, upstream).await;
             let (code, reason) = match result {
                 Ok(()) => (1000, ""),
                 Err(Error::Denied(error)) => {
@@ -1229,6 +1326,7 @@ async fn observe(
 async fn observe_frames(
     gateway: &Gateway,
     authorized: &Arc<Authorized>,
+    process: &Value,
     browser: &mut WebSocket,
     mut upstream: tokio_tungstenite::WebSocketStream<UnixStream>,
 ) -> WebResult<()> {
@@ -1238,9 +1336,15 @@ async fn observe_frames(
         .terminal_allowed(&authorized.principal)
         .then(HashSet::new);
     let mut event_streams = HashMap::new();
+    let check_process = || {
+        if gateway.running_state(authorized)?["process"] != *process {
+            return Err(Error::Sleeping);
+        }
+        Ok(())
+    };
     loop {
         tokio::select! {
-            _ = recheck.tick() => gateway.validate(authorized)?,
+            _ = recheck.tick() => check_process()?,
             _ = heartbeat.tick() => {
                 browser.send(Message::Ping(Bytes::new())).await.map_err(|_| Error::Backend)?;
                 upstream.send(UpstreamMessage::Ping(Bytes::new())).await.map_err(|_| Error::Backend)?;
@@ -1257,7 +1361,10 @@ async fn observe_frames(
                             } else if frame["type"] == "cancel" {
                                 event_streams.remove(id);
                             }
-                            let (_gate, _cookie) = gateway.running(authorized, true).await?;
+                            let (_gate, current) = gateway.running(authorized, true).await?;
+                            if current.process != *process {
+                                return Err(Error::Sleeping);
+                            }
                             upstream.send(UpstreamMessage::Text(frame.to_string().into())).await.map_err(|_| Error::Backend)?;
                         }
                     }
@@ -1270,7 +1377,7 @@ async fn observe_frames(
                 }
             }
             incoming = upstream.next() => {
-                gateway.validate(authorized)?;
+                check_process()?;
                 match incoming {
                     Some(Ok(UpstreamMessage::Text(raw))) => {
                         if (!event_streams.is_empty() || terminal_streams.as_ref().is_some_and(|streams| !streams.is_empty()))
@@ -1286,7 +1393,7 @@ async fn observe_frames(
                                 }
                                 Some("item") => {
                                     if let Some(stream) = event_streams.get_mut(id) {
-                                        observe_event(gateway, authorized, stream, &frame["value"]);
+                                        observe_event(gateway, authorized, process, stream, &frame["value"]);
                                     }
                                 }
                                 _ => (),
@@ -1306,6 +1413,7 @@ async fn observe_frames(
 fn observe_event(
     gateway: &Gateway,
     authorized: &Arc<Authorized>,
+    process: &Value,
     stream: &mut Option<Arc<EventClient>>,
     value: &Value,
 ) {
@@ -1314,6 +1422,7 @@ fn observe_event(
         && let Some(client_id) = value["clientId"].as_str()
     {
         let client = Arc::new(EventClient {
+            process: process.clone(),
             authorized: authorized.clone(),
             pending: Mutex::new(HashMap::new()),
         });
@@ -1330,11 +1439,10 @@ fn observe_event(
             client.pending.lock().unwrap().remove(event_id);
         }
         (Some("waterfall"), Some("approval/request")) => {
-            client
-                .pending
-                .lock()
-                .unwrap()
-                .insert(event_id.to_owned(), PendingEvent::Approval);
+            client.pending.lock().unwrap().insert(
+                event_id.to_owned(),
+                Arc::new(AsyncMutex::new(PendingEvent::Approval)),
+            );
         }
         (Some("waterfall"), Some("user-questions/request"))
             if value["request"]["questions"]
@@ -1346,11 +1454,10 @@ fn observe_event(
                             .all(|question| question.get("intent").is_none())
                 }) =>
         {
-            client
-                .pending
-                .lock()
-                .unwrap()
-                .insert(event_id.to_owned(), PendingEvent::Question);
+            client.pending.lock().unwrap().insert(
+                event_id.to_owned(),
+                Arc::new(AsyncMutex::new(PendingEvent::Question)),
+            );
         }
         _ => (),
     }
@@ -1460,6 +1567,33 @@ fn stream_allowed(frame: &Value, id: &str, terminal_streams: Option<&mut HashSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn late_failure_cannot_discard_refreshed_credentials_or_pool() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut cache = UpstreamCache::default();
+        let socket = Path::new("/tmp/gateway-test.sock");
+        let first = json!(["boot", 9, "100"]);
+        let next = json!(["boot", 9, "101"]);
+        let old = cache
+            .refresh(socket, first.clone(), "a", "old".into())
+            .ok()
+            .unwrap();
+        assert!(old.matches(&first, "a"));
+        assert!(!old.matches(&first, "b"));
+        assert!(!old.matches(&next, "a"));
+        let current = cache
+            .refresh(socket, next.clone(), "a", "new".into())
+            .ok()
+            .unwrap();
+        cache.invalidate(&old);
+        let entry = cache.entry.as_ref().unwrap();
+        assert!(entry.matches(&next, "a"));
+        assert_eq!(entry.cookie, "new");
+        cache.invalidate(&current);
+        assert!(cache.entry.is_none());
+    }
 
     #[test]
     fn terminal_uplink_requires_an_open_attachment() {

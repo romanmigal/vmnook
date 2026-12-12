@@ -82,31 +82,24 @@ pub fn wake(
     generation: &str,
     actor: &str,
     authorize: impl Fn() -> Result<()>,
-) -> Result<(Value, String)> {
+) -> Result<(File, Value, String)> {
     let _package = crate::install::release::vm_start_lock(host)?;
     let vm = Vm::open(host, name)?;
-    let _gate = platform::lifecycle_lock(&vm.state)?;
+    let gate = platform::lifecycle_lock(&vm.state)?;
     authorize()?;
     require_assignment(&vm, generation)?;
     let running = vm.state()?["phase"] == "running";
-    let result = vm.start();
+    let result = vm.start(None);
     if !running {
-        let detail = result.as_ref().err().and_then(|error| {
-            error
-                .message
-                .strip_prefix("VM limit reached (")?
-                .split_once(')')?
-                .0
-                .parse::<u64>()
-                .ok()
-        });
-        let (outcome, reason, detail) = match &result {
-            Ok(()) => ("ok", None, json!({})),
-            Err(_) if detail.is_some() => {
-                ("refused", Some("slot_limit"), json!({"holders":detail}))
-            }
-            Err(error) if error.is_refused() => ("refused", None, json!({})),
-            Err(_) => ("failed", None, json!({})),
+        let detail = result
+            .as_ref()
+            .err()
+            .and_then(|error| slot_limit_detail(&error.message));
+        let (outcome, reason, detail) = match (&result, detail) {
+            (Ok(()), _) => ("ok", None, json!({})),
+            (Err(_), Some(detail)) => ("refused", Some("slot_limit"), detail),
+            (Err(error), _) if error.is_refused() => ("refused", None, json!({})),
+            (Err(_), _) => ("failed", None, json!({})),
         };
         crate::audit::emit_as("lifecycle.start", name, actor, outcome, reason, detail);
     }
@@ -115,13 +108,26 @@ pub fn wake(
     loop {
         authorize()?;
         if let Ok(cookie) = cookie(host, name) {
-            return Ok((vm.state()?["process"].clone(), cookie));
+            // Keep admission through publication of the cookie and its pool.
+            return Ok((gate, vm.state()?["process"].clone(), cookie));
         }
         if Instant::now() >= deadline {
             return Err(Failure::failed("Guest Web authentication did not complete"));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn slot_limit_detail(message: &str) -> Option<Value> {
+    let (limit, holders) = message
+        .strip_prefix("VM limit reached (")?
+        .split_once("); slots held by: ")?;
+    let limit = limit.parse::<u8>().ok()?;
+    Some(json!({"limit": limit, "holders": holders.split(", ").count()}))
+}
+
+pub(crate) fn at_capacity(error: &Failure) -> bool {
+    error.is_refused() && slot_limit_detail(&error.message).is_some()
 }
 
 pub(crate) fn submit(
@@ -196,4 +202,17 @@ pub async fn tunnel(host: &Host, name: &str, socket: UnixStream) -> io::Result<(
         .status()
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_limit_audit_counts_all_holders_after_the_limit_is_lowered() {
+        assert_eq!(
+            slot_limit_detail("VM limit reached (1); slots held by: alpha, beta, gamma"),
+            Some(json!({"limit": 1, "holders": 3}))
+        );
+    }
 }

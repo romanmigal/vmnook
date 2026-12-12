@@ -31,7 +31,7 @@ impl From<Failure> for SubmissionError {
     }
 }
 
-fn unresolved(state: &Value) -> bool {
+pub(super) fn unresolved(state: &Value) -> bool {
     matches!(
         state["request"]["status"].as_str(),
         Some("in-flight" | "uncertain")
@@ -123,7 +123,7 @@ pub(super) fn submit(
             return Err(SubmissionError::Blocked);
         }
         if state["phase"] != "running" {
-            let result = vm.start();
+            let result = vm.start(None);
             super::audit("lifecycle.start", name, &result, json!({}));
             result?;
             let deadline = Instant::now() + Duration::from_secs(120);

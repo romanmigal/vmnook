@@ -135,6 +135,8 @@ impl Argument {
                 .action(ArgAction::Append)
                 .value_parser(ValueParser::new(crate::network::internet::dns_name)),
             "duration_seconds" => argument.value_parser(ValueParser::new(duration)),
+            "running_limit" => argument
+                .value_parser(clap::value_parser!(u8).range(1..=i64::from(inspect::NETWORK_SLOTS))),
             "int" if self.choices.is_some() => argument.value_parser(ValueParser::new(slot)),
             "int" => argument.value_parser(ValueParser::new(integer)),
             "positive_hours" => argument.value_parser(ValueParser::new(hours)),
@@ -194,9 +196,9 @@ fn slot(input: &str) -> std::result::Result<u8, String> {
         .parse::<i128>()
         .ok()
         .and_then(|value| u8::try_from(value).ok())
-        .filter(|value| *value < 64)
+        .filter(|value| *value < inspect::NETWORK_SLOTS)
         .ok_or_else(|| {
-            let choices = (0..64)
+            let choices = (0..inspect::NETWORK_SLOTS)
                 .map(|value| value.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -367,6 +369,9 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             args.get_flag("invalidate"),
         ),
         Some(("internet", args)) => crate::network::internet::dispatch(&host, args),
+        Some(("capacity", args)) => {
+            crate::lifecycle::capacity(&host, args.get_one::<u8>("count").copied())
+        }
         Some((verb @ ("start" | "cold-boot"), args)) => crate::lifecycle::start(
             &host,
             args.get_one::<String>("name").unwrap(),

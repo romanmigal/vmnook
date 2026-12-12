@@ -348,44 +348,6 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    fn fixture_backup(store: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        let vm = store.join("demo");
-        let generation = vm.join("20260101T000000Z-000001");
-        let mut metadata = serde_json::Map::new();
-        for (relative, bytes) in [
-            ("vm/vm.json", r#"{"name":"demo"}"#),
-            (
-                "vm/firecracker.json",
-                r#"{"drives":[{"drive_id":"rootfs"}]}"#,
-            ),
-            ("vm/network.sh", "#!/bin/sh"),
-            ("vm/.lifecycle/registry.json", r#"{"phase":"stopped"}"#),
-            ("systemd/firecracker-demo.service", "[Unit]"),
-            ("systemd/firecracker-network-demo.service", "[Unit]"),
-        ] {
-            let path = generation.join("metadata").join(relative);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, bytes).unwrap();
-            metadata.insert(
-                relative.into(),
-                json!({"mode":384,"sha256":crate::identity::sha256(bytes.as_bytes())}),
-            );
-        }
-        let bytes = b"disk";
-        let digest = crate::identity::sha256(bytes);
-        let chunk = generation.join("chunks").join(&digest);
-        fs::create_dir_all(chunk.parent().unwrap()).unwrap();
-        fs::write(&chunk, bytes).unwrap();
-        platform::write_json(
-            &generation.join("manifest.json"),
-            &json!({
-                "schema":2, "chunk_size":4, "size":8, "chunks":[digest, null], "metadata":metadata
-            }),
-        )
-        .unwrap();
-        (generation, chunk)
-    }
-
     fn program(path: &Path, text: &str) {
         fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -436,7 +398,7 @@ mod tests {
             backup_state(&store, "demo", true).unwrap()["state"],
             "missing"
         );
-        let (generation, chunk) = fixture_backup(&store);
+        let (generation, chunk) = crate::backup::fixture_backup(&store, "20260101T000000Z-000001");
 
         let vm = storage.join("vms/demo");
         fs::create_dir_all(vm.join(".lifecycle")).unwrap();

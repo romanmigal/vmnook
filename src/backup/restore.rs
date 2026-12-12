@@ -652,9 +652,13 @@ pub(crate) fn verify_generation(store: &Path, vm: &str, id: &str, checksum: bool
     let source = store.join(vm).join(id);
     let root = directory(&store.join(vm))?;
     let opened = open_relative(&root, Path::new(id), true)?;
-    let manifest = open_relative(&opened, Path::new("manifest.json"), false)?;
-    let data = read_manifest(&source, manifest)?;
-    let entries = open_relative(&opened, Path::new("metadata"), true)?;
+    verify_archive(&opened, &source, vm, checksum)
+}
+
+pub(super) fn verify_archive(opened: &File, source: &Path, vm: &str, checksum: bool) -> Result<()> {
+    let manifest = open_relative(opened, Path::new("manifest.json"), false)?;
+    let data = super::read_manifest_for_vm(source, manifest, vm)?;
+    let entries = open_relative(opened, Path::new("metadata"), true)?;
     for (relative, entry) in data["metadata"].as_object().unwrap() {
         let invalid = || Failure::failed(format!("Missing or corrupt backup metadata: {relative}"));
         let file = open_relative(&entries, Path::new(relative), false).map_err(|_| invalid())?;
@@ -694,9 +698,9 @@ pub(crate) fn verify_generation(store: &Path, vm: &str, id: &str, checksum: bool
         if let Some(digest) = digest
             && verified.insert((size, digest))
         {
-            let file = open_chunk(&opened, &source, size, digest)?;
+            let file = open_chunk(opened, source, size, digest)?;
             if checksum {
-                verify_chunk(file, &source, size, digest, None)?;
+                verify_chunk(file, source, size, digest, None)?;
             }
         }
     }

@@ -224,13 +224,21 @@ fn snapshot(
             vm_root.display()
         )));
     }
-    let _admission = platform::lifecycle_lock(&vm_root.join(".lifecycle"))?;
-    crate::model::proxy_change::require_no_transaction(&vm_root.join(".lifecycle"))?;
     private_directory(store)?;
     let store = store.canonicalize()?;
     let root = store.join(vm);
     private_directory(&root)?;
+    // A NAS copy can hold the store lock for hours. Don't block VM admission
+    // while waiting for it, and reject a VM replaced under the same name.
     let _lock = platform::lock_file(&root.join(".lock"), libc::LOCK_EX, true)?;
+    let _admission = platform::lifecycle_lock(&vm_root.join(".lifecycle"))?;
+    let current = fs::symlink_metadata(&vm_root)?;
+    if (current.dev(), current.ino()) != (vm_info.dev(), vm_info.ino()) {
+        return Err(Failure::refused(format!(
+            "{vm}: VM changed while waiting for backup"
+        )));
+    }
+    crate::model::proxy_change::require_no_transaction(&vm_root.join(".lifecycle"))?;
     stopped(host, vm, interval.is_some())?;
     let mut prior = Vec::new();
     for entry in root.read_dir()? {
@@ -254,9 +262,9 @@ fn snapshot(
     let previous = prior.last().map(PathBuf::as_path);
     let start = OffsetDateTime::now_utc();
     if let Some(interval) = interval.filter(|interval| *interval > 0)
-        && previous
-            .and_then(|path| path.file_name()?.to_str().and_then(generation_time))
-            .is_some_and(|time| (start - time).whole_hours() < interval)
+        && let Some(id) = previous.and_then(|path| path.file_name()?.to_str())
+        && generation_time(id).is_some_and(|time| (start - time).whole_hours() < interval)
+        && super::check_generation(&store, vm, id).is_ok()
     {
         return Ok(None);
     }
@@ -319,6 +327,7 @@ fn snapshot(
     }
     data.sort_all_objects();
     platform::write_json(&base.join("manifest.json"), &data)?;
+    restore::verify_archive(&platform::open_dir(base)?, base, vm, false)?;
     restore::sync_directories(base)?;
     let stamp = OffsetDateTime::now_utc()
         .format(format_description!(
@@ -330,6 +339,11 @@ fn snapshot(
     let _ = staged.keep();
     File::open(&root)?.sync_all()?;
 
+    // A clock correction can sort the new generation before every old one.
+    if previous.is_some_and(|path| path > final_path.as_path()) {
+        eprintln!("{vm}: backup timestamps out of order; pruning deferred, check the host clock");
+        return Ok(Some(final_path));
+    }
     let unpinned: Vec<_> = generations(&store, vm)?
         .into_iter()
         .filter(|row| !row.pin)

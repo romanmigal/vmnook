@@ -6,6 +6,7 @@ Audit records describe host actions and access decisions. They omit secrets, req
 
 ```bash
 sudo vmnook audit log --vm demo --since 24h
+sudo journalctl -t vmnook --grep=lifecycle.capacity_changed --since '24 hours ago'
 ```
 
 The CLI reads the host journal's `vmnook` tag and structured audit lines from `harness-gateway@<vm>.service`. It filters by VM and recognizes supported legacy Gateway outcomes. Firecracker and guest console output are outside this trust boundary.
@@ -17,6 +18,7 @@ The CLI reads the host journal's `vmnook` tag and structured audit lines from `h
 | `auth.signed_in`, `auth.signed_out`, `auth.refused` | Gateway login, logout or refusal. |
 | `auth.invalid_session`, `access.denied`, `gateway.restricted_stream` | Expired or invalid session, refused request or restricted stream. |
 | `lifecycle.start`, `lifecycle.stop`, `lifecycle.idle_changed` | Boot or resume, stop or suspend, snapshot retirement, or idle policy change. |
+| `lifecycle.capacity_changed` | Operator changes the host's running VM limit. Records the previous and new limits. |
 | `lifecycle.provision`, `lifecycle.enroll`, `lifecycle.destroy` | Provision, enroll or invalidate enrollment, or delete a VM. |
 | `lifecycle.guest_password_changed` | Operator sets the Linux password for local serial login. |
 | `model.proxy_changed` | Operator attaches or detaches a VM from the managed model proxy, or schedules the change. |
@@ -27,7 +29,7 @@ The CLI reads the host journal's `vmnook` tag and structured audit lines from `h
 | `network.slot_changed`, `ssh.key_changed`, `key.changed` | Slot assignment, release or reconciliation, owner SSH key change, or model key installation or replacement. |
 | `template.capture`, `versions.recorded` | Capture a template or record the versions in use. |
 
-A record is one JSON object with `schema`, UTC `timestamp`, `event`, `actor`, `environment`, `source`, `outcome`, `reason` and `detail`. The actor is a principal, `operator` or `system`. The environment is the VM or `host`. The source is the peer address when available. Details identify actions, modes and generation IDs. Slot-limit refusals log a holder count. Invalid-session events are rate-limited per source and principal. Full software updates and controller-key replacement have no dedicated event.
+A record is one JSON object with `schema`, UTC `timestamp`, `event`, `actor`, `environment`, `source`, `outcome`, `reason` and `detail`. The actor is a principal, `operator` or `system`. The environment is the VM or `host`. The source is the peer address when available. Details identify actions, modes and generation IDs. For Gateway start refusals caused by capacity, `limit` is the configured maximum and `holders` is the number of occupied runtime slots. Invalid-session events are rate-limited per source and principal. Full software updates and controller-key replacement have no dedicated event.
 
 ## 5. Retention and storage
 

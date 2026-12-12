@@ -99,7 +99,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
                     dest.display()
                 );
                 if exists {
-                    for path in super::copy::prune_candidates(&target, vm, keep)? {
+                    for path in super::copy::prune_candidates(&target, vm, keep, &[])? {
                         println!("Would delete {}", path.display());
                     }
                 }

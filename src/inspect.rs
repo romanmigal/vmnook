@@ -5,12 +5,29 @@ use std::fs;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) const NETWORK_SLOTS: u8 = 64;
+
 pub(crate) fn vm_name(name: &str) -> bool {
     (1..=20).contains(&name.len())
         && name.as_bytes()[0].is_ascii_lowercase()
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub(crate) fn running_limit(config: &Value) -> Result<u8> {
+    let Some(limit) = config.get("max_running_vms") else {
+        return Ok(2);
+    };
+    limit
+        .as_u64()
+        .and_then(|limit| u8::try_from(limit).ok())
+        .filter(|limit| (1..=NETWORK_SLOTS).contains(limit))
+        .ok_or_else(|| {
+            Failure::failed(format!(
+                "max_running_vms must be an integer from 1 to {NETWORK_SLOTS}"
+            ))
+        })
 }
 
 pub(crate) fn config(host: &Host) -> Result<Map<String, Value>> {
@@ -22,13 +39,7 @@ pub(crate) fn config(host: &Host) -> Result<Map<String, Value>> {
             "Lifecycle configuration must contain a vms object",
         ));
     };
-    if let Some(limit) = config.get("max_running_vms")
-        && !matches!(limit.as_u64(), Some(1..=2))
-    {
-        return Err(Failure::failed(
-            "max_running_vms must be an integer from 1 to 2",
-        ));
-    }
+    running_limit(&config)?;
     for (name, options) in vms {
         if name == "root" || !vm_name(name) {
             return Err(Failure::failed(format!("Invalid VM name '{name}'")));
@@ -125,7 +136,7 @@ pub(crate) fn truthy(value: &Value) -> bool {
 }
 
 pub(crate) fn slots_locked(host: &Host) -> Result<Vec<Value>> {
-    let mut slots: Vec<_> = (0..64)
+    let mut slots: Vec<_> = (0..NETWORK_SLOTS)
         .map(|slot| json!({"slot": slot, "state": "free"}))
         .collect();
     for metadata in inventory(host)? {
@@ -136,7 +147,7 @@ pub(crate) fn slots_locked(host: &Host) -> Result<Vec<Value>> {
         let name = &metadata["name"];
         let index = slot
             .as_u64()
-            .filter(|number| *number < 64)
+            .filter(|number| *number < u64::from(NETWORK_SLOTS))
             .map(|number| number as usize);
         if index.is_none()
             && slot

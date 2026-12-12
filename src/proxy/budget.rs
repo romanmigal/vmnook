@@ -37,6 +37,7 @@ pub(super) fn log(mut file: &File, record: &Value) {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct Denial(pub u16, pub String);
 
 pub(super) struct Reservation {
@@ -295,14 +296,12 @@ impl Budget {
             state.data["held_usd"] = json!(money(&state.data, "held_usd") + reservation.amount);
             Some("held")
         };
+        // reserve() enforces the limit. Other in-flight requests still need to settle.
         let used = used(&state.data);
         self.warn(&mut state, used);
         self.save(&mut state)?;
         if let Some(kind) = kind {
             self.event(&state, kind, event);
-        }
-        if used > self.monthly + 1e-12 {
-            state.failed = true;
         }
         Ok(())
     }
@@ -315,7 +314,8 @@ impl Budget {
 
     fn rollover(&self, state: &mut State, now: Timestamp) -> Result<(), Denial> {
         let period = period(&self.zone, now);
-        if state.data["period"] == period {
+        // A slow request or a clock correction must never reset a newer ledger.
+        if state.data["period"].as_str().unwrap() >= period.as_str() {
             return Ok(());
         }
         let previous = json!({
@@ -391,4 +391,71 @@ fn increment(state: &mut Value, key: &str) {
 
 fn unavailable() -> Denial {
     Denial(503, "budget state is unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(root: &Path, now: Timestamp) -> Budget {
+        let config = json!({
+            "monthly_usd": 1.0,
+            "prices": {"model": {"input": 0.0, "output": 1000.0}},
+        });
+        Budget::open(&config, &root.join("usage.jsonl"), now)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_clock_rollback_cannot_reopen_a_spent_month() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = "2026-03-01T00:00:01Z".parse().unwrap();
+        let earlier = "2026-02-28T23:59:59Z".parse().unwrap();
+        let ledger = budget(dir.path(), now);
+        let hold = ledger
+            .reserve("vm", Some("model"), 900, 1, "a", now)
+            .unwrap();
+        drop(ledger);
+        let ledger = budget(dir.path(), earlier);
+        for ts in [earlier, now] {
+            assert!(
+                ledger
+                    .reserve("vm", Some("model"), 200, 1, "b", ts)
+                    .is_err()
+            );
+        }
+        let state = ledger.state.lock().unwrap();
+        assert_eq!(state.data["period"], hold.period);
+        assert_eq!(state.data["held_usd"], hold.amount);
+    }
+
+    #[test]
+    fn an_overrun_does_not_prevent_settlement_or_next_months_rollover() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = "2026-01-31T23:59:59Z".parse().unwrap();
+        let next = "2026-02-01T00:00:00Z".parse().unwrap();
+        let ledger = budget(dir.path(), now);
+        let first = ledger
+            .reserve("vm", Some("model"), 900, 1, "a", now)
+            .unwrap();
+        let second = ledger
+            .reserve("vm", Some("model"), 100, 1, "b", now)
+            .unwrap();
+        ledger.reconcile(
+            &first,
+            &json!({
+                "upstream_status": 200,
+                "usage": {"input_tokens": 1, "output_tokens": 1100}
+            }),
+            now,
+        );
+        ledger.reconcile(&second, &json!({"upstream_status": 400}), now);
+        assert_eq!(ledger.state.lock().unwrap().data["reserved_usd"], 0.0);
+        assert!(matches!(
+            ledger.reserve("vm", Some("model"), 1, 1, "c", now),
+            Err(Denial(402, _))
+        ));
+        assert!(ledger.reserve("vm", Some("model"), 1, 1, "d", next).is_ok());
+    }
 }

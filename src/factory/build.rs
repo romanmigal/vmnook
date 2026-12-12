@@ -16,6 +16,8 @@ const UBUNTU: &str = "24.04.5";
 const UBUNTU_BASE: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
 const NODE: &str = "24.22.3";
 const HARNESS: &str = "0.2.2-rc.5";
+// Match DSH's exact pin so npm shares one Zod across its plugins at startup.
+const ZOD: &str = "4.6.6";
 // Match the LibreOffice Kit version used by the bundled Harness profile.
 const LIBREOFFICE_KIT_WASM: &str = "0.2.3";
 const KERNELS: &str =
@@ -305,7 +307,8 @@ fn prepare(
             "name":"harness-bundle","private":true,
             "dependencies":{
                 "@deepseek-ai/dsh":HARNESS,
-                "@deepseek-ai/libreoffice-kit-wasm":LIBREOFFICE_KIT_WASM
+                "@deepseek-ai/libreoffice-kit-wasm":LIBREOFFICE_KIT_WASM,
+                "zod":ZOD
             },
             "overrides":{"@aws-sdk/middleware-websocket":"3.972.67"}
         }))?,
@@ -405,7 +408,14 @@ fn prepare(
         &[
             "/opt/node/bin/node",
             "-e",
-            "const load = require('node:module').createRequire('/opt/harness/lib/node_modules/@deepseek-ai/dsh/package.json'); load('node-pty'); load('koffi'); console.log('Native addons loaded');",
+            r#"const modules = '/opt/harness/lib/node_modules';
+const load = require('node:module').createRequire(modules + '/@deepseek-ai/dsh/package.json');
+load('node-pty');
+load('koffi');
+const zod = require(modules + '/zod/package.json');
+const nested = require('node:fs').globSync(modules + '/@deepseek-ai/dsh*/node_modules/zod');
+if (nested.length) throw new Error('DSH has nested Zod copies. Check the template Zod pin.');
+console.log('Native addons loaded. Shared Zod', zod.version);"#,
         ],
         &["dsoffice", "capabilities", "--json"],
         &["/usr/bin/python3", "--version"],

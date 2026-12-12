@@ -12,6 +12,7 @@ Use this runbook to operate, update and recover an installed host. Examples use 
 | &nbsp;&nbsp;↳ [Reconcile the boot entry](#reconcile-the-boot-entry) | The watcher or a configured Gateway no longer starts at boot, or Firecracker starts a guest automatically. |
 | &nbsp;&nbsp;↳ [Upgrade the installed controller](#upgrade-the-installed-controller) | You administer an existing VMNook host and need to upgrade the controller manually, with a rollback path. |
 | [Start, shut down, inspect](#start-shut-down-inspect) | You need to check which VMs are active, start or resume a workspace, or shut one down for maintenance. |
+| &nbsp;&nbsp;↳ [Set the running VM limit](#set-the-running-vm-limit) | You want to allow more or fewer VMs to run on one host. |
 | &nbsp;&nbsp;↳ [Set the idle suspend timeout](#set-the-idle-suspend-timeout) | A VM stays running too long or suspends too soon after work finishes. |
 | &nbsp;&nbsp;↳ [Force a VM to suspend](#force-a-vm-to-suspend) | The host has reached its limit on running VMs and you need to free capacity even if that interrupts active work. |
 | &nbsp;&nbsp;↳ [Check whether Harness is busy](#check-whether-harness-is-busy) | A VM refuses to stop or suspend, and you need to tell whether Harness still has work or the activity probe is failing. |
@@ -161,6 +162,19 @@ Preview disk usage and snapshot retention with `sudo vmnook policy prune-snapsho
 
 Archived recovery generations in `obsolete/` require separate operator approval for disposal. The proposed policy keeps the newest recovery generation for each VM. After a successful cold boot and backup checksum verification, review generations older than 30 days by path and allocated size. Approve manual disposal only while the VM is stopped, the unit is inactive and no interrupted recovery references the generation.
 
+### Set the running VM limit
+
+```bash
+sudo vmnook capacity
+sudo vmnook capacity 5
+```
+
+The first command shows the current limit. The second saves a limit of five. Choose a value from 1 to 64 based on the host's resources. The limit applies immediately to VM starts and resumes, including from the Gateway. Running VMs keep their slots if you lower the limit.
+
+If the limit blocks a cold boot, the suspended VM keeps its active snapshot. You can still resume it with `vmnook start` once a slot is free.
+
+Before rolling back to a controller that only supports one or two running VMs, run `sudo vmnook capacity 2` with the current controller.
+
 ### Set the idle suspend timeout
 
 > **When to use**
@@ -189,7 +203,7 @@ If start reports the runtime limit, use `vmnook list` to see which VMs are activ
 sudo vmnook force-suspend --below-priority 20
 ```
 
-This suspends the lowest-priority eligible running VM with priority strictly below 20. The host sets `max_running_vms` to 1 or 2 and per-VM `priority` in `/etc/vm-lifecycle.json`. Higher values have precedence. The enrollment defaults are 30 for member, 20 for test and 10 for service. Restart the watcher and the affected Gateways after manual config changes.
+This suspends the lowest-priority eligible running VM with priority strictly below 20. To change how many VMs can run, use [`vmnook capacity`](#set-the-running-vm-limit). Set per-VM `priority` in `/etc/vm-lifecycle.json`. Higher values have precedence. The enrollment defaults are 30 for member, 20 for test and 10 for service. Restart the watcher and the affected Gateways after editing priorities manually.
 
 ### Check whether Harness is busy
 
@@ -217,18 +231,29 @@ Tracked owner shells, pending input or a running turn can keep the VM awake. An 
 
 | Symptom | Action |
 | --- | --- |
+| 503 with “Running VM limit reached” after submission | The Gateway did not send the request. Retry when a slot is free. |
 | 503 while waking | If the progress page stops refreshing, check `State` and `Power` and look for recent errors in the Gateway and Firecracker journals.<br><br>`sudo vmnook status demo`<br>`sudo journalctl -u harness-gateway@demo.service -n 40 --no-pager`<br>`sudo journalctl -u firecracker-demo.service -n 40 --no-pager`<br><br>Retry once the VM is available. |
 | Browser closed after submission | Reopen the Harness session and check the transcript. A submitted turn can still finish. If the outcome is unclear, check `Request` and `Queued work`.<br><br>`sudo vmnook status demo` |
 | 502 after submission, 409 due to an earlier request, or `Request: uncertain` | Check `Request` and look for Gateway errors around submission.<br><br>`sudo vmnook status demo`<br>`sudo journalctl -u harness-gateway@demo.service -n 40 --no-pager`<br><br>Check the Harness transcript, tool activity and side effects. If the request is still `uncertain`, acknowledge it after those checks.<br><br>`sudo vmnook acknowledge demo`<br><br>Resend only if you confirm the turn did not run. |
 | Provider error appears in the session | Check `Model`.<br><br>`sudo vmnook status demo`<br><br>If the VM uses the host proxy, check the allowlist and proxy journal.<br><br>`sudo vmnook model policy --vm demo`<br>`sudo journalctl -u vmnook-model-proxy.service -n 50 --no-pager`<br><br>For direct access, check the route, credential and quota with the provider. Retry after fixing the cause. |
 
-Acknowledgement requires a terminal and never replays the turn. Stop and suspend can be refused while a request is unresolved.
+An unresolved request survives a guest crash and restart. Start the VM to inspect the session if needed. Acknowledgement requires a terminal and never replays the turn. Stop and suspend can be refused while a request is unresolved.
 
 ## Open the Harness UI
 
 > **When to use**
 >
-> You want to open a workspace from a browser on the LAN and need its Gateway URL or first-time Gateway setup.
+> You want to find the shared sign-in page, open a workspace directly, or set up its Gateway.
+
+To find the shared sign-in URL, read the latest portal startup entry from this boot.
+
+```bash
+sudo journalctl -u vmnook-gateway-portal.service -b --no-pager -o cat --grep='Gateway sign-in URL:' -n 1
+```
+
+Open the reported URL and enter the VM name, Gateway username and password. [Shared sign-in setup](lan-gateway.md#shared-sign-in-on-one-host)
+
+To find the direct Gateway URL for one VM, check its status.
 
 ```bash
 sudo vmnook status demo
@@ -504,7 +529,7 @@ sudo vmnook backup create demo --name before-update --pin
 sudo vmnook backup list demo
 ```
 
-**Check local backup freshness.** This reports the latest valid local generation and its age.
+**Check local backup freshness.** Status checks metadata checksums and disk chunk sizes for the newest generation with a valid manifest. For a full local checksum pass, use `sudo vmnook versions demo --preflight --verify-backup`.
 
 ```bash
 sudo vmnook backup status demo
@@ -516,13 +541,13 @@ sudo vmnook backup status demo
 findmnt --mountpoint /mnt/backup
 ```
 
-**Copy backups to the external store.** Copy new committed generations for `demo` from the default local store to the mounted filesystem.
+**Copy backups to the external store.** VMNook checks SHA-256 for each new copy before publishing it. If a generation fails validation, the job reports failure, continues copying healthy generations and skips pruning. Existing copies stay in place.
 
 ```bash
 sudo vmnook backup copy demo --to /mnt/backup
 ```
 
-**Check external backup freshness.** Check the latest valid copy on `/mnt/backup` against a 48-hour limit. Exit status `3` means the backup is overdue, missing or unavailable.
+**Check external backup freshness.** Check the latest copy on `/mnt/backup` against a 48-hour limit. Exit status `3` means the backup is overdue, missing, unavailable or invalid. If a generation is dated in the future, check the host clock. VMNook defers pruning when timestamps are out of order.
 
 ```bash
 sudo vmnook backup status demo --from /mnt/backup --max-age-hours 48
@@ -682,7 +707,7 @@ Verify the restored history, model route and available shared folders in Harness
 >
 > You want the owner to receive a webhook when a VM fails, activity probes repeatedly return `unknown`, or backups go stale.
 
-The alert timer sends an HTTP POST with a JSON body when a VM fails, activity probes repeatedly return `unknown`, or backups go stale or go missing. Start by choosing an HTTP receiver that accepts this payload and returns a `2xx` response. For Synology, follow the Web Station example below. The release installer puts the [configuration example](../scripts/vmnook-alerts.json.example) on the VMNook host.
+The alert timer sends an HTTP POST with a JSON body when a VM fails, activity probes repeatedly return `unknown`, or backups are stale, missing or invalid. For `backup-local-invalid` or `backup-external-invalid`, run `backup status` against the affected store. Start by choosing an HTTP receiver that accepts this payload and returns a `2xx` response. For Synology, follow the Web Station example below. The release installer puts the [configuration example](../scripts/vmnook-alerts.json.example) on the VMNook host.
 
 **Create the initial alert configuration.** On a first setup, run this from any directory on the VMNook host. It copies the installed example to `/etc` with mode `0600`. On an already configured host, edit the existing file.
 

@@ -27,6 +27,7 @@ const ACTIVE: &[&str] = &[
     "running",
     "saving",
     "saved",
+    "powering-off",
 ];
 const RUNTIME: &str = "/run/vm-lifecycle";
 
@@ -321,6 +322,8 @@ impl<'a> Vm<'a> {
     fn reconcile(&self) -> Result<Value> {
         let state = self.state()?;
         let phase = state["phase"].as_str().unwrap();
+        // A process exit or a new boot says nothing about a submitted turn's side effects.
+        let unresolved = control::unresolved(&state).then_some(&state["request"]);
         let (power, process) =
             self.actual(matches!(phase, "starting" | "restoring" | "resuming"))?;
         match (phase, power) {
@@ -332,11 +335,11 @@ impl<'a> Vm<'a> {
             ("restoring", Power::Stopped) => self.record(json!({"phase":"suspended","process":null})),
             ("resuming", Power::Stopped) => Err(Failure::refused(format!("{}: interrupted resume may have changed the guest disk",self.name))),
             ("starting"|"running", Power::Stopped) if !self.host.alive(&state["process"]) => self.record(json!({
-                "phase":"stopped","process":null,"idle_since":null,"request":null,"snapshot":null
+                "phase":"stopped","process":null,"idle_since":null,"request":unresolved,"snapshot":null
             })),
             ("running", Power::Running) if state["process"] == process => Ok(state),
             ("starting", Power::Running) => self.record(json!({
-                "phase":"running","process":process,"idle_since":null,"request":null
+                "phase":"running","process":process,"idle_since":null,"request":unresolved
             })),
             ("restoring", power @ (Power::Empty|Power::Paused)) => {
                 let path = self.snapshot(&state)?;
@@ -382,10 +385,10 @@ impl<'a> Vm<'a> {
                 if self.actual(false)?.0 != Power::Stopped || self.host.alive(&process) {
                     return Err(Failure::refused("Previous Firecracker process mapping may still be live"));
                 }
-                self.record(json!({"phase":"stopped","process":null,"idle_since":null,"request":null,"snapshot":null}))
+                self.record(json!({"phase":"stopped","process":null,"idle_since":null,"request":unresolved,"snapshot":null}))
             }
             ("powering-off", Power::Stopped) if !self.host.alive(&state["process"]) => self.record(json!({
-                "phase":"stopped","process":null,"idle_since":null,"request":null,"snapshot":null
+                "phase":"stopped","process":null,"idle_since":null,"request":unresolved,"snapshot":null
             })),
             _ => Err(Failure::refused(format!("{}: unexpected Firecracker state for phase {phase}; check vmnook status",self.name))),
         }
@@ -406,22 +409,8 @@ impl<'a> Vm<'a> {
         self.record(json!({"phase":"running","snapshot":null,"idle_since":null,"process":process}))
     }
 
-    fn start(&self) -> Result<()> {
-        if crate::model::proxy_change::pending(&self.state)?.is_some() {
-            self.require_enrollment()?;
-            if self.reconcile()?["phase"] == "stopped" {
-                crate::model::proxy_change::apply(self.host, &self.root, &self.state, self.name)?;
-            }
-        }
-        self.require_start(false)?;
-        let before_start = self.reconcile()?;
-        if before_start["phase"] == "running" {
-            return Ok(());
-        }
-        self.prune_after_stop(&before_start);
-        let runtime = runtime_dir()?;
-        let _limit = platform::lock_file(&runtime.join("slots.lock"), libc::LOCK_EX, true)?;
-        let path = runtime.join("slots.json");
+    fn available_slots(&self) -> Result<(File, Value)> {
+        let lock = lock_runtime_slots()?;
         let mut slots = read_slots()?;
         let owners = slots.as_object_mut().unwrap();
         owners.retain(|_, process| self.host.alive(process));
@@ -439,10 +428,8 @@ impl<'a> Vm<'a> {
                     .or_insert_with(|| state["process"].clone());
             }
         }
-        let limit = platform::read_json(&self.host.config)?["max_running_vms"]
-            .as_u64()
-            .unwrap_or(2) as usize;
-        if !owners.contains_key(self.name) && owners.len() >= limit {
+        let limit = inspect::running_limit(&platform::read_json(&self.host.config)?)?;
+        if !owners.contains_key(self.name) && owners.len() >= usize::from(limit) {
             let mut names: Vec<_> = owners.keys().map(String::as_str).collect();
             names.sort_unstable();
             return Err(Failure::refused(format!(
@@ -450,11 +437,32 @@ impl<'a> Vm<'a> {
                 names.join(", ")
             )));
         }
+        Ok((lock, slots))
+    }
+
+    fn start(&self, capacity: Option<(File, Value)>) -> Result<()> {
+        if crate::model::proxy_change::pending(&self.state)?.is_some() {
+            self.require_enrollment()?;
+            if self.reconcile()?["phase"] == "stopped" {
+                crate::model::proxy_change::apply(self.host, &self.root, &self.state, self.name)?;
+            }
+        }
+        self.require_start(false)?;
+        let before_start = self.reconcile()?;
+        if before_start["phase"] == "running" {
+            return Ok(());
+        }
+        self.prune_after_stop(&before_start);
+        let (_limit, mut slots) = match capacity {
+            Some(slots) => slots,
+            None => self.available_slots()?,
+        };
+        let path = Path::new(RUNTIME).join("slots.json");
         let this = self
             .host
             .identity(u64::from(std::process::id()))
             .ok_or_else(|| Failure::failed("Cannot identify the controller process"))?;
-        owners.insert(self.name.to_owned(), this.clone());
+        slots[self.name] = this;
         platform::write_json(&path, &slots)?;
         let result = (|| {
             let state = self.reconcile()?;
@@ -563,6 +571,42 @@ fn runtime_dir() -> Result<&'static Path> {
     Ok(path)
 }
 
+fn lock_runtime_slots() -> Result<File> {
+    platform::lock_file(&runtime_dir()?.join("slots.lock"), libc::LOCK_EX, true)
+}
+
+pub fn capacity(host: &Host, count: Option<u8>) -> Result<u8> {
+    let limit = if let Some(count) = count {
+        let _slots = lock_runtime_slots()?;
+        let _assignment = platform::assignment_lock(&host.vms)?;
+        let mut config = platform::read_json(&host.config)?;
+        if !config["vms"].is_object() {
+            return Err(Failure::failed(
+                "Lifecycle configuration must contain a vms object",
+            ));
+        }
+        if config["max_running_vms"].as_u64() != Some(u64::from(count)) {
+            let previous = inspect::running_limit(&config).ok();
+            config["max_running_vms"] = json!(count);
+            platform::write_json(&host.config, &config)?;
+            if previous != Some(count) {
+                crate::audit::emit(
+                    "lifecycle.capacity_changed",
+                    "host",
+                    "ok",
+                    None,
+                    json!({"previous": previous, "limit": count}),
+                );
+            }
+        }
+        count
+    } else {
+        inspect::running_limit(&platform::read_json(&host.config)?)?
+    };
+    println!("Maximum running VMs: {limit}");
+    Ok(0)
+}
+
 fn read_slots() -> Result<Value> {
     let path = Path::new(RUNTIME).join("slots.json");
     match platform::open_owned(&path, 0o077, true) {
@@ -614,6 +658,7 @@ pub fn start(host: &Host, name: &str, cold: bool, show_result: bool) -> Result<u
     let mut retired = false;
     let result = (|| {
         let _gate = platform::lifecycle_lock(&vm.state)?;
+        let mut capacity = None;
         if cold {
             let (power, _) = vm.actual(false)?;
             let state = vm.state()?;
@@ -626,12 +671,14 @@ pub fn start(host: &Host, name: &str, cold: bool, show_result: bool) -> Result<u
             }
             if state["phase"] == "suspended" {
                 vm.require_start(false)?;
+                // Keep the capacity lock through retirement and launch.
+                capacity = Some(vm.available_slots()?);
                 vm.retire_snapshot(&state)?;
                 retired = true;
                 detail["retired_snapshot"] = json!(true);
             }
         }
-        vm.start()
+        vm.start(capacity)
     })();
     audit("lifecycle.start", name, &result, detail);
     result?;

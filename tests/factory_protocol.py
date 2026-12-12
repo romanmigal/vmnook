@@ -20,7 +20,7 @@ import termios
 import threading
 import time
 
-from gateway_protocol import check_gateway
+from gateway_protocol import check_gateway, contend_with_exclusive_lock
 
 release = Path(sys.argv[1]).resolve()
 
@@ -295,8 +295,11 @@ esac""",
         "usr/bin/ssh": """for operation do :; done
 case "$operation" in
 probe) printf 'probe\\n' >> /tmp/stop-order
+       while test -f /tmp/block-probe; do /bin/busybox sleep 0.02; done
+       if test -f /tmp/busy-probe; then printf '{"result":"busy","sessions":1}\\n'; exit 1; fi
        if test -f /tmp/unknown-probe; then exit 2; fi
        printf '{"result":"idle","sessions":0}\\n' ;;
+ready) exit 0 ;;
 idle-guard) if test -f /tmp/guard-busy; then exit 1; fi
             printf 'guard\\n' >> /tmp/stop-order
             printf 'ready\\n'
@@ -309,8 +312,15 @@ flush) printf 'flush\\n' >> /tmp/stop-order
            printf 'flushed-guest-write' | /bin/busybox dd conv=notrunc bs=1 seek=512 \\
                of="$(/bin/busybox cat /tmp/flush-destination)" 2>/dev/null || exit 1
        fi ;;
-web-cookie) printf 'guest-fixture=trusted\n' ;;
-web-tunnel) exec /bin/busybox nc 127.0.0.1 "$(/bin/busybox cat /tmp/gateway-upstream-port)" ;;
+web-cookie) if test -f /tmp/gateway-cookie-unready; then exit 2; fi
+            if test -f /tmp/block-cookie; then
+                : > /tmp/cookie-entered
+                while test -f /tmp/block-cookie; do /bin/busybox sleep 0.02; done
+            fi
+            if test -f /tmp/gateway-next-guest; then printf 'guest-fixture=renewed\n'
+            else printf 'guest-fixture=trusted\n'; fi ;;
+web-tunnel) if test -f /tmp/gateway-tunnel-unready; then exit 64; fi
+            exec /bin/busybox nc 127.0.0.1 "$(/bin/busybox cat /tmp/gateway-upstream-port)" ;;
 rpc|web-rpc|web-terminal-rpc) if [ "$operation" = web-terminal-rpc ] && test -f /tmp/legacy-web-helper; then exit 64; fi
      if test -f /tmp/rpc-not-sent; then
        printf 'Harness access failed: TimeoutError\\n' >&2
@@ -845,12 +855,17 @@ esac""",
     put(root, "proc/9/stat", b"9 (firecracker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99\n")
     ops = []
     power = ["Running"]
+    block_snapshot = threading.Event()
+    snapshot_entered = threading.Event()
+    snapshot_continue = threading.Event()
 
     class Firecracker(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_GET(self):
+            if block_snapshot.is_set() and json.loads(registry.read_text())["phase"] == "restoring":
+                power[0] = "Not started"
             body = json.dumps({"state": power[0]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -864,6 +879,9 @@ esac""",
                 with (root / "tmp/stop-order").open("a") as log:
                     log.write("snapshot\n")
                 assert data["snapshot_type"] == "Full" and data["sync_snapshot_files"] is True
+                if block_snapshot.is_set():
+                    snapshot_entered.set()
+                    assert snapshot_continue.wait(10)
                 with (root / data["mem_file_path"].lstrip("/")).open("wb") as file:
                     file.truncate(1024 << 20)
                 put(root, data["snapshot_path"].lstrip("/"), b"fixture-state", 0o600)
@@ -883,19 +901,63 @@ esac""",
         thread.start()
         try:
             assert run("idle", "set", "--after", "3m", assigned).stdout == f"{assigned}: suspend after 180s idle\n"
-            direct = run("host", "vm-lifecycle", "launch", assigned)
-            assert direct.returncode == 1 and "through vmnook start" in direct.stderr, direct
-            result = run("start", assigned)
-            assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
-            registry = assigned_vm / ".lifecycle/registry.json"
-            assert json.loads(registry.read_text())["process"] == ["fixture-boot", 9, "99"]
-            limited = "testtwo" if assigned == "detached" else "detached"
-            result = run("slot", "assign", "29", limited)
-            assert result.returncode == 0, result
             config = root / "etc/vm-lifecycle.json"
-            config.write_text(json.dumps({**json.loads(config.read_text()), "max_running_vms": 1}))
-            result = run("start", limited)
-            assert result.returncode == 3 and f"VM limit reached (1); slots held by: {assigned}" in result.stderr, result
+            original_config = config.read_bytes()
+            result = run("capacity")
+            assert result.returncode == 0 and result.stdout == "Maximum running VMs: 2\n", result
+            for invalid in ("0", "65"):
+                result = run("capacity", invalid)
+                assert result.returncode == 2, result
+            assert config.read_bytes() == original_config
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as journal:
+                    log_socket = root / "dev/log"
+                    journal.bind(str(log_socket))
+                    try:
+                        journal.settimeout(2)
+                        result = run("capacity", "5")
+                        assert result.returncode == 0 and result.stdout == "Maximum running VMs: 5\n", result
+                        event = json.loads(journal.recv(4096).split(b"vmnook: ", 1)[1])
+                        assert event["event"] == "lifecycle.capacity_changed" and event["environment"] == "host", event
+                        assert event["detail"] == {"previous": 2, "limit": 5}, event
+                    finally:
+                        log_socket.unlink()
+                assert json.loads(config.read_text()) == {**json.loads(original_config), "max_running_vms": 5}
+                direct = run("host", "vm-lifecycle", "launch", assigned)
+                assert direct.returncode == 1 and "through vmnook start" in direct.stderr, direct
+                result = run("start", assigned)
+                assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
+                registry = assigned_vm / ".lifecycle/registry.json"
+                assert json.loads(registry.read_text())["process"] == ["fixture-boot", 9, "99"]
+                limited = "testtwo" if assigned == "detached" else "detached"
+                result = run("slot", "assign", "29", limited)
+                assert result.returncode == 0, result
+                reservations = root / "run/vm-lifecycle/slots.json"
+                original_reservations = reservations.read_bytes()
+                occupied = json.loads(original_reservations)
+                occupied.update({f"fixture-{slot}": occupied[assigned] for slot in range(4)})
+                reservations.write_text(json.dumps(occupied))
+                try:
+                    result = run("start", limited)
+                    assert result.returncode == 3 and "VM limit reached (5)" in result.stderr, result
+                finally:
+                    reservations.write_bytes(original_reservations)
+                result = run("capacity", "1")
+                assert result.returncode == 0 and result.stdout == "Maximum running VMs: 1\n", result
+                result = run("start", limited)
+                assert result.returncode == 3 and f"VM limit reached (1); slots held by: {assigned}" in result.stderr, result
+                # If the runtime table was lost, a still-live Firecracker keeps its slot until exit.
+                active_registry = registry.read_bytes()
+                try:
+                    reservations.write_text("{}")
+                    registry.write_text(json.dumps(dict(json.loads(active_registry), phase="powering-off")))
+                    result = run("start", limited)
+                    assert result.returncode == 3 and "VM limit reached (1)" in result.stderr, result
+                finally:
+                    registry.write_bytes(active_registry)
+                    reservations.write_bytes(original_reservations)
+            finally:
+                config.write_bytes(original_config)
             result = run("host", "vm-lifecycle", "tick", assigned)
             assert result.returncode == 0 and json.loads(registry.read_text())["idle_since"] is not None, result
             state = json.loads(registry.read_text())
@@ -914,14 +976,16 @@ esac""",
             assert (result.returncode, result.stdout, result.stderr) == (0, "policy matches\n", ""), result
             unknown_probe.unlink()
 
-            def rpc(method):
-                shell = """
+            rpc_shell = """
 /bin/busybox mkdir -p "/proc/$$"
 printf '1 (controller) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 88\\n' > "/proc/$$/stat"
 exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
 """
+            rpc_command = [*public[:-1], "/bin/busybox", "sh", "-ec", rpc_shell, "rpc", assigned]
+
+            def rpc(method):
                 return subprocess.run(
-                    [*public[:-1], "/bin/busybox", "sh", "-ec", shell, "rpc", assigned],
+                    rpc_command,
                     input=json.dumps({"method": method, "rpcId": 15}),
                     capture_output=True, text=True, timeout=40,
                 )
@@ -946,6 +1010,25 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             ]
             assert json.loads((registry.parent / "waiting.json").read_text()) == {}
             assert json.loads(registry.read_text())["request"]["status"] == "uncertain"
+            # A guest crash cannot tell us whether the last turn ran.
+            unresolved = json.loads(registry.read_text())["request"]
+            state = json.loads(registry.read_text())
+            registry.write_text(json.dumps(dict(state, idle_since=-1000)))
+            assert run("host", "vm-lifecycle", "tick", assigned).returncode == 0
+            state = json.loads(registry.read_text())
+            assert state["phase"] == "running" and state["idle_since"] is None and state["request"] == unresolved
+            unit_active.unlink()
+            (root / "proc/9/stat").unlink()
+            result = run("host", "vm-lifecycle", "tick", assigned)
+            assert result.returncode == 0, result
+            stopped = json.loads(registry.read_text())
+            assert stopped["phase"] == "stopped" and stopped["request"] == unresolved, stopped
+            assert run("start", assigned).returncode == 0
+            assert json.loads(registry.read_text())["request"] == unresolved
+            assert rpc("session/list").returncode == 0
+            result = rpc("turn/start")
+            assert result.returncode == 1 and "earlier request has an uncertain outcome" in result.stderr, result
+            assert len((root / "tmp/rpc-deliveries").read_text().splitlines()) == 4
             master, slave = pty.openpty()
             try:
                 os.write(master, b"y\n")
@@ -1013,6 +1096,17 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             retained = registry.parent / suspended["snapshot"]
             assert (retained / "manifest.json").is_file()
             assert suspended["retention"] == [retained.name], suspended
+            # Refusing a cold boot at the limit must leave the resume path intact.
+            before_refusal = reservations.read_bytes()
+            other = put(root, "proc/9/stat", b"9 (other) S " + b"0 " * 18 + b"100\n")
+            reservations.write_text(json.dumps({f"other-{i}": ["fixture-boot", 9, "100"] for i in range(2)}))
+            try:
+                result = run("cold-boot", assigned)
+                assert result.returncode == 3 and "VM limit reached (2)" in result.stderr, result
+                assert json.loads(registry.read_text()) == suspended and retained.is_dir()
+            finally:
+                reservations.write_bytes(before_refusal)
+                other.unlink()
             power[0] = "Not started"
             assert run("start", assigned).returncode == 0
             before_preview = registry.read_bytes()
@@ -1041,6 +1135,13 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             power[0] = "Running"
             result = run("cold-boot", assigned)
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: cold boot running\n"), result
+            assert run("suspend", assigned).returncode == 0
+            snapshot = json.loads(registry.read_text())["snapshot"]
+            power[0] = "Running"
+            result = run("cold-boot", assigned)
+            assert result.returncode == 0 and "snapshot moved to obsolete" in result.stdout, result
+            assert (registry.parent / "obsolete" / snapshot).is_dir()
+            assert json.loads(registry.read_text())["phase"] == "running"
             result = run("stop", assigned)
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: stopped\n"), result
             assert json.loads(registry.read_text())["phase"] == "stopped"
@@ -1076,6 +1177,35 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert trace.read_text().splitlines() == ["probe"] and ops == previous_ops
             assert json.loads(registry.read_text())["phase"] == "running"
             assigned_owner_keys.write_bytes(b"")
+
+            for outcome in ("busy", "unknown"):
+                expired_idle()
+                flag = root / f"tmp/{outcome}-probe"
+                flag.touch()
+                try:
+                    assert run(*tick).returncode == 0
+                finally:
+                    flag.unlink()
+                state = json.loads(registry.read_text())
+                assert state["phase"] == "running" and state["idle_since"] is None
+                assert json.loads((registry.parent / "last-probe.json").read_text())["result"] == outcome
+                assert trace.read_text().splitlines() == ["probe"]
+
+            # The final probe releases admission. Even a turn that finishes
+            # before the probe returns makes this idle observation stale.
+            expired_idle()
+            block_probe = root / "tmp/block-probe"
+            block_probe.touch()
+            with subprocess.Popen([*public, *tick], stderr=subprocess.PIPE, text=True) as auto:
+                try:
+                    wait_for(lambda: "probe\n" in trace.read_text())
+                    assert rpc("turn/start").returncode == 0
+                finally:
+                    block_probe.unlink()
+                _, error = auto.communicate(timeout=10)
+            assert auto.returncode == 0 and trace.read_text().splitlines() == ["probe"], error
+            state = json.loads(registry.read_text())
+            assert state["phase"] == "running" and state["idle_since"] is None
 
             expired_idle()
             fail_flush.touch()
@@ -1140,6 +1270,39 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert run("start", assigned).returncode == 0
             assigned_config_data["vms"][assigned]["idle_mode"] = "suspend"
             config.write_text(json.dumps(assigned_config_data))
+
+            # Check the snapshot's lock before any competing controller can
+            # take it. Admission alone could also delay delivery of the RPC.
+            expired_idle()
+            block_snapshot.set()
+            delivery_log = root / "tmp/rpc-deliveries"
+            previous = delivery_log.read_bytes()
+            before = len(ops)
+            with subprocess.Popen([*public, *tick], stderr=subprocess.PIPE, text=True) as auto:
+                try:
+                    assert snapshot_entered.wait(5)
+                    with subprocess.Popen(rpc_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) as work:
+                        try:
+                            with contend_with_exclusive_lock(registry.parent / "queue.lock"):
+                                work.stdin.write(json.dumps({"method": "turn/start", "rpcId": 16}))
+                                work.stdin.close()
+                            assert not json.loads((registry.parent / "waiting.json").read_text())
+                            assert delivery_log.read_bytes() == previous
+                        finally:
+                            snapshot_continue.set()
+                        assert work.wait(timeout=15) == 0, work.stderr.read()
+                finally:
+                    snapshot_continue.set()
+                    block_snapshot.clear()
+                _, error = auto.communicate(timeout=10)
+            assert auto.returncode == 0, error
+            assert [path for _, path, _ in ops[before:]] == ["/vm", "/snapshot/create", "/snapshot/load", "/vm"]
+            assert json.loads(registry.read_text())["phase"] == "running"
+            assert [json.loads(row) for row in delivery_log.read_bytes()[len(previous):].splitlines()] == [
+                {"method": "turn/start", "rpcId": 16}
+            ]
+
             expired_idle()
             assigned_owner_keys.write_bytes(owner_key.read_bytes())
             flush_disk = put(root, "tmp/flush-destination",

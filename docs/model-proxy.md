@@ -38,6 +38,8 @@ When `budget` is configured, all configured routes must accept JSON POST request
 
 The cap must be a positive integer at most `budget.max_output_tokens`. Omit `n`, `best_of`, and `num_return_sequences` or set them to the integer `1`. The proxy returns HTTP 400 before forwarding a request that does not meet these rules. Update clients that relied on an upstream default to send a cap on each request. Streaming requests follow the same rules.
 
+If the provider reports usage above the reservation, the proxy records the actual cost and continues settling other requests. New requests that exceed the remaining budget receive HTTP 402. The ledger advances only to a later calendar month in the configured time zone. Moving the host clock back leaves the current ledger in effect.
+
 ## Stop or disable the proxy
 
 Stop the proxy and disable its start at boot.

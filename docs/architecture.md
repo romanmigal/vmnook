@@ -39,7 +39,7 @@ A Gateway serves one VM on its own LAN HTTPS origin. A host-side account is boun
 
 Opening the Gateway page or submitting a chat command can wake a VM. The Gateway shows progress while the guest starts and returns a retry page if the start fails. The controller admits work and checks for idleness before saving state. It rechecks admission before suspending so a request arriving during the check can cancel the stop or wait for wake. A failed connection after handoff can leave the request outcome uncertain. The operator checks the session before clearing that state.
 
-The controller reserves runtime capacity from the beginning of a start or restore until Firecracker exits. The default limit is two active VMs and can be set to one. At capacity, a new start is refused. Priority is used by the operator's forced suspend command. A suspend snapshot saves memory and device state against the existing disk and checks compatibility on resume. A backup restores the disk and configuration for a cold boot.
+The controller reserves runtime capacity from the beginning of a start or restore until Firecracker exits. The default limit is two active VMs. Use [`vmnook capacity`](runbook.md#set-the-running-vm-limit) to set it from 1 to 64. At capacity, a new start is refused. Priority is used by the operator's forced suspend command. A suspend snapshot saves memory and device state against the existing disk and checks compatibility on resume. A backup restores the disk and configuration for a cold boot.
 
 ## Model traffic and monitoring
 

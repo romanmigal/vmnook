@@ -281,10 +281,7 @@ impl Vm<'_> {
                 )
             }));
         }
-        if matches!(
-            state["request"]["status"].as_str(),
-            Some("in-flight" | "uncertain")
-        ) {
+        if super::control::unresolved(&state) {
             return Err(Failure::refused(if suspend {
                 format!(
                     "{}: uncertain request; check the session, then run sudo vmnook acknowledge {}",

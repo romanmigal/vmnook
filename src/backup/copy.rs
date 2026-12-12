@@ -11,7 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{generation_id, read_manifest_for_vm};
+use super::{generation_id, read_manifest_for_vm, restore};
 
 const NETWORK_FILESYSTEMS: &[&str] = &[
     "nfs",
@@ -158,14 +158,21 @@ pub(super) fn run(
     active().map_err(|error| (None, error))?;
     let mut previous = listed(&anchor).map_err(|error| (None, error.into()))?.pop();
     let mut output = Vec::new();
+    let mut invalid = None;
     for generation in listed(&source).map_err(|error| (None, error.into()))? {
         let id = generation.file_name().unwrap().to_string_lossy();
         let final_path = anchor.join(&*id);
-        if let Ok(existing) = fs::symlink_metadata(&final_path) {
-            if existing.is_dir() {
-                previous = Some(final_path);
+        match directory(&final_path) {
+            Ok(existing) => {
+                if let Err(error) = restore::verify_archive(&existing, &final_path, vm, false) {
+                    invalid.get_or_insert((id.to_string(), error));
+                } else {
+                    previous = Some(final_path);
+                }
+                continue;
             }
-            continue;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err((Some(id.to_string()), error.into())),
         }
         let result = (|| {
             active()?;
@@ -186,14 +193,14 @@ pub(super) fn run(
                     String::from_utf8_lossy(&status.stderr).trim_end()
                 )));
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(staging.path().join("manifest.json"))?;
-            if !file.metadata()?.is_file() {
-                return Err(Failure::failed("Backup manifest is not a regular file"));
+            // rsync can faithfully copy a damaged source. Check it against the
+            // backup itself before publishing it or retiring any older copies.
+            if let Err(error) =
+                restore::verify_archive(&directory(staging.path())?, staging.path(), vm, true)
+            {
+                invalid.get_or_insert((id.to_string(), error));
+                return Ok(false);
             }
-            read_manifest_for_vm(staging.path(), file, vm)?;
             sync_archive(staging.path())?;
             platform::write_json(
                 &staging.path().join("copy.json"),
@@ -203,22 +210,32 @@ pub(super) fn run(
             platform::rename_new(staging.path(), &final_path)?;
             let _ = staging.keep();
             destination.sync_all()?;
-            Ok(())
+            Ok(true)
         })();
-        result.map_err(|error: Failure| {
+        let published = result.map_err(|error: Failure| {
             (
                 Some(id.to_string()),
                 Failure::failed(format!("{id}: {}", error.message)),
             )
         })?;
-        copied(&id);
-        output.push(target.join(&*id));
-        previous = Some(final_path);
+        if published {
+            copied(&id);
+            output.push(target.join(&*id));
+            previous = Some(final_path);
+        }
+    }
+    // Keep copying healthy generations even if an older one is damaged, but
+    // report the failure and leave all existing generations in place.
+    if let Some((id, error)) = invalid {
+        return Err((
+            Some(id.clone()),
+            Failure::failed(format!("{id}: {}", error.message)),
+        ));
     }
     let mut deleted = Vec::new();
     if let Some(keep) = keep {
         for directory in
-            prune_candidates(&anchor, vm, keep).map_err(|error| (None, error.into()))?
+            prune_candidates(&anchor, vm, keep, &output).map_err(|error| (None, error))?
         {
             active().map_err(|error| (None, error))?;
             fs::remove_dir_all(&directory).map_err(|error| (None, error.into()))?;
@@ -231,8 +248,21 @@ pub(super) fn run(
     Ok((output, deleted))
 }
 
-pub(super) fn prune_candidates(root: &Path, vm: &str, keep: usize) -> io::Result<Vec<PathBuf>> {
-    Ok(listed(root)?
+pub(super) fn prune_candidates(
+    root: &Path,
+    vm: &str,
+    keep: usize,
+    copied: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let paths = listed(root)?;
+    if paths
+        .last()
+        .and_then(|path| super::generation_time(path.file_name()?.to_str()?))
+        .is_some_and(|time| time > time::OffsetDateTime::now_utc())
+    {
+        return Ok(Vec::new());
+    }
+    let mut unpinned: Vec<_> = paths
         .into_iter()
         .rev()
         .filter(|path| {
@@ -245,8 +275,19 @@ pub(super) fn prune_candidates(root: &Path, vm: &str, keep: usize) -> io::Result
                 .and_then(|file| read_manifest_for_vm(path, file, vm).ok())
                 .is_some_and(|manifest| manifest["pin"] != true)
         })
-        .skip(keep)
-        .collect())
+        .collect();
+    if unpinned.len() <= keep {
+        return Ok(Vec::new());
+    }
+    // Do not discard the fallback on the strength of an existing manifest.
+    let newest = &unpinned[0];
+    if !copied
+        .iter()
+        .any(|path| path.file_name() == newest.file_name())
+    {
+        restore::verify_archive(&directory(newest)?, newest, vm, true)?;
+    }
+    Ok(unpinned.split_off(keep))
 }
 
 fn open_store(
@@ -473,7 +514,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn changed_mount_identity_leaves_existing_generation_and_discards_staging() {
+    fn corrupt_chunks_and_changed_mounts_preserve_the_last_good_copy() {
         let rsync = Path::new("/usr/bin/rsync");
         if unsafe { libc::geteuid() } != 0 || !rsync.exists() {
             return;
@@ -481,19 +522,9 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let other_fs = tempfile::tempdir_in("/dev/shm").unwrap();
         let store = workspace.path().join("store");
-        let sample = store.join("sample");
         let first = "20260101T120000Z-000001";
         let second = "20260102T120000Z-000001";
-        let generation = |id| {
-            let path = sample.join(id);
-            fs::create_dir_all(&path).unwrap();
-            fs::write(
-                path.join("manifest.json"),
-                include_bytes!("../../tests/fixtures/reference/backup-manifest.json"),
-            )
-            .unwrap();
-        };
-        generation(first);
+        super::super::fixture_backup(&store, first);
         let marker = workspace.path().join("mount-id");
         fs::write(&marker, "1").unwrap();
         let mount = other_fs.path();
@@ -508,12 +539,12 @@ mod tests {
             ..Host::default()
         };
         let mut reports = Vec::new();
-        run(&host, "sample", &store, mount, ("test", None), |id| {
+        run(&host, "demo", &store, mount, ("test", None), |id| {
             reports.push(id.to_owned())
         })
         .unwrap();
         assert_eq!(reports, [first]);
-        let committed = mount.join("sample").join(first);
+        let committed = mount.join("demo").join(first);
         let bytes = fs::read(committed.join("manifest.json")).unwrap();
         assert_eq!(
             super::super::copy_origin(&committed).as_deref(),
@@ -521,7 +552,14 @@ mod tests {
         );
         let inode = fs::metadata(&committed).unwrap().ino();
 
-        generation(second);
+        let (_, chunk) = super::super::fixture_backup(&store, second);
+        fs::write(&chunk, b"bad!").unwrap();
+        let result = run(&host, "demo", &store, mount, ("timer", Some(1)), |_| {});
+        assert!(result.is_err(), "{result:?}");
+        assert!(committed.is_dir());
+        assert!(!mount.join("demo").join(second).exists());
+
+        fs::write(&chunk, b"disk").unwrap();
         let transfer = workspace.path().join("rsync");
         fs::write(
             &transfer,
@@ -533,7 +571,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&transfer, Permissions::from_mode(0o755)).unwrap();
         host.rsync = transfer;
-        let error = run(&host, "sample", &store, mount, ("manual", None), |_| {
+        let error = run(&host, "demo", &store, mount, ("manual", None), |_| {
             panic!("unexpected publication")
         })
         .unwrap_err();
@@ -544,10 +582,30 @@ mod tests {
         );
         assert_eq!(fs::read(committed.join("manifest.json")).unwrap(), bytes);
         assert_eq!(fs::metadata(&committed).unwrap().ino(), inode);
-        let files = fs::read_dir(mount.join("sample"))
+        let files = fs::read_dir(mount.join("demo"))
             .unwrap()
             .collect::<io::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(files.len(), 2);
+
+        host.rsync = rsync.into();
+        let third = "20260103T120000Z-000001";
+        super::super::fixture_backup(&store, third);
+        fs::write(&chunk, b"bad!").unwrap();
+        let result = run(&host, "demo", &store, mount, ("timer", Some(1)), |_| {});
+        assert!(result.is_err());
+        assert!(committed.is_dir() && mount.join("demo").join(third).is_dir());
+        assert!(!mount.join("demo").join(second).exists());
+    }
+
+    #[test]
+    fn existing_damaged_copy_cannot_displace_a_good_generation() {
+        let store = tempfile::tempdir().unwrap();
+        let (first, _) = super::super::fixture_backup(store.path(), "20260101T120000Z-000001");
+        let (_, chunk) = super::super::fixture_backup(store.path(), "20260102T120000Z-000001");
+        let root = store.path().join("demo");
+        assert_eq!(prune_candidates(&root, "demo", 1, &[]).unwrap(), [first]);
+        fs::write(chunk, b"bad!").unwrap();
+        assert!(prune_candidates(&root, "demo", 1, &[]).is_err());
     }
 }

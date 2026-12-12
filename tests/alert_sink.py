@@ -74,6 +74,14 @@ with tempfile.TemporaryDirectory() as temporary:
             payload = json.loads(log.read_text().splitlines()[1])
             assert payload["vm"] == "watchme" and payload["reasons"] == ["backup-local-empty"]
             assert len(log.read_text().splitlines()) == 2
+            # A committed manifest without its files must not clear the incident.
+            generation = root / "store/watchme/20260101T120000Z-000001"
+            generation.mkdir(parents=True)
+            manifest = Path(__file__).parent / "fixtures/reference/backup-manifest.json"
+            (generation / "manifest.json").write_text(manifest.read_text().replace("sample", "watchme"))
+            assert alerts("check").returncode == 0
+            payload = json.loads(log.read_text().splitlines()[-1])
+            assert payload["reasons"] == ["backup-local-invalid"], payload
             (vm / "vm.json").unlink()
             assert alerts("check").returncode == 0 and not state_path.exists()
         finally:

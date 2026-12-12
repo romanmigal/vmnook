@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 release = Path(sys.argv[1])
 fixtures = Path(__file__).parent / "fixtures" / "reference"
@@ -359,7 +360,8 @@ fi""",
     previous_config = json.loads(lifecycle.read_text())
     previous_config["vms"]["capture"] = {}
     lifecycle.write_text(json.dumps(previous_config))
-    snapshot = ["chroot", str(root), "/usr/local/bin/vmnook", "backup", "create", "capture"]
+    cli = ["chroot", str(root), "/usr/local/bin/vmnook"]
+    snapshot = [*cli, "backup", "create", "capture"]
     before = subprocess.run([*snapshot, "--name", "first", "--pin"], capture_output=True, text=True, check=True)
     after = subprocess.run(snapshot, capture_output=True, text=True, check=True)
     assert "pinned: yes" in before.stdout
@@ -385,6 +387,45 @@ fi""",
         for rel, entry in first_manifest["metadata"].items():
             assert reference["file_hash"](first / "metadata" / rel) == entry["sha256"]
         assert reference["file_hash"](first / "chunks" / digest) == digest
+
+    check_capture = [*cli, "backup", "status", "capture"]
+    automatic = [*cli, "host", "vm-disk-backup", "snapshot", "--stop-post",
+                 "capture", "/srv/ssd/backups"]
+    # A slow copy holds the store lock. Waiting for it must leave the VM free to wake.
+    with (store / ".lock").open() as copying, (source / ".lifecycle/admission.lock").open() as gate:
+        fcntl.flock(copying, fcntl.LOCK_EX)
+        with subprocess.Popen(automatic, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as job:
+            try:
+                deadline = time.monotonic() + 5
+                while not any(fd.resolve() == store / ".lock" for fd in Path(f"/proc/{job.pid}/fd").iterdir()):
+                    assert job.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                fcntl.flock(gate, fcntl.LOCK_UN)
+                fcntl.flock(copying, fcntl.LOCK_UN)
+            out, err = job.communicate(timeout=10)
+            assert job.returncode == 0 and out.startswith("skip:"), (out, err)
+
+    # A recent manifest is insufficient if the disk is incomplete.
+    assert subprocess.run(check_capture, capture_output=True).returncode == 0
+    (second / "chunks" / digest).rename(second / "missing-chunk")
+    broken = subprocess.run(check_capture, capture_output=True, text=True)
+    assert broken.returncode == 3 and "chunk" in broken.stdout, broken
+    repaired = subprocess.run(automatic, check=True, capture_output=True, text=True)
+    latest = root / repaired.stdout.strip().lstrip("/")
+    assert (latest / "chunks" / digest).is_file(), repaired
+    assert subprocess.run(check_capture, capture_output=True).returncode == 0
+
+    # On a host with a corrected clock, never prune the backup just created.
+    for day in range(1, 8):
+        shutil.copytree(latest, store / f"209901{day:02d}T010101Z-000001", copy_function=os.link)
+    assert subprocess.run(check_capture, capture_output=True).returncode == 3
+    corrected = subprocess.run(automatic, check=True, capture_output=True, text=True)
+    assert (root / corrected.stdout.strip().lstrip("/") / "manifest.json").is_file(), corrected
+    manual = subprocess.run(snapshot, check=True, capture_output=True, text=True)
+    assert (store / manual.stdout.split()[2] / "manifest.json").is_file(), manual
+    assert first.is_dir() and latest.is_dir()
 
     suspended = root / "srv/ssd/vms/suspended"
     state_dir = suspended / ".lifecycle"

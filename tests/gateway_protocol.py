@@ -1,11 +1,15 @@
 """HTTPS Gateway fixture shared by the ARM64 factory protocol exercise."""
 import base64
+import ctypes
+import fcntl
 import hashlib
 import hmac
 import http.client
 import http.server
+import itertools
 import json
 import os
+import select
 import socket
 import ssl
 import subprocess
@@ -15,6 +19,33 @@ import urllib.parse
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+
+
+@contextmanager
+def expect_open(path):
+    # These fixtures run on Linux. An open event survives even a failed
+    # nonblocking flock whose descriptor has already been closed.
+    libc = ctypes.CDLL(None, use_errno=True)
+    in_open = 0x20
+    with os.fdopen(libc.inotify_init1(os.O_CLOEXEC), "rb") as events:
+        if libc.inotify_add_watch(events.fileno(), os.fsencode(path), in_open) < 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), path)
+        yield
+        assert select.select([events], [], [], 5)[0], f"no open of {path.name}"
+
+
+@contextmanager
+def contend_with_exclusive_lock(path):
+    with path.open() as contender:
+        try:
+            fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError(f"expected exclusive lock on {path.name}")
+    with expect_open(path):
+        yield
 
 
 def frame(opcode, payload, masked=False):
@@ -49,6 +80,15 @@ def accept(key):
 
 def check_gateway(root, public, vm, password):
     deliveries = []
+    home_requests = []
+    asset_connections = []
+    stale_requests = []
+    connections = itertools.count()
+    new_guest = root / "tmp/gateway-next-guest"
+    lose_upload_reply = threading.Event()
+    answer_seen = threading.Event()
+    acknowledge = threading.Event()
+    late_frame = threading.Event()
     reject_events_once = {"submit", "allow"}
     simultaneous_assets = threading.Barrier(2, timeout=3)
     created_sessions = root / "tmp/rpc-created-sessions"
@@ -77,8 +117,24 @@ def check_gateway(root, public, vm, password):
         def log_message(self, *_):
             pass
 
+        def setup(self):
+            super().setup()
+            self.connection_id = next(connections)
+            self.new = new_guest.exists()
+
+        def stale(self):
+            if self.new == new_guest.exists():
+                return False
+            stale_requests.append((self.connection_id, self.path))
+            # BusyBox nc keeps the local half open after TCP EOF. A broken
+            # status line makes the disconnect visible without a timeout.
+            self.wfile.write(b"HTTP/1.1 \r\n")
+            self.close_connection = True
+            return True
+
         def reply(self, body, content_type="application/json"):
-            assert self.headers["Cookie"] == "guest-fixture=trusted", self.headers
+            expected = "guest-fixture=renewed" if self.new else "guest-fixture=trusted"
+            assert self.headers["Cookie"] == expected
             assert self.headers["Origin"] == "http://127.0.0.1:8765", self.headers
             self.send_response(200)
             self.send_header("Content-Type", content_type)
@@ -88,10 +144,16 @@ def check_gateway(root, public, vm, password):
 
         def do_POST(self):
             data = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.stale():
+                return
             if self.path == upload:
                 assert self.headers["Content-Type"] == "application/octet-stream"
                 assert data == image
                 deliveries.append((self.path, None))
+                if lose_upload_reply.is_set():
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n?\r\n")
+                    self.close_connection = True
+                    return
                 self.reply(json.dumps(receipt).encode())
                 return
             envelope = json.loads(data)
@@ -102,6 +164,9 @@ def check_gateway(root, public, vm, password):
                 return
             if self.path == "/api/$events/result":
                 event_id = envelope["payload"]["args"]["eventId"]
+                if event_id == "deny" and not answer_seen.is_set():
+                    answer_seen.set()
+                    assert acknowledge.wait(8)
                 result = {"ok": True}
                 if event_id in reject_events_once:
                     reject_events_once.remove(event_id)
@@ -126,14 +191,20 @@ def check_gateway(root, public, vm, password):
             self.reply(b'{"passive":true}')
 
         def do_GET(self):
-            if self.path.startswith("/assets/concurrent-"):
+            if self.stale():
+                return
+            if self.path == "/":
+                home_requests.append(self.connection_id)
+            elif self.path.startswith("/assets/concurrent-"):
+                asset_connections.append(self.connection_id)
                 simultaneous_assets.wait()
                 self.reply(b"asset")
                 return
             if self.path != "/api/remote.mux":
                 self.reply(b'{"home":true}')
                 return
-            assert self.headers["Cookie"] == "guest-fixture=trusted", self.headers
+            expected = "guest-fixture=renewed" if self.new else "guest-fixture=trusted"
+            assert self.headers["Cookie"] == expected
             self.send_response(101)
             self.send_header("Connection", "Upgrade")
             self.send_header("Upgrade", "websocket")
@@ -164,6 +235,9 @@ def check_gateway(root, public, vm, password):
                             for item in items:
                                 self.wfile.write(frame(1, json.dumps({"type": "item", "streamId": value["streamId"],
                                                                     "value": item}).encode()))
+                            if value["streamId"] == "old":
+                                assert late_frame.wait(8)
+                                self.wfile.write(frame(1, b'{"type":"late"}'))
                         else:
                             self.wfile.write(frame(1, b'{"type":"ack"}'))
             except (BrokenPipeError, ConnectionResetError):
@@ -356,6 +430,9 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
 
                     def wake(path="/"):
                         assert request(path=path, headers=common)[0] == 202
+                        return finish_wake()
+
+                    def finish_wake():
                         deadline = time.monotonic() + 10
                         while time.monotonic() < deadline:
                             status, _, page = request(headers=common)
@@ -364,7 +441,9 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                             time.sleep(0.05)
                         raise TimeoutError("Gateway did not finish its guest wake")
 
-                    # The factory fixture configures one slot. Give its holder a separate process identity.
+                    # Restrict capacity for this wake and give the holder a separate process identity.
+                    lifecycle_config = root / "etc/vm-lifecycle.json"
+                    original_lifecycle_config = lifecycle_config.read_bytes()
                     slots = root / "run/vm-lifecycle/slots.json"
                     original_slots = slots.read_bytes()
                     holder = root / "proc/11/stat"
@@ -372,9 +451,19 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     holder.write_text("11 (holder) S" + " 0" * 18 + " 99\n")
                     slots.write_text(json.dumps({"other-vm": ["fixture-boot", 11, "99"]}))
                     try:
+                        options = json.loads(original_lifecycle_config)
+                        options["max_running_vms"] = 1
+                        lifecycle_config.write_text(json.dumps(options))
                         status, page = wake()
                         assert status == 503 and "Достигнут лимит работающих VM. Останови или усыпи одну и повтори.".encode() in page, (status, page)
+                        # A prompt from an already open tab can also trigger a wake.
+                        log = root / "tmp/rpc-deliveries"
+                        before = log.read_bytes()
+                        status, _, text = request("POST", "/api/session/prompt", rpc("session/prompt"), common)
+                        assert status == 503 and b"VM limit" in text and b"not sent" in text, (status, text)
+                        assert b"other-vm" not in text and log.read_bytes() == before
                     finally:
+                        lifecycle_config.write_bytes(original_lifecycle_config)
                         slots.write_bytes(original_slots)
                         holder.unlink()
                         holder.parent.rmdir()
@@ -383,6 +472,94 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         first = pool.submit(request, path="/assets/concurrent-first.js", headers=common)
                         second = pool.submit(request, path="/assets/concurrent-second.js", headers=common)
                         assert first.result()[2] == second.result()[2] == b"asset"
+                    # A second VMM can reuse the PID and network assignment.
+                    @contextmanager
+                    def next_process():
+                        stat = root / "proc/9/stat"
+                        original_stat = stat.read_text()
+                        original_registry = registry.read_bytes()
+                        state = json.loads(original_registry)
+                        head, start = original_stat.rstrip().rsplit(None, 1)
+                        assert state["process"][1:] == [9, start]
+                        state["process"][2] = str(int(start) + 1)
+                        try:
+                            stat.write_text(f"{head} {state['process'][2]}\n")
+                            registry.write_text(json.dumps(state))
+                            new_guest.touch()
+                            yield
+                        finally:
+                            new_guest.unlink(missing_ok=True)
+                            stat.write_text(original_stat)
+                            registry.write_bytes(original_registry)
+
+                    assert len(set(asset_connections)) == 2
+                    assert request(headers=common)[0] == 200
+                    assert home_requests[-1] in asset_connections
+                    before = len(home_requests)
+                    cookie_unready = root / "tmp/gateway-cookie-unready"
+                    with next_process(), ThreadPoolExecutor(max_workers=1) as pool:
+                        # Send an asset request while wake owns admission. Only
+                        # wake can get a cookie, so the asset must use its result.
+                        block = root / "tmp/block-cookie"
+                        entered = root / "tmp/cookie-entered"
+                        try:
+                            block.touch()
+                            entered.touch()
+                            with expect_open(entered):
+                                assert request(headers=common)[0] == 202
+                            cookie_unready.touch()
+                            with contend_with_exclusive_lock(registry.parent / "admission.lock"):
+                                asset = pool.submit(request, path="/assets/during-wake.js", headers=common)
+                            block.unlink()
+                            status, _, body = asset.result()
+                            assert (status, body) == (200, b'{"home":true}'), (status, body)
+                            reply = finish_wake()
+                        finally:
+                            block.unlink(missing_ok=True)
+                            cookie_unready.unlink(missing_ok=True)
+                            entered.unlink(missing_ok=True)
+                        assert reply == (200, b'{"home":true}'), (reply, stale_requests)
+                        assert not stale_requests
+                        assert request(headers=common)[0] == 200
+                        fresh = home_requests[before:]
+                        assert len(fresh) == 2 and fresh[0] == fresh[1] and fresh[0] not in asset_connections, fresh
+
+                    # Independent auth and guest readiness checks.
+                    home_count = len(home_requests)
+                    assert request(path="/assets/guest-unready.js",
+                                   headers={**common, "Cookie": cookie_name + "=invalid"})[0] == 401
+                    assert len(home_requests) == home_count
+                    cookie_unready.touch()
+                    try:
+                        status, _, body = request(path="/assets/guest-unready.js", headers=common)
+                        assert status == 503 and b"Harness is starting" in body, (status, body)
+                        assert not stale_requests
+                    finally:
+                        cookie_unready.unlink()
+                    unready = root / "tmp/gateway-tunnel-unready"
+                    unready.touch()
+                    try:
+                        status, _, body = request(path="/assets/guest-unready.js", headers=common)
+                        assert status == 503 and b"temporarily unavailable" in body, (status, body)
+                    finally:
+                        unready.unlink()
+                    assert request(path="/", headers=common)[2] == b'{"home":true}'
+
+                    # A different assignment also invalidates a live pool,
+                    # even if all three process identity fields are unchanged.
+                    metadata = registry.parent.parent / "vm.json"
+                    original = metadata.read_bytes()
+                    try:
+                        assignment = json.loads(original)
+                        assignment["assignment_generation"] += "-next"
+                        metadata.write_text(json.dumps(assignment))
+                        new_guest.touch()
+                        assert wake() == (200, b'{"home":true}')
+                    finally:
+                        new_guest.unlink(missing_ok=True)
+                        metadata.write_bytes(original)
+                    assert wake() == (200, b'{"home":true}')
+                    assert not stale_requests
                     assert request("POST", "/api/session/list", rpc("session/list"), common)[2] == b'{"passive":true}'
                     status, _, listed = request("POST", "/api/commands/list", rpc("commands/list"), common)
                     entries = json.loads(listed)["result"]["value"]
@@ -401,6 +578,13 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert request("POST", upload + "&mediaType=text%2Fplain", b"", binary)[0] == 403
                     status, _, staged = request("POST", upload, image, binary)
                     assert status == 200 and json.loads(staged) == receipt
+                    # Accepted upload, then a lost response. Never replay a POST.
+                    lose_upload_reply.set()
+                    try:
+                        assert request("POST", upload, image, binary)[0] == 503
+                        assert deliveries.count((upload, None)) == 2
+                    finally:
+                        lose_upload_reply.clear()
                     read_image = json.loads(rpc("session/attachment"))
                     read_image["payload"] = {"args": {"request": {"sessionId": "fixture", "attachment": attachment}}}
                     status, _, stored = request("POST", "/api/session/attachment", json.dumps(read_image), common)
@@ -432,8 +616,9 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert request("POST", "/api/terminal/create", rpc("terminal/create"), terminal_headers)[2] == b'{"fixture":true}'
                     assert request("POST", "/api/workspace/delete", rpc("workspace/delete"), common)[2] == b'{"fixture":true}'
 
-                    def open_events(ws, stream):
-                        ws.sendall(frame(1, b'{"type":"open","streamId":"q","endpoint":"$events","payload":{"args":{}}}', True))
+                    def open_events(ws, stream, stream_id="q"):
+                        ws.sendall(frame(1, json.dumps({"type": "open", "streamId": stream_id,
+                                                       "endpoint": "$events", "payload": {"args": {}}}).encode(), True))
                         for item_type in ("ready", "waterfall", "waterfall", "waterfall", "waterfall", "waterfall"):
                             opcode, data = read_frame(stream)
                             while opcode == 9:
@@ -453,6 +638,21 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                                 assert result["error"]["code"] == "fixture/answer-refused", result
                         return status
 
+                    with websocket(token) as (ws, stream):
+                        open_events(ws, stream, "old")
+                        # The old WebSocket is still live. Its pending approval
+                        # cannot be delivered to a replacement process.
+                        before = len(deliveries)
+                        with next_process():
+                            try:
+                                assert answer("allow", "allowed-once") == 403
+                            finally:
+                                late_frame.set()
+                            opcode, data = read_frame(stream)
+                            while opcode == 9:
+                                opcode, data = read_frame(stream)
+                            assert opcode == 8 and int.from_bytes(data[:2], "big") == 1013, (opcode, data)
+                        assert len(deliveries) == before
                     with websocket(token) as (ws, stream):
                         open_events(ws, stream)
                         selected = {"answers": [{"id": "q", "selected": ["A"]}]}
@@ -476,7 +676,14 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         assert answer("unknown", "allowed-once") == 403
                         assert answer("allow", "allowed-once", ok=False) == 200
                         assert answer("allow", "allowed-once") == 200
-                        assert answer("deny", "rejected") == 200
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            pending = pool.submit(answer, "deny", "rejected")
+                            try:
+                                assert answer_seen.wait(4)
+                                assert answer("deny", "allowed-once") == 403
+                            finally:
+                                acknowledge.set()
+                            assert pending.result() == 200
                         assert answer("allow", "allowed-once") == 403
                         replies = [body["payload"]["args"]["outcome"]["value"]
                                    for path, body in deliveries if path == "/api/$events/result"]
@@ -612,10 +819,10 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert grants["terminal_user"] == "terminal-fixture" and grants["approval_user"] is None
                     assert request(path="/assets/example.js", headers=recent)[0] == 403
                 assert [path for path, _ in deliveries] == [
-                    "/api/session/list", "/api/commands/list", upload, "/api/session/attachment",
+                    "/api/session/list", "/api/commands/list", upload, upload, "/api/session/attachment",
                     "/api/workspaceFiles/list", "/api/workspaceFiles/read", "/api/workspaceFiles/readBytes",
                     "/api/workspaceFiles/stat", "/api/officeKit/generation", "/api/officeKit/render",
-                    "/api/terminal/environment", "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result",
+                    "/api/terminal/environment", "ws", "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result",
                     "/api/$events/result", "/api/$events/result", "/api/$events/result",
                     "ws", "ws", "ws", "ws", "ws", "ws", "/api/session/list", "ws",
                 ], deliveries

@@ -230,9 +230,15 @@ fn incidents(
                 Ok(None) => "empty",
                 Ok(Some((id, time))) => {
                     let hours = (now - time).as_seconds_f64() / 3600.0;
-                    latest = json!(id);
                     age = json!(hours);
-                    if hours >= age_limit { "overdue" } else { "ok" }
+                    latest = json!(id);
+                    if crate::backup::check_generation(store, &vm, &id).is_err() {
+                        "invalid"
+                    } else if hours >= age_limit {
+                        "overdue"
+                    } else {
+                        "ok"
+                    }
                 }
             };
             if state != "ok" {

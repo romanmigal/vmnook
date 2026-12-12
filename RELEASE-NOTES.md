@@ -1,5 +1,16 @@
 # VMNook release notes
 
+## v0.2.5 · 2026-12-13
+
+- New guest templates share one copy of Zod across DeepSeek Harness plugins to speed up cold starts. The installer builds a new template on the host. Existing VM disks keep their installed software.
+- The Gateway refreshes its guest cookie and HTTP connections when the VM process or network assignment changes. It closes stale observation streams and rejects duplicate replies to a pending tool approval on the same stream.
+- Use `sudo vmnook capacity` to see the running VM limit or `sudo vmnook capacity 5` to change it. The range is 1 to 64. Lowering the limit leaves running VMs in place.
+- Unresolved requests survive a guest crash and restart. A cold boot blocked by the running VM limit preserves the suspended VM's snapshot.
+- Backup jobs verify new external copies and skip pruning after a validation failure. Alerts now flag invalid backups.
+- The model proxy records actual costs when a request exceeds its reservation and keeps the current monthly ledger if the host clock moves back.
+
+[Installation and upgrade guide](https://github.com/romanmigal/vmnook/blob/v0.2.5/docs/quick-setup-guide.md)
+
 ## v0.2.4 · 2026-12-11
 
 - Added a shared HTTPS sign-in page for the Gateways on each host. Open port `8440`, enter the VM name and your Gateway credentials, and continue to that VM's workspace. The installer enables the portal automatically. [Configure the shared sign-in page](docs/lan-gateway.md#shared-sign-in-on-one-host)
