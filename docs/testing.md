@@ -144,7 +144,13 @@ Before stopping the VM, exercise these cases through the Gateway.
 | Work during the final idle probe | The turn proceeds once and the timer resets. |
 | Turn after stop commitment | The Gateway waits for wake and delivers the turn once. |
 | Active turn or detached Harness job | Probe reports busy and keeps the VM running. |
+| User web terminal at the default Bash prompt | The guest can suspend with the terminal open. After resume the prompt accepts input. |
+| Web terminal running `read -r answer`, `sleep 60` or `sleep 60 &` | Each case keeps the guest busy until the command finishes, including the background job. |
+| Type during the final idle probe or filesystem flush | Input registered before stop commitment cancels automatic sleep and arrives once. Attaching or resizing the terminal leaves the timer unchanged. |
+| Missing or malformed DSH prompt record for a sleeping foreground Bash | The probe reports unknown, keeps the VM awake and counts toward the repeated probe warning. |
 | Unavailable activity probe | Probe reports unknown and leaves the VM running. Repeated failures produce a health warning. |
+
+Repeat the web terminal cases on a VM created from the candidate template after a Harness update. Start with one idle session, open two default terminals and verify `idle` with both prompts visible. Run `read -r answer` in one, confirm `busy`, then press Enter and confirm `idle` again. Check the latest probe timestamp after each step. This exercises the installed DSH shell hooks and terminal API that the guest protocol fixture simulates.
 
 For a restart that discards guest memory, verify that the UI still opens the session and reports any interrupted turn. See [Gateway acceptance](lan-gateway.md#acceptance-on-a-dedicated-guest) for authentication and capacity checks.
 

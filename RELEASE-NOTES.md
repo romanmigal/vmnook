@@ -1,5 +1,13 @@
 # VMNook release notes
 
+## v0.2.6 · 2026-12-13
+
+- A web terminal waiting at the default Bash prompt now lets the VM sleep. Running commands, background jobs and pending input keep it awake. If the guest cannot verify the prompt, it stays awake and reports an unknown probe result.
+- Typing or pasting resets the idle timer. Input registered during the final filesystem flush cancels automatic sleep. Once shutdown is committed, reconnect and check the terminal before retyping.
+- Update both the host and the guest helper. Installing the host release builds a new template but leaves existing VM disks unchanged.
+
+[Installation and upgrade guide](https://github.com/romanmigal/vmnook/blob/v0.2.6/docs/quick-setup-guide.md)
+
 ## v0.2.5 · 2026-12-13
 
 - New guest templates share one copy of Zod across DeepSeek Harness plugins to speed up cold starts. The installer builds a new template on the host. Existing VM disks keep their installed software.

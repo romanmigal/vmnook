@@ -1,9 +1,12 @@
 use crate::cli::Result;
+use crate::platform;
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_TYPE, COOKIE, ORIGIN};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,11 +33,22 @@ fn busy(
     count: &mut Option<usize>,
 ) -> Option<bool> {
     let identity = identity(pid)?;
-    if extra_processes(&identity.1, pid)? || api_busy(port, cookie_jar, budget, count)? {
+    let extra = extra_processes(&identity.1, pid)?;
+    let prompts = || {
+        extra
+            .iter()
+            .map(|&child| shell_activity(pid, child))
+            .collect::<Option<Vec<_>>>()
+    };
+    let before = prompts()?;
+    if before.contains(&ShellActivity::Busy)
+        || api_busy(port, cookie_jar, budget, count, before.len())?
+    {
         return Some(true);
     }
-    let extra = extra_processes(&identity.1, pid)?;
-    (process_matches(pid, &identity)).then_some(extra)
+    // Even a command that finished during the RPCs advances the prompt sequence.
+    let changed = extra_processes(&identity.1, pid)? != extra || prompts()? != before;
+    process_matches(pid, &identity).then_some(changed)
 }
 
 fn process_matches(pid: u32, expected: &(String, PathBuf)) -> bool {
@@ -64,18 +78,13 @@ fn identity(pid: u32) -> Option<(String, PathBuf)> {
     Some((start, Path::new("/sys/fs/cgroup").join(path)))
 }
 
-fn extra_processes(group: &Path, main: u32) -> Option<bool> {
-    let mut saw_main = false;
-    let mut extra = false;
+fn extra_processes(group: &Path, main: u32) -> Option<BTreeSet<u32>> {
+    let mut members = BTreeSet::new();
     let mut pending = vec![group.to_owned()];
     while let Some(dir) = pending.pop() {
         let ids = fs::read_to_string(dir.join("cgroup.procs")).ok()?;
         for pid in ids.split_whitespace() {
-            if pid.parse::<u32>().ok()? == main {
-                saw_main = true;
-            } else {
-                extra = true;
-            }
+            members.insert(pid.parse().ok()?);
         }
         for item in dir.read_dir().ok()? {
             let item = item.ok()?;
@@ -84,10 +93,90 @@ fn extra_processes(group: &Path, main: u32) -> Option<bool> {
             }
         }
     }
-    saw_main.then_some(extra)
+    members.remove(&main).then_some(members)
 }
 
-fn api_busy(port: u16, jar: &Path, budget: u64, count: &mut Option<usize>) -> Option<bool> {
+#[derive(PartialEq)]
+enum ShellActivity {
+    Busy,
+    Prompt { start: u64, sequence: u64 },
+}
+
+fn shell_activity(main: u32, pid: u32) -> Option<ShellActivity> {
+    let root = Path::new("/proc").join(pid.to_string());
+    let Some(start) = fs::read_to_string(root.join("stat"))
+        .ok()
+        .and_then(|stat| foreground_shell(&stat, main, pid))
+    else {
+        return Some(ShellActivity::Busy);
+    };
+    let exe = fs::read_link(root.join("exe")).ok();
+    if !matches!(
+        exe.as_deref().and_then(Path::to_str),
+        Some("/bin/bash" | "/usr/bin/bash")
+    ) {
+        return Some(ShellActivity::Busy);
+    }
+    // A sleeping foreground Bash needs positive DSH evidence. If that contract
+    // changes, report unknown so repeated failures reach the health warning.
+    let argv = platform::read_bounded(fs::File::open(root.join("cmdline")).ok()?, 256).ok()?;
+    let dir = platform::open_dir(shell_directory(std::str::from_utf8(&argv).ok()?)?).ok()?;
+    let state = platform::open_relative(&dir, Path::new("state"), false).ok()?;
+    for meta in [dir.metadata().ok()?, state.metadata().ok()?] {
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let record = platform::read_bounded(state, 64).ok()?;
+    let record = std::str::from_utf8(&record).ok()?;
+    let (owner, rest) = record.split_once(':')?;
+    let (seq, status) = rest.split_once(':')?;
+    let sequence = seq.parse::<u64>().ok()?;
+    if owner != pid.to_string() || sequence == 0 || !seq.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    match status {
+        "idle\n" => Some(ShellActivity::Prompt { start, sequence }),
+        "busy" | "busy\n" => Some(ShellActivity::Busy),
+        _ => None,
+    }
+}
+
+fn foreground_shell(stat: &str, main: u32, pid: u32) -> Option<u64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    // /proc/PID/stat fields 3..8: sleeping, direct child, leader of its own
+    // foreground process group and session, with a controlling terminal.
+    if fields.next()? != "S"
+        || fields.next()?.parse::<u32>().ok()? != main
+        || fields.next()?.parse::<u32>().ok()? != pid
+        || fields.next()?.parse::<u32>().ok()? != pid
+        || fields.next()?.parse::<i32>().ok()? == 0
+        || fields.next()?.parse::<u32>().ok()? != pid
+    {
+        return None;
+    }
+    fields.nth(13)?.parse().ok() // field 22, process start time
+}
+
+fn shell_directory(argv: &str) -> Option<&Path> {
+    let (shell, args) = argv.split_once('\0')?;
+    if !matches!(shell, "/bin/bash" | "/usr/bin/bash") {
+        return None;
+    }
+    let dir = args
+        .strip_prefix("--rcfile\0")?
+        .strip_suffix("/bashrc\0-i\0")?;
+    let suffix = dir.strip_prefix("/tmp/dsh-shell-")?;
+    (suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())).then(|| Path::new(dir))
+}
+
+fn api_busy(
+    port: u16,
+    jar: &Path,
+    budget: u64,
+    count: &mut Option<usize>,
+    prompts: usize,
+) -> Option<bool> {
     if jar.as_os_str().as_encoded_bytes().contains(&b'=') {
         return None;
     }
@@ -123,34 +212,40 @@ fn api_busy(port: u16, jar: &Path, budget: u64, count: &mut Option<usize>) -> Op
         }
         ids.push(id);
     }
-    let mut states = Vec::with_capacity(ids.len());
+    let mut shells = 0;
     for batch in ids.chunks(4) {
         let outcomes = std::thread::scope(|scope| {
-            let requests: Vec<_> = batch
-                .iter()
-                .map(|id| {
-                    let request = &request;
-                    scope.spawn(move || {
-                        request.call("session/state", json!({"request": {"sessionId": id}}))
-                    })
-                })
-                .collect();
+            // Both lookups are independent and share the same probe deadline.
+            let mut requests = Vec::new();
+            for id in batch {
+                requests.push(scope.spawn(|| request.session_activity(id)));
+                if prompts != 0 {
+                    requests.push(scope.spawn(|| request.terminal_activity(id)));
+                }
+            }
             requests
                 .into_iter()
                 .map(|request| request.join().ok().flatten())
                 .collect::<Option<Vec<_>>>()
         })?;
-        states.extend(outcomes);
+        for outcome in outcomes {
+            match outcome {
+                SessionActivity::Busy => return Some(true),
+                SessionActivity::Idle { terminals } => shells += terminals,
+            }
+        }
     }
     if Instant::now() >= deadline {
         return None;
     }
-    for state in states {
-        if state_busy(&state)? {
-            return Some(true);
-        }
-    }
-    Some(false)
+    // terminal/list has no PID. Only allow sleep if the full inventory of
+    // user terminals matches the number of stable prompts in the cgroup.
+    Some(shells != prompts)
+}
+
+enum SessionActivity {
+    Busy,
+    Idle { terminals: usize },
 }
 
 fn state_busy(state: &Value) -> Option<bool> {
@@ -176,6 +271,35 @@ struct Request {
 }
 
 impl Request {
+    fn session_activity(&self, id: &str) -> Option<SessionActivity> {
+        let state = self.call("session/state", json!({"request": {"sessionId": id}}))?;
+        if state_busy(&state)? {
+            return Some(SessionActivity::Busy);
+        }
+        Some(SessionActivity::Idle { terminals: 0 })
+    }
+
+    fn terminal_activity(&self, id: &str) -> Option<SessionActivity> {
+        let list = self.call("terminal/list", json!({"sessionId": id}))?;
+        let mut terminals = 0;
+        for terminal in list.as_array()? {
+            if matches!(terminal["state"].as_str()?, "exited" | "failed") {
+                continue;
+            }
+            let shell = &terminal["shell"];
+            if terminal["state"] != "running"
+                || terminal["origin"] != "user"
+                || terminal["control"] != "user"
+                || !matches!(shell["path"].as_str()?, "/bin/bash" | "/usr/bin/bash")
+                || shell["args"] != json!(["-i"])
+            {
+                return Some(SessionActivity::Busy);
+            }
+            terminals += 1;
+        }
+        Some(SessionActivity::Idle { terminals })
+    }
+
     fn call(&self, method: &str, args: Value) -> Option<Value> {
         let request = json!({
             "type": "client-request", "rpcId": method, "method": method,

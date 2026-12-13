@@ -95,9 +95,8 @@ pub(super) fn submit(
             ticket.clone(),
             json!({"process":process,"method":method,"rpc_id":envelope["rpcId"]}),
         );
-        let generation = next_generation(&vm.generation()?)?;
         // A crash between writes must change the generation before any work can run.
-        platform::write_json(&vm.state.join("activity.json"), &generation)?;
+        advance_activity(&vm)?;
         platform::write_json(&queue_path, &waiting)?;
     }
     let dequeue = || -> Result<()> {
@@ -218,6 +217,12 @@ pub(super) fn submit(
         (Err(error), _) => Err(error),
         (_, Err(error)) => Err(error.into()),
     }
+}
+
+// Caller holds queue.lock, which also serializes the final check before stop.
+pub(super) fn advance_activity(vm: &Vm<'_>) -> Result<()> {
+    let generation = next_generation(&vm.generation()?)?;
+    platform::write_json(&vm.state.join("activity.json"), &generation)
 }
 
 fn next_generation(value: &Value) -> Result<Value> {

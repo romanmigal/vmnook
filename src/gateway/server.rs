@@ -1361,10 +1361,27 @@ async fn observe_frames(
                             } else if frame["type"] == "cancel" {
                                 event_streams.remove(id);
                             }
-                            let (_gate, current) = gateway.running(authorized, true).await?;
-                            if current.process != *process {
-                                return Err(Error::Sleeping);
-                            }
+                            // Only terminal/attach accepts uplink items. DSH marks
+                            // keystrokes and pastes, but leaves protocol replies unmarked.
+                            let _gate = if frame["type"] == "item" && frame["value"]["type"] == "write"
+                                && frame["value"]["typed"] == true
+                            {
+                                let host = gateway.host.clone();
+                                let name = gateway.name.clone();
+                                let process = process.clone();
+                                let assignment = authorized.generation.clone();
+                                let gate = tokio::task::spawn_blocking(move || {
+                                    web::terminal_input(&host, &name, &process, &assignment)
+                                }).await.map_err(|_| Error::Backend)?.map_err(|_| Error::Backend)?;
+                                check_process()?;
+                                gate
+                            } else {
+                                let (gate, current) = gateway.running(authorized, true).await?;
+                                if current.process != *process {
+                                    return Err(Error::Sleeping);
+                                }
+                                gate
+                            };
                             upstream.send(UpstreamMessage::Text(frame.to_string().into())).await.map_err(|_| Error::Backend)?;
                         }
                     }

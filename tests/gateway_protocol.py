@@ -697,17 +697,75 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         assert answer("allow", "allowed-once") == 403
                         assert answer("deny", "rejected", terminal_headers) == 403
                         assert answer("permission", selected, terminal_headers) == 403
-                        ws.sendall(frame(1, b'{"type":"open","streamId":"3","endpoint":"terminal/attach","payload":{}}', True))
-                        ws.sendall(frame(1, b'{"type":"item","streamId":"3","value":{"type":"write","sequence":1,"data":"test"}}', True))
-                        end = frame(1, b'{"type":"end","streamId":"3"}', True)
-                        ws.sendall(end + end)
-                        ws.sendall(frame(1, b'{"type":"open","streamId":"4","endpoint":"workspaceFiles/changes","payload":{}}', True))
-                        for _ in range(4):
+                        idle = {**json.loads(registry.read_bytes()), "idle_since": 123.0}
+                        registry.write_text(json.dumps(idle))
+
+                        def expect_ack():
                             opcode, data = read_frame(stream)
                             while opcode == 9:
                                 ws.sendall(frame(10, data, True))
                                 opcode, data = read_frame(stream)
                             assert (opcode, data) == (1, b'{"type":"ack"}')
+
+                        ws.sendall(frame(1, b'{"type":"open","streamId":"3","endpoint":"terminal/attach","payload":{}}', True))
+                        ws.sendall(frame(1, b'{"type":"item","streamId":"3","value":{"type":"write","sequence":1,"data":"reply"}}', True))
+                        expect_ack()
+                        expect_ack()
+                        assert deliveries[-1][1]["value"]["data"] == "reply"
+                        assert json.loads(registry.read_bytes()) == idle
+
+                        # Exercise the real watcher on both sides of its admission
+                        # lock. A keystroke during flush must register before the
+                        # lock is released, but cannot reach the guest until then.
+                        trace = root / "tmp/stop-order"
+                        activity = registry.parent / "activity.json"
+                        for seq, stage in enumerate(("probe", "flush"), 2):
+                            current = json.loads(registry.read_bytes())
+                            registry.write_text(json.dumps({**current, "idle_since": -1000}))
+                            generation = json.loads(activity.read_bytes())
+                            block = root / f"tmp/block-{stage}"
+                            trace.write_text("")
+                            block.touch()
+                            tick = [*public, "host", "vm-lifecycle", "tick", vm]
+                            with subprocess.Popen(tick, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as auto:
+                                try:
+                                    deadline = time.monotonic() + 5
+                                    while stage not in trace.read_text().splitlines():
+                                        assert auto.poll() is None and time.monotonic() < deadline, trace.read_text()
+                                        time.sleep(0.01)
+                                    before = len(deliveries)
+                                    value = dict(type="write", sequence=seq, typed=True, data="test")
+                                    item = dict(type="item", streamId="3", value=value)
+                                    ws.sendall(frame(1, json.dumps(item).encode(), True))
+                                    if stage == "probe":
+                                        expect_ack()
+                                        assert json.loads(activity.read_bytes()) == generation
+                                    else:
+                                        while json.loads(activity.read_bytes()) == generation:
+                                            assert time.monotonic() < deadline, "input waited behind flush"
+                                            time.sleep(0.01)
+                                        assert len(deliveries) == before
+                                finally:
+                                    block.unlink()
+                                _, error = auto.communicate(timeout=10)
+                            if stage == "flush":
+                                assert auto.returncode == 1 and b"work queued during the flush" in error, error
+                                expect_ack()
+                            else:
+                                assert auto.returncode == 0 and trace.read_text().splitlines() == ["probe"], error
+                            assert deliveries[before:] == [("ws", item)]
+                            current = json.loads(registry.read_bytes())
+                            assert current["phase"] == "running", stage
+                            if stage == "probe":
+                                # The idle probe starts a fresh interval after the keystroke.
+                                assert current["idle_since"] == current["probe_at"] > 0
+                            else:
+                                assert current["idle_since"] is None
+                        end = frame(1, b'{"type":"end","streamId":"3"}', True)
+                        ws.sendall(end + end)
+                        ws.sendall(frame(1, b'{"type":"open","streamId":"4","endpoint":"workspaceFiles/changes","payload":{}}', True))
+                        expect_ack()
+                        expect_ack()
                         assert deliveries[-3][1]["value"]["data"] == "test"
                         assert deliveries[-2] == ("ws", {"type": "end", "streamId": "3"})
                         assert deliveries[-1][1]["endpoint"] == "workspaceFiles/changes"
@@ -824,7 +882,7 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     "/api/workspaceFiles/stat", "/api/officeKit/generation", "/api/officeKit/render",
                     "/api/terminal/environment", "ws", "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result",
                     "/api/$events/result", "/api/$events/result", "/api/$events/result",
-                    "ws", "ws", "ws", "ws", "ws", "ws", "/api/session/list", "ws",
+                    "ws", "ws", "ws", "ws", "ws", "ws", "ws", "ws", "/api/session/list", "ws",
                 ], deliveries
             finally:
                 upstream.shutdown()

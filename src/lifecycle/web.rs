@@ -50,6 +50,37 @@ pub fn state(host: &Host, name: &str) -> Result<Value> {
     Vm::open(host, name)?.state()
 }
 
+// Return shared admission for the lifetime of the upstream write. Never replay
+// terminal bytes across a stop or a change of VM assignment.
+pub fn terminal_input(host: &Host, name: &str, process: &Value, assignment: &str) -> Result<File> {
+    let vm = Vm::open(host, name)?;
+    let running = || {
+        let state = vm.state()?;
+        if state["phase"] != "running" || state["process"] != *process {
+            return Err(Failure::refused("Terminal guest changed"));
+        }
+        Ok(state)
+    };
+    let gate = if let Some(gate) = platform::try_lifecycle_lock(&vm.state, libc::LOCK_SH)? {
+        gate
+    } else {
+        // A stop can hold admission throughout the guest flush. Invalidate its
+        // idle observation before waiting, without syncing a file per keystroke.
+        require_assignment(&vm, assignment)?;
+        {
+            let _queue = vm.queue()?;
+            running()?;
+            control::advance_activity(&vm)?;
+        }
+        platform::lock_file(&vm.state.join("admission.lock"), libc::LOCK_SH, true)?
+    };
+    require_assignment(&vm, assignment)?;
+    if !running()?["idle_since"].is_null() {
+        vm.record(json!({"idle_since": null}))?;
+    }
+    Ok(gate)
+}
+
 pub fn try_admission(host: &Host, name: &str) -> Result<Option<File>> {
     platform::try_lifecycle_lock(&Vm::open(host, name)?.state, libc::LOCK_SH)
 }
