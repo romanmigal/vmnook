@@ -36,6 +36,9 @@ jobs:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
+      - name: Check wake from an open Harness tab
+        run: node tests/wake_client.cjs
+
       - name: Build and verify static VMNook
         run: |
           mkdir -p "$RUNNER_TEMP/bundle"

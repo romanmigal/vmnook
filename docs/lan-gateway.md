@@ -32,6 +32,14 @@ Open the URL printed by setup. If setup created a self-signed certificate, trust
 
 An authenticated workspace visit can cold-boot or resume the guest. The first request that starts a wake gets an HTTP 202 progress page. During resume, each subsequent workspace navigation waits up to four seconds for the guest to become ready before returning another progress page. The Gateway returns HTTP 503 when all runtime slots are occupied. Passive reads and observation streams do not wake an idle VM. The [runbook](runbook.md#interrupted-turns-and-connection-breaks) covers failed or uncertain turn delivery.
 
+## Wake a sleeping VM
+
+In an open Harness tab, choose **Wake up** in the sidebar where **Reconnecting** usually appears. With the sidebar collapsed or a full-screen terminal open, the button appears at the top of the window. Wait for **Saving…** to finish before clicking. **Waking up…** means the Gateway is starting the VM. If all runtime slots are occupied, retry when a slot is free.
+
+The tab stays open with its draft intact. Harness reconnects its own streams, including the open terminal. The button sends no chat message or terminal input. A network interruption alone keeps the standard Harness reconnect indicator.
+
+The Gateway adds the control to the authenticated workspace HTML. After a disconnect, the visible tab can read `GET /_vmnook/power` for its assigned VM without waking it. Only a click requests the workspace in the background to start or join a wake.
+
 ## Restricted profile
 
 The permissions below apply to the bundled Harness **0.2.2-rc.5**. A `read` or `mutation` entry is an exact HTTP `POST /api/<method>` with a matching JSON envelope. An `observe` entry is a WebSocket stream on `/api/remote.mux`. The Gateway rejects other RPCs.
@@ -87,7 +95,7 @@ To stage a chat attachment, the browser sends `POST /api/session/uploadFileBinar
 
 ## Suspend your VM from Harness
 
-In the chat, select `/force-suspend`, type `confirm`, and submit. The Gateway reserves this command name and runs it against the VM assigned to your Gateway account. The host saves a snapshot and frees a running slot. Active work can be interrupted. Queued work, an unresolved request or an active owner SSH guard can prevent suspension. Open the workspace again to resume. On a shared VM, suspension affects everyone using it.
+In the chat, select `/force-suspend`, type `confirm`, and submit. The Gateway reserves this command name and runs it against the VM assigned to your Gateway account. The host saves a snapshot and frees a running slot. Active work can be interrupted. Queued work, an unresolved request or an active owner SSH guard can prevent suspension. Choose **Wake up** or open the workspace again to resume. On a shared VM, suspension affects everyone using it.
 
 ## Web terminal access
 
@@ -122,7 +130,7 @@ If the engine is missing, update Harness from a release template. If the guest h
 ## Acceptance on a dedicated guest
 
 1. Open the configured origin while the guest is stopped. Sign in, wait for the editor and complete a prompt. Check the same flow from suspended state.
-2. Keep the tab open without submitting work. Confirm the guest suspends at the configured timeout and can open the same session again.
+2. Leave a draft unsent and a web terminal at the shell prompt. Confirm the guest suspends and stays asleep through automatic reconnect attempts. Choose **Wake up**. Check the draft, shell PID and terminal input in the same tab. Repeat with the sidebar collapsed.
 3. Try an account assigned to another VM at this origin. Expect a refusal with no guest wake. Revoke a test account and verify that the next HTTP request or WebSocket authorization check refuses it.
 4. Occupy the runtime slots on the test host. Confirm that another workspace reports capacity exhaustion without stopping either running guest.
 5. Check the [audit log](audit.md) for events and use the [latency procedure](testing.md#capacity-and-start-to-ready-latency) to measure readiness at the browser editor.

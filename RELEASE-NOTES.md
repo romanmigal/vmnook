@@ -1,5 +1,12 @@
 # VMNook release notes
 
+## v0.2.9 · 2026-12-15
+
+- Choose **Wake up** in an open Harness tab to resume a sleeping VM. The button appears in the sidebar. If the sidebar is collapsed or the terminal is full screen, look at the top of the window. Your draft stays in place, and the terminal reconnects without sending any input.
+- Rerun the release installer on the host and sign in again after the Gateway restarts. The button is built into the Gateway. Existing VMs need no guest update for this feature.
+
+[Installation and upgrade guide](https://github.com/romanmigal/vmnook/blob/v0.2.9/docs/quick-setup-guide.md)
+
 ## v0.2.8 · 2026-12-15
 
 - Run `sudo vmnook idle get NAME` to see the configured idle action and timeout, even while the VM sleeps.

@@ -266,6 +266,14 @@ enum Auth {
 
 mod trial;
 
+// Keep the original HTML intact until the trial has verified its digest.
+fn add_wake_button(page: &mut Vec<u8>) {
+    if let Some(head) = memchr::memmem::find(page, b"</head>") {
+        let script = concat!("<script>", include_str!("server/wake.js"), "</script>");
+        page.splice(head..head, script.bytes());
+    }
+}
+
 struct Gateway {
     name: String,
     host: Host,
@@ -677,10 +685,11 @@ impl Gateway {
         }
         let reply = reply?;
         self.validate(request)?;
-        if let Some(files) = &self.trial_files
-            && request.client.method == Method::GET
+        if request.client.method == Method::GET
             && reply.status() == StatusCode::OK
-            && (target == "/" || target.starts_with("/assets/") || target.starts_with("/plugins/"))
+            && (document
+                || self.trial_files.is_some()
+                    && (target.starts_with("/assets/") || target.starts_with("/plugins/")))
         {
             let (mut parts, body) = reply.into_parts();
             let original = to_bytes(body, MAX_RESPONSE)
@@ -691,10 +700,17 @@ impl Gateway {
                 .get(header::CONTENT_TYPE)
                 .ok_or(Error::Backend)?
                 .clone();
-            if trial::record(files, request, &upstream.process, target, &original, mime) {
+            if let Some(files) = &self.trial_files
+                && trial::record(files, request, &upstream.process, target, &original, mime)
+            {
                 parts
                     .headers
                     .insert("x-bench-verified", HeaderValue::from_static("1"));
+            }
+            if document && require_type(&parts.headers, "text/html").is_ok() {
+                let mut page = original.to_vec();
+                add_wake_button(&mut page);
+                return Ok(Response::from_parts(parts, Body::from(page)));
             }
             return Ok(Response::from_parts(parts, Body::from(original)));
         }
@@ -753,6 +769,25 @@ impl Gateway {
             return Err(Error::Backend);
         }
         Ok(())
+    }
+
+    // This read must also work during a long snapshot under exclusive admission.
+    // Only an explicit workspace GET may initiate a wake from the open tab.
+    fn power(&self) -> WebResult<Response> {
+        let vm = web::state(&self.host, &self.name).map_err(|_| Error::Backend)?;
+        let startup = self.startup.lock().unwrap();
+        let state = match (vm["phase"].as_str(), startup.as_ref()) {
+            (_, Some(Startup::Starting(..))) | (Some("starting" | "restoring" | "resuming"), _) => {
+                "waking"
+            }
+            (Some("saving" | "saved"), _) => "saving",
+            (Some("suspended"), Some(Startup::Failed(true))) => "limit",
+            (Some("suspended"), Some(Startup::Failed(false))) => "failed",
+            (Some("suspended"), _) => "suspended",
+            (Some("running"), _) => "running",
+            _ => "unavailable",
+        };
+        Ok(text(StatusCode::OK, state))
     }
 
     async fn page(
@@ -1052,6 +1087,9 @@ async fn route(
         principal: user,
         generation,
     });
+    if path == "/_vmnook/power" && client.method == Method::GET && !upgrade && query.is_empty() {
+        return gateway.power();
+    }
     let trial = gateway.trial_files.is_some();
     let accepts = trial
         && request

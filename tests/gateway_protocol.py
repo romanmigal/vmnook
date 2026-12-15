@@ -128,6 +128,7 @@ def check_gateway(root, public, vm, password):
     deliveries = []
     home_requests = []
     reject_home = threading.Event()
+    serve_html = threading.Event()
     asset_connections = []
     stale_requests = []
     connections = itertools.count()
@@ -255,6 +256,10 @@ def check_gateway(root, public, vm, password):
                     self.send_response(401)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    return
+                if serve_html.is_set():
+                    self.reply(b'<html><head></head><body><div id="root"></div></body></html>',
+                               "text/html; charset=utf-8")
                     return
             elif self.path.startswith("/assets/concurrent-"):
                 asset_connections.append(self.connection_id)
@@ -484,6 +489,8 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                 check_shutdown()
                 with server():
                     assert request()[0] == 303
+                    power = "/_vmnook/power"
+                    assert request(path=power)[0] == 401
                     assert request(path="/login", headers={"Host":"wrong.test"})[0] == 421
                     assert request("POST", "/login", headers={"Origin":"https://wrong.test"})[0] == 403
                     check_portal()
@@ -498,6 +505,15 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert hmac.new(hmac.new(secret, scope, hashlib.sha256).digest(),
                                     nonce.encode(), hashlib.sha256).hexdigest() == signature
                     common = {"Cookie":token, "Origin":origin, "Content-Type":"application/json"}
+                    assert request(path=power, headers={**common, "Origin":"https://wrong.test"})[0] == 403
+                    assert request(path=power + "?vm=other", headers=common)[0] == 403
+                    assert request("POST", power, b"", common)[0] == 403
+
+                    def check_power(headers, expected):
+                        status, fields, phase = request(path=power, headers=headers)
+                        assert (status, phase) == (200, expected), (status, phase)
+                        assert fields["cache-control"] == "no-store"
+
                     binary = {**common, "Content-Type": "application/octet-stream"}
                     rpc = lambda method: json.dumps({"method":method, "type":"client-request",
                                                     "rpcId":"fixture", "payload":"fixture-unlogged-body"})
@@ -553,6 +569,15 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         holder.unlink()
                         holder.parent.rmdir()
                     assert wake("/?retry=1") == (200, b'{"home":true}')
+                    check_power(common, b"running")
+                    serve_html.set()
+                    try:
+                        status, _, page = request(headers=common)
+                        assert status == 200 and page.count(b'id="root"') == 1
+                        assert page.count(b"/_vmnook/power") == 1 and b"</script></head>" in page
+                        assert b"/_vmnook/power" not in request(path="/login")[2]
+                    finally:
+                        serve_html.clear()
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         first = pool.submit(request, path="/assets/concurrent-first.js", headers=common)
                         second = pool.submit(request, path="/assets/concurrent-second.js", headers=common)
@@ -972,6 +997,10 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert status == 200 and json.loads(suspended)["result"]["value"]["result"]["kind"] == "success", suspended
                     state = json.loads(registry.read_bytes())
                     assert state["phase"] == "suspended" and (registry.parent / state["snapshot"] / "manifest.json").is_file()
+                    before = len(home_requests)
+                    for _ in range(2):
+                        check_power(recent, b"suspended")
+                    assert json.loads(registry.read_bytes()) == state and len(home_requests) == before
                     status, _, refused = execute_command("/force-suspend confirm", recent)
                     assert status == 200 and json.loads(refused)["result"]["error"]["code"] == "vmnook/suspend-refused"
                     assert delivery_log.read_bytes() == before_ack
@@ -989,9 +1018,11 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         entered.touch()
                         try:
                             with expect_open(entered):
-                                status, _, progress = request(headers=recent)
+                                status, _, progress = request(path="/?retry=1", headers=recent)
                                 assert status == 202 and b'http-equiv="refresh"' in progress
+                                assert b"/_vmnook/power" not in progress
                                 resume_backup()
+                            check_power(recent, b"waking")
                             # A slow resume still returns a progress page.
                             assert request(headers=recent, timeout=8)[0] == 202
                             pending = []
@@ -1009,6 +1040,8 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         status, headers, _ = pending[2].result(timeout=6)
                         assert status == 303 and headers["location"] == "/login"
                     assert len(home_requests) == before + 2
+                    check_power(recent, b"running")
+                    assert delivery_log.read_bytes() == before_ack
                     assert not stale_requests
                     status, _, suspended = execute_command("/force-suspend confirm", recent)
                     assert status == 200 and json.loads(suspended)["result"]["ok"], suspended

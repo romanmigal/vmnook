@@ -39,6 +39,9 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile scripts/*.py tests/*.py tests/fixtures/legacy/*.py
 
+      - name: Check wake from an open Harness tab
+        run: node tests/wake_client.cjs
+
       - name: Check installer and recovery protocol
         run: docker run --rm --privileged -v "$GITHUB_WORKSPACE:/source:ro" ubuntu:24.04 sh /source/tests/install_protocol.sh
 

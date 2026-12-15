@@ -1,5 +1,4 @@
-// Only the experimental Gateway issues these URLs. Ordinary pages always
-// receive the unmodified DSH assets outside the bound in-place wake.
+// Only the experimental Gateway issues these versioned asset URLs.
 use super::{Authorized, Bytes, HeaderValue, Response, StatusCode, Value, header, response};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -159,7 +158,8 @@ fn prepare(target: &str, data: &[u8], mime: HeaderValue) -> Option<Candidate> {
     }
     let document = if target == "/" {
         let prefix = format!("{PREFIX}{hash}/");
-        let (bytes, expected) = version_document(result, &prefix)?;
+        let (mut bytes, expected) = version_document(result, &prefix)?;
+        super::add_wake_button(&mut bytes);
         result = bytes;
         Some((prefix, expected))
     } else {

@@ -76,7 +76,7 @@ guest_ssh 'test "$(cat ~/.vmnook-release-check)" = "release check"'
 
 Confirm the uninstall prompt. Give Harness time to finish starting before suspending a newly booted guest. If the guest is busy, wait until it is idle. Check that the release command and owned units are gone after uninstall, and that unrelated units, packages and fstab entries remain. Use the [GICv2 regression](#kvm-regression) on a Pi 4.
 
-Use the [browser setup](quick-setup-guide.md#3-add-a-browser-workspace) to complete a prompt and check sleep, wake and session history on each architecture. Record the result separately from the SSH boot check.
+Use the [browser setup](quick-setup-guide.md#3-add-a-browser-workspace) to complete a prompt on each architecture. Leave the tab open through sleep and [test **Wake up** with a draft and an idle terminal](lan-gateway.md#acceptance-on-a-dedicated-guest). Check that the session history is intact. Record the result separately from the SSH boot check.
 
 The following protocol test runs in a disposable container. It uses real bind and loop-backed ext4 mounts and fixtures for systemd, Firecracker, the successful KVM probe and the guest build. It covers build failure and retry, verified template reuse, a damaged archive, a resumed download, a busy guest and a disconnected volume.
 
