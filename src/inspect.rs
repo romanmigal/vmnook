@@ -3,7 +3,7 @@ use crate::platform::{self, Host};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const NETWORK_SLOTS: u8 = 64;
 
@@ -247,13 +247,75 @@ pub fn slot_status(host: &Host, number: Option<u8>, all: bool, json_output: bool
 fn rows(host: &Host, vms: &Map<String, Value>) -> Result<Vec<Value>> {
     inventory(host)?
         .into_iter()
-        .map(|metadata| vm_status(host, &metadata, vms))
+        .map(|metadata| vm_status(host, &metadata, vms).map(|(row, _)| row))
         .collect()
 }
 
-fn vm_status(host: &Host, metadata: &Value, vms: &Map<String, Value>) -> Result<Value> {
+fn duration(seconds: u64) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s}s"),
+        (m, 0) => format!("{m}m"),
+        (m, s) => format!("{m}m {s}s"),
+    }
+}
+
+fn idle_policy(options: &Value) -> String {
+    match (
+        options["idle_mode"].as_str(),
+        options["idle_seconds"].as_u64(),
+    ) {
+        (Some(mode), Some(seconds)) => format!("{mode} after {} idle", duration(seconds)),
+        _ => "disabled".into(),
+    }
+}
+
+fn metadata_for(host: &Host, name: &str) -> Result<Value> {
+    inventory(host)?
+        .into_iter()
+        .find(|entry| entry["name"] == name)
+        .ok_or_else(|| Failure::refused(format!("Unknown VM: {name}")))
+}
+
+pub fn idle(host: &Host, name: &str) -> Result<u8> {
+    let vms = config(host)?;
+    metadata_for(host, name)?;
+    println!(
+        "{name}: {}",
+        idle_policy(vms.get(name).unwrap_or(&Value::Null))
+    );
+    Ok(0)
+}
+
+fn watcher_active(host: &Host) -> bool {
+    platform::run(
+        &host.systemctl,
+        &["is-active", "vm-lifecycle.service"],
+        Duration::from_secs(5),
+    )
+    .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"active")
+}
+
+fn remaining(row: &Value, state: &Value, now: f64) -> Option<u64> {
+    let timeout = row["idle_seconds"].as_u64()?;
+    let since = state["idle_since"].as_f64()?;
+    if row["host_enrolled"] != true
+        || row["phase"] != "running"
+        || row["power_state"] != "active"
+        || row["queued"] != 0
+        || matches!(row["request"].as_str(), Some("in-flight" | "uncertain"))
+        || row["last_probe"]["result"] != "idle"
+        || state["process"].is_null()
+        || state["probe_process"] != state["process"]
+        || !(0.0..=now).contains(&since)
+    {
+        return None;
+    }
+    // The watcher uses CLOCK_MONOTONIC. Only completed seconds count.
+    Some(timeout.saturating_sub((now - since) as u64))
+}
+
+fn vm_status(host: &Host, metadata: &Value, vms: &Map<String, Value>) -> Result<(Value, Value)> {
     let name = metadata["name"].as_str().unwrap();
-    let configured = vms.contains_key(name);
     let power = host.unit_state(name)?;
     let dir = host.vms.join(name).join(".lifecycle");
     let enrollment = crate::enrollment::status(host, &dir, name, vms.get(name));
@@ -261,10 +323,11 @@ fn vm_status(host: &Host, metadata: &Value, vms: &Map<String, Value>) -> Result<
         "name": name, "class": metadata["class"], "network_slot": metadata["slot"],
         "disk": host.vms.join(name).join("rootfs.ext4"), "phase": power, "power_state": power, "host_enrolled": enrollment["state"] == "complete",
         "enrollment": enrollment, "queued": 0, "request": null, "last_probe": null,
-        "probe_age_seconds": null, "health": null
+        "probe_age_seconds": null, "health": null,
+        "idle_mode": null, "idle_seconds": null, "idle_remaining_seconds": null
     });
-    if !configured {
-        return Ok(row);
+    if !vms.contains_key(name) {
+        return Ok((row, Value::Null));
     }
     let state = platform::optional_json(&dir.join("registry.json"))?
         .unwrap_or_else(|| json!({"phase": "stopped"}));
@@ -337,30 +400,32 @@ fn vm_status(host: &Host, metadata: &Value, vms: &Map<String, Value>) -> Result<
     };
     row["last_probe"] = probe;
     row["health"] = json!(health);
-    Ok(row)
+    Ok((row, state))
 }
 
 pub fn status(host: &Host, name: &str, as_json: bool) -> Result<u8> {
     let vms = config(host)?;
-    let Some(metadata) = inventory(host)?
-        .into_iter()
-        .find(|entry| entry["name"] == name)
-    else {
-        return Err(Failure::refused(format!("Unknown VM: {name}")));
-    };
-    let mut row = vm_status(host, &metadata, &vms)?;
+    let metadata = metadata_for(host, name)?;
+    let (mut row, state) = vm_status(host, &metadata, &vms)?;
     if metadata[crate::proxy::managed::ENABLED] == true {
         row["model_proxy"] = json!("attached");
     }
     let vm = host.vms.join(name);
-    let managed = vms.contains_key(name);
-    if managed {
+    if let Some(options) = vms.get(name) {
+        if !options["idle_mode"].is_null() {
+            row["idle_mode"] = options["idle_mode"].clone();
+            row["idle_seconds"] = options["idle_seconds"].clone();
+            if let Some(seconds) = remaining(&row, &state, crate::lifecycle::control::monotonic()?)
+                && host.alive(&state["process"])
+                && watcher_active(host)
+            {
+                row["idle_remaining_seconds"] = json!(seconds);
+            }
+        }
         let directory = vm.join(".lifecycle");
         if let Some(action) = crate::model::proxy_change::pending(&directory)? {
             row["pending_model_proxy"] = json!(action);
         }
-        let state =
-            platform::optional_json(&directory.join("registry.json"))?.unwrap_or(Value::Null);
         if let Some(snapshot) = state["snapshot"].as_str().filter(|value| !value.is_empty()) {
             let policy_state = crate::policy::report(host, &vm, name)
                 .ok()
@@ -426,9 +491,18 @@ pub fn status(host: &Host, name: &str, as_json: bool) -> Result<u8> {
         ("Enrolled", enrollment_label(&row).into()),
         ("Health", display(&row["health"])),
         ("Last probe", probe_summary(&row)),
+        ("Idle policy", idle_policy(&row)),
+        (
+            "Time left",
+            match row["idle_remaining_seconds"].as_u64() {
+                Some(0) => "0s (pending idle check)".into(),
+                Some(s) => duration(s),
+                None => "—".into(),
+            },
+        ),
         (
             "Queued work",
-            if managed {
+            if vms.contains_key(name) {
                 display(&row["queued"])
             } else {
                 "—".into()
@@ -648,5 +722,37 @@ pub(crate) fn table(headers: &[&str], rows: impl Iterator<Item = Vec<String>>, e
             .collect::<Vec<_>>()
             .join("  ");
         println!("{}", line.trim_end());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn countdown_uses_confirmed_idle_time_and_waits_for_a_final_probe() {
+        let row = json!({"host_enrolled":true,"phase":"running","power_state":"active","idle_seconds":90,
+            "queued":0,"last_probe":{"result":"idle"}});
+        let state = json!({"process":[1],"probe_process":[1],"idle_since":10.25});
+        assert_eq!(remaining(&row, &state, 10.5), Some(90));
+        assert_eq!(remaining(&row, &state, 40.25), Some(60));
+        assert_eq!(remaining(&row, &state, 101.0), Some(0));
+        assert_eq!(remaining(&row, &state, 9.0), None);
+        for (field, value) in [
+            ("host_enrolled", json!(false)),
+            ("phase", json!("suspended")),
+            ("power_state", json!("inactive")),
+            ("queued", json!(1)),
+            ("request", json!("uncertain")),
+            ("last_probe", json!({"result":"busy"})),
+            ("last_probe", json!({"result":"unknown"})),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert_eq!(remaining(&changed, &state, 60.0), None);
+        }
+        let mut changed = state.clone();
+        changed["probe_process"] = json!([2]);
+        assert_eq!(remaining(&row, &changed, 60.0), None);
     }
 }

@@ -82,7 +82,7 @@
     ],
     "root": true,
     "code": 0,
-    "stdout": "{\"name\": \"pending\", \"class\": \"member\", \"network_slot\": null, \"disk\": \"/srv/ssd/vms/pending/rootfs.ext4\", \"phase\": \"stopped\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"pending\", \"reason\": \"interrupted\", \"step\": \"guest\"}, \"queued\": 0, \"request\": null, \"last_probe\": null, \"probe_age_seconds\": null, \"health\": \"inactive\", \"guest_ip\": null, \"gateway_url\": null, \"model\": null}\n",
+    "stdout": "{\"name\": \"pending\", \"class\": \"member\", \"network_slot\": null, \"disk\": \"/srv/ssd/vms/pending/rootfs.ext4\", \"phase\": \"stopped\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"pending\", \"reason\": \"interrupted\", \"step\": \"guest\"}, \"queued\": 0, \"request\": null, \"last_probe\": null, \"probe_age_seconds\": null, \"health\": \"inactive\", \"idle_mode\": null, \"idle_seconds\": null, \"idle_remaining_seconds\": null, \"guest_ip\": null, \"gateway_url\": null, \"model\": null}\n",
     "stderr": ""
   },
   {
@@ -92,7 +92,7 @@
     ],
     "root": true,
     "code": 0,
-    "stdout": "blocked \u00b7 service\n\nState          saving\nSnapshot       \u2014\nPower          inactive\nNetwork slot   63\nSlot state     blocked\nGuest IP       \u2014\nGateway URL    \u2014\nModel          \u2014\nEnrolled       no\nHealth         transitioning\nLast probe     \u2014\nQueued work    0\nRequest        uncertain\nDisk           /srv/ssd/vms/blocked/rootfs.ext4\n\nSlot 63 blocked during release. export failed\n  Retry with sudo vmnook slot reconcile 63\n",
+    "stdout": "blocked \u00b7 service\n\nState          saving\nSnapshot       \u2014\nPower          inactive\nNetwork slot   63\nSlot state     blocked\nGuest IP       \u2014\nGateway URL    \u2014\nModel          \u2014\nEnrolled       no\nHealth         transitioning\nLast probe     \u2014\nIdle policy    disabled\nTime left      \u2014\nQueued work    0\nRequest        uncertain\nDisk           /srv/ssd/vms/blocked/rootfs.ext4\n\nSlot 63 blocked during release. export failed\n  Retry with sudo vmnook slot reconcile 63\n",
     "stderr": ""
   },
   {

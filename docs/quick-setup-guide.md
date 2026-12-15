@@ -200,7 +200,7 @@ If your browser uses its own certificate store, import the same file there as a 
 
 Restart the browser after changing certificate trust. Open the exact HTTPS URL printed by setup and sign in with the Gateway account. The first authenticated visit starts the VM. Send a short prompt in Harness and wait for an answer.
 
-New VMs default to sleep after 15 minutes of confirmed idle time. To check sleep and wake, run `sudo vmnook suspend demo` when the VM is idle, reopen the Gateway URL and confirm that the previous turn is visible. See the [runbook](runbook.md) for backups, recovery and shared folders.
+New VMs default to sleep after one minute of confirmed idle time. To check sleep and wake, run `sudo vmnook suspend demo` when the VM is idle, reopen the Gateway URL and confirm that the previous turn is visible. See the [runbook](runbook.md) for backups, recovery and shared folders.
 
 ## Troubleshooting
 

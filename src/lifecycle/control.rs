@@ -243,7 +243,7 @@ fn next_generation(value: &Value) -> Result<Value> {
     Ok(serde_json::from_slice(&digits)?)
 }
 
-fn monotonic() -> Result<f64> {
+pub(crate) fn monotonic() -> Result<f64> {
     let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
@@ -298,7 +298,10 @@ fn tick_vm(vm: &Vm<'_>, retention: &mut RetentionCheck) -> Result<bool> {
         vm.generation()?
     };
     let now = monotonic()?;
-    let timeout = vm.options["idle_seconds"].as_u64().unwrap_or(900) as f64;
+    let timeout = vm.options["idle_seconds"]
+        .as_u64()
+        .unwrap_or(enrollment::DEFAULT_IDLE_SECONDS) as f64;
+    // Older configurations can omit the interval. Keep their original cadence.
     let interval = vm.options["probe_interval_seconds"].as_u64().unwrap_or(120) as f64;
     let due = state["idle_since"]
         .as_f64()

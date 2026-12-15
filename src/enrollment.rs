@@ -8,6 +8,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) const DEFAULT_IDLE_SECONDS: u64 = 60;
+
 const STEPS: &[&str] = &[
     "validate",
     "guest",
@@ -275,8 +277,8 @@ fn default_options(host: &Host, name: &str, class: &str) -> Result<Value> {
     };
     let dir = host.config.with_file_name("vm-lifecycle");
     Ok(json!({
-        "idle_mode":"suspend","idle_seconds":900,"probe_budget_seconds":15,
-        "probe_interval_seconds":120,"priority":priority,
+        "idle_mode":"suspend","idle_seconds":DEFAULT_IDLE_SECONDS,"probe_budget_seconds":15,
+        "probe_interval_seconds":15,"priority":priority,
         "ssh":{"identity":dir.join(name),"known_hosts":dir.join("known_hosts")},
     }))
 }

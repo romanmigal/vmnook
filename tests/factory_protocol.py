@@ -545,8 +545,16 @@ esac""",
         b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))) + b" fixture owner\n")
     result = run("ssh", "authorize", "detached", "--key", "/controller-payload")
     assert result.returncode == 3 and "controller key must stay restricted" in result.stderr, result
+    # Authorizing a key re-enrolls the VM. Preserve pre-upgrade idle settings.
+    config = root / "etc/vm-lifecycle.json"
+    initial = config.read_bytes()
+    legacy = json.loads(initial)
+    legacy["vms"]["detached"].update(idle_seconds=900, probe_interval_seconds=120)
+    config.write_text(json.dumps(legacy))
     result = run("ssh", "authorize", "detached", "--key", "/owner.pub")
     assert result.returncode == 0 and "SSH key authorize complete" in result.stdout, result
+    assert json.loads(config.read_text()) == legacy
+    config.write_bytes(initial)
     owner_keys = vm / ".lifecycle/ssh-admin.keys"
     assert owner_keys.read_bytes() == owner_key.read_bytes().removesuffix(b" fixture owner\n") + b"\n"
     result = run("ssh", "revoke", "detached", "--key", "/owner.pub")
@@ -907,9 +915,12 @@ esac""",
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            assert run("idle", "set", "--after", "3m", assigned).stdout == f"{assigned}: suspend after 180s idle\n"
+            assert run("idle", "get", assigned).stdout == f"{assigned}: suspend after 1m idle\n"
             config = root / "etc/vm-lifecycle.json"
             original_config = config.read_bytes()
+            assert json.loads(original_config)["vms"][assigned]["probe_interval_seconds"] == 15
+            assert run("idle", "get", "missing").returncode == 3
+            assert config.read_bytes() == original_config
             result = run("capacity")
             assert result.returncode == 0 and result.stdout == "Maximum running VMs: 2\n", result
             for invalid in ("0", "65"):
@@ -969,16 +980,46 @@ esac""",
                     reservations.write_bytes(original_reservations)
             finally:
                 config.write_bytes(original_config)
-            result = run("host", "vm-lifecycle", "tick", assigned)
+            # A busy result must not postpone the first idle check for two minutes.
+            tick = ("host", "vm-lifecycle", "tick", assigned)
+            busy_probe = root / "tmp/busy-probe"
+            busy_probe.touch()
+            assert run(*tick).returncode == 0
+            busy_probe.unlink()
+            state = json.loads(registry.read_text())
+            assert state["idle_since"] is None and state["probe_process"] == state["process"]
+            registry.write_text(json.dumps(dict(state, probe_at=time.monotonic() - 16)))
+            result = run(*tick)
             assert result.returncode == 0 and json.loads(registry.read_text())["idle_since"] is not None, result
             state = json.loads(registry.read_text())
-            registry.write_text(json.dumps(dict(state, idle_since=-1000)))
+            status = json.loads(run("status", assigned, "--json").stdout)
+            assert status["idle_mode"] == "suspend" and status["idle_seconds"] == 60
+            assert 0 < status["idle_remaining_seconds"] <= 60, status
+
+            # Keep the policy visible when the watcher cannot act on the timer.
+            enrollment = registry.with_name("enrollment.json")
+            valid = enrollment.read_bytes()
+            enrollment.write_text(json.dumps(dict(json.loads(valid), verified_at=None)))
+            status = json.loads(run("status", assigned, "--json").stdout)
+            assert status["enrollment"]["state"] == "stale" and status["idle_seconds"] == 60
+            assert status["idle_remaining_seconds"] is None
+            assert "Time left      —" in run("status", assigned).stdout
+            enrollment.write_bytes(valid)
+            active_watcher = root / "tmp/active-vm-lifecycle.service"
+            active_watcher.unlink()
+            status = json.loads(run("status", assigned, "--json").stdout)
+            assert status["host_enrolled"] and status["idle_remaining_seconds"] is None
+            active_watcher.touch()
+            assert json.loads(registry.read_text()) == state
+            # The deadline forces a final check even though probe_at is recent.
+            registry.write_text(json.dumps(dict(state, idle_since=time.monotonic() - 61)))
             unknown_probe = root / "tmp/unknown-probe"
             unknown_probe.touch()
-            result = run("host", "vm-lifecycle", "tick", assigned)
+            result = run(*tick)
             assert result.returncode == 0, result
             state = json.loads(registry.read_text())
             assert state["idle_since"] is None and state["phase"] == "running", state
+            assert json.loads(run("status", assigned, "--json").stdout)["idle_remaining_seconds"] is None
             result = run("host", "vm-lifecycle", "status", assigned)
             assert result.returncode == 1 and json.loads(result.stdout)["health"]["reason"] == "unknown-probe", result
             result = run("host", "vm-lifecycle", "health")
@@ -986,6 +1027,9 @@ esac""",
             result = run("host", "vm-lifecycle", "policy", "check", assigned)
             assert (result.returncode, result.stdout, result.stderr) == (0, "policy matches\n", ""), result
             unknown_probe.unlink()
+            assert run("idle", "set", "--after", "3m", assigned).stdout == f"{assigned}: suspend after 180s idle\n"
+            assert run("idle", "get", assigned).stdout == f"{assigned}: suspend after 3m idle\n"
+            assert "suspend after 3m idle" in run("status", assigned).stdout
 
             rpc_shell = """
 /bin/busybox mkdir -p "/proc/$$"
@@ -1076,7 +1120,6 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 "inputs": {f"/{path.relative_to(root)}": stamp(path) for path in paths},
                 "state": stamp(state_file), "memory": stamp(memory),
             }
-            tick = ("host", "vm-lifecycle", "tick", assigned)
             prune = ("policy", "prune-snapshots", assigned)
             older = registry.parent / ("snapshot-" + "2" * 32)
             older.mkdir(mode=0o700)
@@ -1159,6 +1202,9 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             manual["vms"][assigned].pop("idle_mode")
             try:
                 config.write_text(json.dumps(manual))
+                assert run("idle", "get", assigned).stdout == f"{assigned}: disabled\n"
+                status = json.loads(run("status", assigned, "--json").stdout)
+                assert status["idle_seconds"] is None and status["idle_remaining_seconds"] is None
                 assert run(*tick).returncode == 0
                 assert generation.is_dir() and registry.read_bytes() == before_preview
             finally:
@@ -1261,6 +1307,7 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert run("start", assigned).returncode == 0
             assigned_config_data["vms"][assigned]["idle_mode"] = "poweroff"
             config.write_text(json.dumps(assigned_config_data))
+            assert "poweroff after" in run("idle", "get", assigned).stdout
             assigned_owner_keys = put(assigned_vm, ".lifecycle/ssh-admin.keys", owner_key.read_bytes(), 0o600)
             busy_guard = root / "tmp/guard-busy"
             expired_idle()

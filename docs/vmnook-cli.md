@@ -100,7 +100,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`host vmnook-console`](#services-and-reports)
 - [`host vmnook-template`](#provisioning-and-templates)
 - [`host wipe-old-vms`](#storage-and-network)
-- [`idle set`](#start-stop-and-suspend)
+- [`idle get` and `idle set`](#start-stop-and-suspend)
 - [`internet grant`](#internet-access)
 - [`internet revoke`](#internet-access)
 - [`internet status`](#internet-access)
@@ -134,7 +134,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 | --- | --- |
 | `help` | Lists command groups. Use `COMMAND [SUBCOMMAND] --help` for arguments and options. |
 | `list [--json]` | Lists VMs with class, enrollment, power and slot. |
-| `status NAME [--json]` | Shows one VM's disk, lifecycle, request and snapshot state, network, Gateway URL, model and last probe. |
+| `status NAME [--json]` | Shows one VM's disk, lifecycle, request and snapshot state, network, Gateway URL, model, last probe, idle policy and remaining idle time. |
 | `health [--json]` | Reads the last recorded guest probes and their age without waking VMs. |
 | `health --nfs [--json]` | Checks the host data mount, NFS service, port and export policy. Unexpected clients, parent exports, or incorrect storage identity or options fail the check. |
 | `versions NAME [--json] [--preflight [--verify-backup]] [--record]` | Reads versions on an offline VM. `--preflight` checks lifecycle state and the latest committed local backup with a valid manifest. `--verify-backup` also reads and hashes the backup chunks. `--record` saves the observed versions to the VM's lifecycle directory. |
@@ -230,8 +230,13 @@ After revocation, the guest keeps its resolver configuration and CA so a later g
 | `suspend NAME` | Saves an idle running VM's state and frees runtime capacity. The VM keeps its network slot. |
 | `cold-boot NAME` | Boots from disk. For a suspended VM, moves the active snapshot to obsolete storage and discards its use for resume. |
 | `force-suspend --below-priority N` | Suspends the lowest-priority eligible running VM with priority strictly below `N`. Skips queued work and can interrupt active work. |
+| `idle get NAME` | Shows the configured action and idle timeout, or `disabled`. Works while the VM is asleep. |
 | `idle set NAME --after DURATION` | Sets automatic suspend after confirmed idleness. Use seconds (`180` or `180s`), minutes (`3m`) or hours (`1h`). Requires the lifecycle watcher. |
 | `acknowledge NAME` | Clears an uncertain request after interactive confirmation. The operator checks the Harness session first and resends manually if the turn is missing. |
+
+New VMs default to a 15-second probe interval and a one-minute idle timeout. The countdown starts when the watcher first confirms idleness. At zero the watcher checks again before suspending or powering off the VM.
+
+`status` shows a dash for `Time left` when no countdown is available, including when enrollment is incomplete or stale, or the watcher service is inactive. The JSON fields are `idle_mode`, `idle_seconds` and `idle_remaining_seconds`. Unavailable values are `null`.
 
 Stop and suspend require an idle guest. Queued work, an active tracked shell or an unresolved request can block them. Use `status` to inspect the state. If a request reads `uncertain`, see [interrupted turns](runbook.md#interrupted-turns-and-connection-breaks).
 
@@ -241,7 +246,7 @@ Capacity changes apply immediately to start requests, including starts from the 
 sudo vmnook capacity
 sudo vmnook capacity 5
 sudo vmnook start demo
-sudo vmnook idle set demo --after 15m
+sudo vmnook idle set demo --after 1m
 sudo vmnook suspend demo
 sudo vmnook start demo     # Resume.
 sudo vmnook stop demo      # Run when idle.

@@ -398,12 +398,15 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             false,
         ),
         Some(("idle", args)) => {
-            let (_, args) = args.subcommand().expect("idle set");
-            crate::lifecycle::idle(
-                &host,
-                args.get_one::<String>("name").unwrap(),
-                args.get_one::<String>("after").unwrap(),
-            )
+            let (action, args) = args.subcommand().expect("idle action");
+            let name = args.get_one::<String>("name").unwrap();
+            match action {
+                "get" => inspect::idle(&host, name),
+                "set" => {
+                    crate::lifecycle::idle(&host, name, args.get_one::<String>("after").unwrap())
+                }
+                _ => unreachable!("idle action"),
+            }
         }
         Some(("console", args)) => console::public(args.get_one::<String>("name").unwrap()),
         Some(("guest-password", args)) => {

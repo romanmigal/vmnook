@@ -1,5 +1,14 @@
 # VMNook release notes
 
+## v0.2.8 · 2026-12-15
+
+- Run `sudo vmnook idle get NAME` to see the configured idle action and timeout, even while the VM sleeps.
+- `vmnook status NAME` shows the idle policy and time left. The countdown is hidden when enrollment is incomplete or stale, the watcher is inactive or the guest has no confirmed idle timer. JSON output includes `idle_mode`, `idle_seconds` and `idle_remaining_seconds`.
+- New enrollments use a 15-second probe interval and suspend after one minute of confirmed idleness. The watcher checks again before suspending. Existing VMs keep their timeout and probe interval.
+- Rerun the release installer to upgrade the host. Sign in again after the Gateway restarts. Existing VM disks stay unchanged. Guests with helpers older than v0.2.6 need a helper update to sleep with a web terminal at the Bash prompt.
+
+[Installation and upgrade guide](https://github.com/romanmigal/vmnook/blob/v0.2.8/docs/quick-setup-guide.md)
+
 ## v0.2.7 · 2026-12-15
 
 - Pending VM starts take priority over automatic backups. Manual backups still run to completion. The Gateway waits briefly for a resume on page refresh.

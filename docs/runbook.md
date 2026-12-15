@@ -191,13 +191,15 @@ Before rolling back to a controller that only supports one or two running VMs, r
 >
 > A VM stays running too long or suspends too soon after work finishes.
 
-New enrollments default to sleep after 15 minutes of confirmed idleness. The watcher checks the guest and the request queue. An inconclusive probe keeps the VM running. Set the idle timeout:
+New enrollments default to a 15-second probe interval and one minute of confirmed idle time. The watcher starts the countdown at the first idle probe and checks the guest and request queue again before sleep. An inconclusive probe keeps the VM running. Existing VMs keep their timeout and probe interval, including on re-enrollment.
+
+Check the configured timeout with `sudo vmnook idle get demo` and the remaining time with `sudo vmnook status demo`. To set a one-minute timeout on an existing VM while keeping its probe interval, run
 
 ```bash
-sudo vmnook idle set demo --after 15m
+sudo vmnook idle set demo --after 1m
 ```
 
-To verify automatic suspend, leave the running VM idle for the configured interval (15 minutes in this example). Then run `sudo vmnook status demo` and check that its state is `suspended`.
+To verify automatic suspend, leave the running VM idle for the configured interval after the first idle probe. Allow time for the final check, then run `sudo vmnook status demo` and check that its state is `suspended`.
 
 ### Force a VM to suspend
 
