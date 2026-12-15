@@ -1,4 +1,4 @@
-use super::{Power, Vm};
+use super::{Power, Vm, retention::RetentionCheck};
 use crate::{
     cli::{Failure, Result},
     enrollment,
@@ -112,7 +112,7 @@ pub(super) fn submit(
         Ok(())
     };
     let run = (|| -> std::result::Result<Vec<u8>, SubmissionError> {
-        let _gate = platform::lifecycle_lock(&vm.state)?;
+        let _gate = platform::wake_lock(&vm.state)?;
         dequeue()?;
         authorize(&vm, true)?;
         let package = crate::install::release::vm_start_lock(host)?;
@@ -266,7 +266,7 @@ fn acquire(vm: &Vm<'_>, lock: &str) -> Result<Option<std::fs::File>> {
     }
 }
 
-fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
+fn tick_vm(vm: &Vm<'_>, retention: &mut RetentionCheck) -> Result<bool> {
     super::make_private(&vm.state)?;
     let Some(_probe) = acquire(vm, "probe.lock")? else {
         return Ok(false);
@@ -274,8 +274,19 @@ fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
     let Some(gate) = acquire(vm, "admission.lock")? else {
         return Ok(false);
     };
+    // Reconciliation can turn a paused, saved process into a full stop.
+    // Give an already queued start the chance to resume it in place.
+    if platform::wake_pending(&vm.state)? {
+        return Ok(true);
+    }
     let state = vm.reconcile()?;
-    if state["phase"] != "running" || vm.options["idle_mode"].is_null() {
+    if vm.options["idle_mode"].is_null() {
+        return Ok(true);
+    }
+    if state["phase"] != "running" {
+        // A previous controller may have exited after saving or during pruning.
+        // Also pick up older generations on hosts upgraded while VMs slept.
+        vm.prune_if_due(&state, retention);
         return Ok(true);
     }
     let generation = {
@@ -309,6 +320,9 @@ fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
         vm.record(json!({"idle_since":null}))?;
         return Ok(false);
     };
+    if platform::wake_pending(&vm.state)? {
+        return Ok(true);
+    }
     let state = vm.reconcile()?;
     if state["phase"] != "running" || &state["process"] != process {
         return Ok(true);
@@ -350,7 +364,7 @@ fn tick_vm(vm: &Vm<'_>) -> Result<bool> {
 
 pub fn tick(host: &Host, name: &str) -> Result<u8> {
     let vm = Vm::open(host, name)?;
-    if tick_vm(&vm)? {
+    if tick_vm(&vm, &mut RetentionCheck::default())? {
         Ok(0)
     } else {
         Err(Failure::failed(format!(
@@ -391,11 +405,13 @@ fn watch_loop(
     stopping: std::sync::mpsc::Receiver<()>,
 ) -> Result<u8> {
     platform::service_ready()?;
+    let mut retention = std::collections::HashMap::<String, RetentionCheck>::new();
     loop {
         match inspect::config(host) {
             Ok(next) => *config = next,
             Err(error) => eprintln!("Lifecycle config reload failed: {}", error.message),
         }
+        retention.retain(|name, _| config.contains_key(name));
         for (name, options) in &*config {
             if stopping.try_recv().is_ok() {
                 return Ok(0);
@@ -405,7 +421,7 @@ fn watch_loop(
             }
             let result = Vm::with_options(host, name, options.clone()).and_then(|vm| {
                 if enrollment::status(host, &vm.state, name, Some(options))["state"] == "complete" {
-                    tick_vm(&vm)?;
+                    tick_vm(&vm, retention.entry(name.clone()).or_default())?;
                 }
                 Ok(())
             });

@@ -1,6 +1,7 @@
 """Exercise the Linux release with real staged disk files and a password PTY."""
 import base64
 import errno
+import fcntl
 import gzip
 import hashlib
 import http.server
@@ -20,7 +21,7 @@ import termios
 import threading
 import time
 
-from gateway_protocol import check_gateway, contend_with_exclusive_lock
+from gateway_protocol import check_gateway, contend_with_exclusive_lock, during_automatic_backup
 
 release = Path(sys.argv[1]).resolve()
 
@@ -158,6 +159,11 @@ if [ "$1" = daemon-reload ]; then
     printf '%s\\n' "$1" >> /tmp/factory-actions
 elif [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
     for unit do :; done
+    block="/tmp/block-backup-$unit"
+    if test -f "$block"; then
+        : > "$block"
+        while test -f "$block"; do /bin/busybox sleep 0.01; done
+    fi
     fragment="/etc/systemd/system/$unit"
     if [ -f "$fragment" ]; then
         printf 'LoadState=loaded\nFragmentPath=%s\n' "$fragment"
@@ -172,6 +178,7 @@ elif [ "$1" = show ] && [ "$2" = --property=ActiveState ]; then
         printf 'ActiveState=inactive\\n'
     fi
 elif [ "$1" = show ] && [ "$2" = --property=MainPID,ActiveState ]; then
+    if test -f /tmp/count-shows; then echo "$3" >> /tmp/count-shows; fi
     /bin/busybox mkdir -p "/proc/$PPID"
     printf '1 (controller) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42\\n' > "/proc/$PPID/stat"
     if [ -f "/tmp/active-$3" ]; then
@@ -944,8 +951,12 @@ esac""",
                     reservations.write_bytes(original_reservations)
                 result = run("capacity", "1")
                 assert result.returncode == 0 and result.stdout == "Maximum running VMs: 1\n", result
-                result = run("start", limited)
-                assert result.returncode == 3 and f"VM limit reached (1); slots held by: {assigned}" in result.stderr, result
+                # A failed start must let the interrupted hook finish without another stop.
+                with during_automatic_backup(root, public, limited, starts=False) as resume_backup:
+                    with subprocess.Popen([*public, "start", limited], stderr=subprocess.PIPE, text=True) as start:
+                        resume_backup()
+                        _, error = start.communicate(timeout=10)
+                        assert start.returncode == 3 and f"VM limit reached (1); slots held by: {assigned}" in error, error
                 # If the runtime table was lost, a still-live Firecracker keeps its slot until exit.
                 active_registry = registry.read_bytes()
                 try:
@@ -1065,15 +1076,47 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 "inputs": {f"/{path.relative_to(root)}": stamp(path) for path in paths},
                 "state": stamp(state_file), "memory": stamp(memory),
             }
+            tick = ("host", "vm-lifecycle", "tick", assigned)
+            prune = ("policy", "prune-snapshots", assigned)
+            older = registry.parent / ("snapshot-" + "2" * 32)
+            older.mkdir(mode=0o700)
+            with put(older, "memory", b"", 0o600).open("wb") as file:
+                file.truncate(1024 << 20)
+            put(older, "state", b"earlier", 0o600)
+            previous = dict(manifest, memory=stamp(older / "memory"), state=stamp(older / "state"))
+            put(older, "manifest.json", json.dumps(previous).encode(), 0o600)
+            sleeping = dict(state, phase="suspended", process=None, snapshot=generation.name,
+                            generations=[older.name, generation.name])
+            # A syntactically valid active manifest can still be obsolete.
+            # Neither a manual prune nor the first tick after a crash may
+            # dispose of the one generation that still passes restore checks.
+            stale = dict(manifest, policy_digest="f" * 64)
+            put(generation, "manifest.json", json.dumps(stale).encode(), 0o600)
+            registry.write_text(json.dumps(sleeping))
+            status = run("policy", "status", assigned)
+            assert status.returncode == 0 and older.name + " inactive ok" in status.stdout, status
+            assert generation.name + " active obsolete" in status.stdout, status
+            for args in [(*prune, "--dry-run"), prune]:
+                result = run(*args)
+                assert result.returncode == 0 and "0 eligible for pruning" in result.stdout, result
+                assert older.is_dir() and json.loads(registry.read_text()) == sleeping
+            registry.write_text(json.dumps(dict(sleeping, phase="restoring")))
+            for _ in range(2):
+                result = run(*tick)
+                assert result.returncode != 0 and "backing files changed" in result.stderr, result
+                assert older.is_dir() and json.loads(registry.read_text()) == sleeping
             put(generation, "manifest.json", json.dumps(manifest).encode(), 0o600)
-            registry.write_text(json.dumps(dict(state, phase="suspended", process=None,
-                                                snapshot=generation.name, generations=[generation.name])))
             power[0] = "Not started"
             result = run("start", assigned)
             assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
             assert [(verb, path) for verb, path, _ in ops] == [("PUT", "/snapshot/load"), ("PATCH", "/vm")], ops
             assert ops[0][2]["resume_vm"] is False and ops[1][2]["state"] == "Resumed", ops
             assert json.loads(registry.read_text())["snapshot"] is None
+            # Start must leave cleanup to a future stop. A pre-retention
+            # memory file can still back the live VM.
+            assert older.is_dir() and generation.is_dir()
+            assert run(*tick).returncode == 0
+            assert older.is_dir() and generation.is_dir()
 
             fc_config = assigned_vm / "firecracker.json"
             original = fc_config.read_bytes()
@@ -1096,6 +1139,48 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             retained = registry.parent / suspended["snapshot"]
             assert (retained / "manifest.json").is_file()
             assert suspended["retention"] == [retained.name], suspended
+            assert not older.exists() and not generation.exists()
+            assert suspended["generations"] == [retained.name], suspended
+
+            # Upgrade a sleeping VM. Only the active snapshot is in retention.
+            # The older disk and policy have changed since that snapshot was saved.
+            generation.mkdir(mode=0o700)
+            with put(generation, "memory", b"", 0o600).open("wb") as file:
+                file.truncate(1024 << 20)
+            put(generation, "state", b"legacy", 0o600)
+            manifest.update(memory=stamp(memory), state=stamp(state_file), policy_digest="f" * 64)
+            manifest["inputs"][f"/{paths[-1].relative_to(root)}"][1] += 1
+            put(generation, "manifest.json", json.dumps(manifest).encode(), 0o600)
+            upgraded = dict(suspended, generations=[generation.name, retained.name])
+            registry.write_text(json.dumps(upgraded))
+            before_preview = registry.read_bytes()
+            original_config = config.read_bytes()
+            manual = json.loads(original_config)
+            manual["vms"][assigned].pop("idle_mode")
+            try:
+                config.write_text(json.dumps(manual))
+                assert run(*tick).returncode == 0
+                assert generation.is_dir() and registry.read_bytes() == before_preview
+            finally:
+                config.write_bytes(original_config)
+            # A bad historical manifest should not trigger a second systemd
+            # query on every lifecycle check.
+            shows = root / "tmp/count-shows"
+            (generation / "manifest.json").write_text("{")
+            for _ in range(2):
+                shows.write_text("")
+                assert run(*tick).returncode == 0
+                assert shows.read_text().splitlines() == [f"firecracker-{assigned}.service"]
+                assert generation.is_dir() and registry.read_bytes() == before_preview
+            shows.unlink()
+            (generation / "manifest.json").write_text(json.dumps(manifest))
+            preview = run("policy", "prune-snapshots", assigned, "--dry-run")
+            assert preview.returncode == 0 and "verified legacy" in preview.stdout, preview
+            assert generation.is_dir() and registry.read_bytes() == before_preview
+            previous_ops = len(ops)
+            assert run("host", "vm-lifecycle", "tick", assigned).returncode == 0
+            assert not generation.exists() and retained.is_dir() and len(ops) == previous_ops
+            assert json.loads(registry.read_text()) == suspended
             # Refusing a cold boot at the limit must leave the resume path intact.
             before_refusal = reservations.read_bytes()
             other = put(root, "proc/9/stat", b"9 (other) S " + b"0 " * 18 + b"100\n")
@@ -1119,7 +1204,7 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: suspended (forced below priority 100)\n"), result
             state = json.loads(registry.read_text())
             assert state["phase"] == "suspended"
-            assert not retained.exists() and generation.is_dir()
+            assert not retained.exists() and not generation.exists()
             assert state["retention"] == [state["snapshot"]] and state["pruning"] == [], state
             refused = run("stop", assigned, "--abandon-snapshot", input="y\n")
             assert refused.returncode == 3 and "Snapshot retirement cancelled" in refused.stderr, refused
@@ -1135,7 +1220,18 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             power[0] = "Running"
             result = run("cold-boot", assigned)
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: cold boot running\n"), result
-            assert run("suspend", assigned).returncode == 0
+            # The watcher must yield before reconciling a paused process.
+            with (registry.parent / "wake.lock").open("a") as waiter:
+                fcntl.flock(waiter, fcntl.LOCK_SH)
+                result = run("suspend", assigned, env=dict(os.environ, VMNOOK_TRIAL="resume14-fixture",
+                                                          VMNOOK_TEST_HOLD="resume14"))
+                assert result.returncode == 0, result
+                saved = registry.read_bytes()
+                assert json.loads(saved)["phase"] == "saved" and power[0] == "Paused"
+                assert run(*tick).returncode == 0
+                assert registry.read_bytes() == saved and unit_active.exists() and power[0] == "Paused"
+            assert run(*tick).returncode == 0
+            assert json.loads(registry.read_text())["phase"] == "suspended" and not unit_active.exists()
             snapshot = json.loads(registry.read_text())["snapshot"]
             power[0] = "Running"
             result = run("cold-boot", assigned)
@@ -1146,7 +1242,6 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: stopped\n"), result
             assert json.loads(registry.read_text())["phase"] == "stopped"
 
-            tick = ("host", "vm-lifecycle", "tick", assigned)
             trace = root / "tmp/stop-order"
             block_flush = root / "tmp/block-flush"
             fail_flush = root / "tmp/fail-flush"

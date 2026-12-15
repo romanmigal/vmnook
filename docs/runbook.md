@@ -117,6 +117,8 @@ If a Gateway instance uses an `ExecStart` override to run a staged binary, recon
 
 Let active model requests and Gateway work finish before upgrading from an older release. Updated services give existing HTTP requests up to 60 seconds to drain. Gateway WebSocket clients may have to reconnect. If a replacement service fails to start, check its systemd journal, fix the error, and rerun the same installer. The installer remembers the service it needs to bring back up. Existing Firecracker guests continue running when the Firecracker executable stays the same.
 
+The Gateway allows 10 seconds to read HTTP/1 request headers during normal operation and shutdown. This limit does not cover the request body or guest processing. If shutdown takes at least one second, the Gateway logs elapsed milliseconds and connection counts at the signal and at exit. These counts include connections that have not yet sent a complete request.
+
 > **When to use**
 >
 > You administer an existing VMNook host and need to upgrade the controller manually, with a rollback path.
@@ -158,7 +160,15 @@ sudo vmnook stop demo
 
 If normal stop is unavailable and the VM must be shut down, inspect its unit first. As a last resort, `sudo systemctl stop firecracker-demo.service` stops the process outside the guest's idle and flush checks. Unsaved work may be lost. Inspect lifecycle state afterward and use [recovery](#recover-an-interrupted-suspend) if the transition was interrupted.
 
-Preview disk usage and snapshot retention with `sudo vmnook policy prune-snapshots demo --dry-run`. The report lists allocated bytes per generation and why it is eligible for pruning or retained. Normal stops and suspends apply the same policy for new completed generations. The preview reads live state without taking the lifecycle lock. Repeat it after an in-progress transition finishes. Manage Firecracker through VMNook so its lifecycle and systemd state reflect which process may be using the files.
+Preview disk usage and snapshot retention with `sudo vmnook policy prune-snapshots demo --dry-run`. The report lists allocated bytes per generation and explains each decision. The preview reads live state without taking the lifecycle lock. Repeat it after an in-progress transition finishes.
+
+VMNook waits for Firecracker to stop before pruning completed, inactive generations registered to the VM. For a suspended VM the active snapshot must pass the same checks as a restore, including current policy, backing files and configured memory size. If any check fails, VMNook preserves the older generations too.
+
+Older generations saved before completion tracking qualify only if their manifest uses the supported format. It must identify this host, record five-field file stamps for the absolute paths of this VM's `firecracker.json` and `rootfs.ext4`, contain a valid policy digest and match the saved memory and state files. The VM's disk and policy may have changed since that earlier save. Unregistered directories and unverifiable saves stay on disk.
+
+Normal stops and suspends apply this policy. The lifecycle watcher also retries cleanup for stopped or suspended VMs under idle management. After a scan finds no candidates, the watcher waits up to two minutes to check unchanged records again. Registry changes and interrupted cleanup bypass this delay. A start or resume skips cleanup. A waiting start takes priority before the watcher stops a paused VM and between generations.
+
+Before removing files, VMNook records the directory and file identities in the pruning queue. On retry it checks all remaining files against that record. If the directory or a file changed, or an older queue recorded only the name, VMNook leaves the files in place. Review the reason in the preview before investigating the affected directory. Manage Firecracker through VMNook so lifecycle and systemd state reflect which process may be using the files.
 
 Archived recovery generations in `obsolete/` require separate operator approval for disposal. The proposed policy keeps the newest recovery generation for each VM. After a successful cold boot and backup checksum verification, review generations older than 30 days by path and allocated size. Approve manual disposal only while the VM is stopped, the unit is inactive and no interrupted recovery references the generation.
 
@@ -513,7 +523,11 @@ sudo vmnook policy init demo
 >
 > You need a fresh VM disk backup before maintenance, or you want to copy it off the host and verify its freshness.
 
-New VM units queue a background disk backup after stop or suspend. The hook is throttled and a quick restart can cancel the generation. Request an explicit backup when you need a fresh copy. Keep the guest disk, host credentials and shared storage in separate backup plans. For recovery on another host, save the protected `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle/` and `/etc/harness-gateway/` state, plus any proxy configuration, certificates and Firecracker and guest kernel files.
+New VM units queue a background disk backup after stop or suspend. During the disk copy, the hook checks for a pending start or resume between 16 MiB blocks. If a Gateway, CLI or RPC request is waiting, the hook releases the VM, discards the partial copy and waits for the start to finish. Existing generations stay intact.
+
+If the VM starts, the hook logs `wake requested, backup deferred`. The next stop or suspend checks again. Repeated quick restarts can leave a VM without a recent backup. If the start fails or is cancelled and the VM remains stopped or suspended, the same hook rechecks VM identity, power state and backup age. It restarts a due copy from the beginning. An unsafe or unconfirmed power state still blocks the backup.
+
+Use `vmnook backup create` when you need a fresh copy. A start waits for a manual backup to finish. Keep the guest disk, host credentials and shared storage in separate backup plans. For recovery on another host, save the protected `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle/` and `/etc/harness-gateway/` state, plus any proxy configuration, certificates and Firecracker and guest kernel files.
 
 **Stop the VM.** Wait for the guest to be idle so it can flush the disk and shares before shutdown.
 

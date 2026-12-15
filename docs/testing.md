@@ -2,6 +2,14 @@
 
 Use a dedicated VM or an approved scratch copy. Choose free slots and ports. Keep test disks, kernels and backup stores separate from live artifacts. Record the date, versions, commands and observed results. Keep credentials and member data out of test evidence.
 
+## Short resume trial
+
+Run `node tests/resume_client.cjs` to exercise the embedded client with simulated delays of 850 ms, 12.05 s and 145 s. Check that the session list is requested once and the first snapshot releases the client.
+
+Use only the dedicated `latency` VM. Set `VMNOOK_TRIAL=resume14` on its Gateway, sign in and open the interface once to populate the in-memory cache. The trial requires a complete set of matching file hashes. A Gateway restart clears this cache and the login.
+
+For one manual test, run `sudo env VMNOOK_TRIAL=resume14 VMNOOK_TEST_HOLD=resume14 vmnook suspend latency` and reopen the page while the VM is paused. The controller saves a disk snapshot first and holds the paused process, memory and slot for up to 200 seconds. If no wake arrives, normal suspension completes. Keep the hold flag out of service units. Finish the series with an ordinary suspend to prune retained snapshots. Check the VM state and free space. Measure time to usable input in the browser separately from server readiness.
+
 ## Release installation acceptance
 
 Run on a clean Raspberry Pi ARM64 host, an ARM64 KVM VPS and an x86_64 KVM VPS. Use a disposable host, a free slot and test data. Exercise the directory choice on one host and the UUID choice on a host with a spare ext4 volume. Record the OS version, host kernel, architecture, release tag and Firecracker version. Record the result for each host in the release notes.
@@ -141,6 +149,9 @@ Before stopping the VM, exercise these cases through the Gateway.
 | Case | Expected result |
 | --- | --- |
 | Idle guest | It suspends and frees runtime capacity. Revisiting the workspace restores the session. |
+| Upgrade with a suspended test VM under idle management | The next lifecycle check prunes verified inactive generations without waking the VM. The active snapshot and recovery archives survive. Resume still works. |
+| Interrupted restore with an obsolete active snapshot | The preview shows zero eligible bytes. Both manual and automatic cleanup preserve the older generations. |
+| Start queued while a saved VM is paused | The watcher leaves the paused process available for resume. Cleanup waits for a later stop or lifecycle check. |
 | Work during the final idle probe | The turn proceeds once and the timer resets. |
 | Turn after stop commitment | The Gateway waits for wake and delivers the turn once. |
 | Active turn or detached Harness job | Probe reports busy and keeps the VM running. |

@@ -19,6 +19,12 @@ use super::{generation_id, generation_time, generations, label, restore};
 const CHUNK_SIZE: usize = 16 * 1024 * 1024;
 const RETENTION: usize = 7;
 
+enum Snapshot {
+    Created(PathBuf),
+    Recent,
+    Deferred,
+}
+
 pub fn command() -> Command {
     Command::new("vm-disk-backup")
         .subcommand_required(true)
@@ -134,7 +140,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     );
     if stop_post {
         match &result {
-            Ok(Some(path)) => crate::audit::emit_as(
+            Ok(Snapshot::Created(path)) => crate::audit::emit_as(
                 "backup.generation_changed",
                 vm,
                 "system",
@@ -150,12 +156,15 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
                 Some("snapshot_failed"),
                 json!({"mode":"stop-post"}),
             ),
-            Ok(None) => (),
+            Ok(Snapshot::Recent | Snapshot::Deferred) => (),
         }
     }
     match result {
-        Ok(Some(path)) => println!("{}", path.display()),
-        Ok(None) => println!("skip: {vm} newest generation is younger than {interval}h"),
+        Ok(Snapshot::Created(path)) => println!("{}", path.display()),
+        Ok(Snapshot::Recent) => {
+            println!("skip: {vm} newest generation is younger than {interval}h")
+        }
+        Ok(Snapshot::Deferred) => println!("skip: {vm} wake requested, backup deferred"),
         Err(error) => return Err(Failure::failed(format!("error: {}", error.message))),
     }
     Ok(0)
@@ -168,18 +177,21 @@ pub fn public(host: &Host, vm: &str, name: Option<&str>, pin: bool) -> Result<u8
         )));
     }
     let store = host.vms.parent().expect("VM storage mount").join("backups");
-    let result = snapshot(host, vm, &store, None, name, pin);
+    let result = snapshot(host, vm, &store, None, name, pin).map(|outcome| match outcome {
+        Snapshot::Created(path) => path,
+        _ => unreachable!("manual backup always commits"),
+    });
     let mut detail = json!({"action":"create", "store":"local", "pin":pin});
     let (outcome, reason) = match &result {
         Ok(path) => {
-            detail["generation"] = json!(path.as_ref().and_then(|path| path.file_name()));
+            detail["generation"] = json!(path.file_name());
             ("ok", None)
         }
         Err(error) if error.is_refused() => ("refused", Some("precondition")),
         Err(_) => ("failed", Some("operation_failed")),
     };
     crate::audit::emit("backup.generation_changed", vm, outcome, reason, detail);
-    let final_path = result?.expect("manual backup always commits");
+    let final_path = result?;
     println!(
         "{vm}: backup {} created",
         final_path.file_name().unwrap().to_string_lossy()
@@ -200,7 +212,7 @@ fn snapshot(
     interval: Option<i64>,
     name: Option<&str>,
     pin: bool,
-) -> Result<Option<PathBuf>> {
+) -> Result<Snapshot> {
     if let Some(name) = name
         && !label(name)
     {
@@ -228,17 +240,50 @@ fn snapshot(
     let store = store.canonicalize()?;
     let root = store.join(vm);
     private_directory(&root)?;
+    loop {
+        let outcome = snapshot_attempt(host, vm, &store, interval, name, pin, &vm_info)?;
+        if !matches!(outcome, Snapshot::Deferred) {
+            return Ok(outcome);
+        }
+
+        // Release both locks and discard staging before waiting for the start.
+        let _gate = platform::after_wake_lock(&vm_root.join(".lifecycle"))?;
+        if host.unit_state(vm)? == "active" {
+            return Ok(Snapshot::Deferred);
+        }
+        // Failed or cancelled start. Recheck identity, power and freshness
+        // under the normal locks and capture a new image from byte zero.
+    }
+}
+
+fn snapshot_attempt(
+    host: &Host,
+    vm: &str,
+    store: &Path,
+    interval: Option<i64>,
+    name: Option<&str>,
+    pin: bool,
+    vm_info: &fs::Metadata,
+) -> Result<Snapshot> {
+    let vm_root = host.vms.join(vm);
+    let root = store.join(vm);
     // A NAS copy can hold the store lock for hours. Don't block VM admission
     // while waiting for it, and reject a VM replaced under the same name.
     let _lock = platform::lock_file(&root.join(".lock"), libc::LOCK_EX, true)?;
-    let _admission = platform::lifecycle_lock(&vm_root.join(".lifecycle"))?;
+    let state = vm_root.join(".lifecycle");
+    let admission = platform::lifecycle_lock(&state)?;
     let current = fs::symlink_metadata(&vm_root)?;
     if (current.dev(), current.ino()) != (vm_info.dev(), vm_info.ino()) {
         return Err(Failure::refused(format!(
             "{vm}: VM changed while waiting for backup"
         )));
     }
-    crate::model::proxy_change::require_no_transaction(&vm_root.join(".lifecycle"))?;
+    let yield_to_wake =
+        || -> Result<bool> { Ok(interval.is_some() && platform::wake_pending(&state)?) };
+    if yield_to_wake()? {
+        return Ok(Snapshot::Deferred);
+    }
+    crate::model::proxy_change::require_no_transaction(&state)?;
     stopped(host, vm, interval.is_some())?;
     let mut prior = Vec::new();
     for entry in root.read_dir()? {
@@ -264,9 +309,9 @@ fn snapshot(
     if let Some(interval) = interval.filter(|interval| *interval > 0)
         && let Some(id) = previous.and_then(|path| path.file_name()?.to_str())
         && generation_time(id).is_some_and(|time| (start - time).whole_hours() < interval)
-        && super::check_generation(&store, vm, id).is_ok()
+        && super::check_generation(store, vm, id).is_ok()
     {
-        return Ok(None);
+        return Ok(Snapshot::Recent);
     }
 
     let staged = tempfile::Builder::new()
@@ -286,7 +331,17 @@ fn snapshot(
     let mut digests = Vec::new();
     let mut data = vec![0_u8; CHUNK_SIZE];
     let mut remaining = before.len();
-    while remaining > 0 {
+    loop {
+        // Check before the first block and after every block, including holes.
+        // Keep the store locked for TempDir cleanup, but let the VM start now.
+        if yield_to_wake()? {
+            drop(image);
+            drop(admission);
+            return Ok(Snapshot::Deferred);
+        }
+        if remaining == 0 {
+            break;
+        }
         let size = remaining.min(CHUNK_SIZE as u64) as usize;
         let data = &mut data[..size];
         image.read_exact(data)?;
@@ -342,9 +397,9 @@ fn snapshot(
     // A clock correction can sort the new generation before every old one.
     if previous.is_some_and(|path| path > final_path.as_path()) {
         eprintln!("{vm}: backup timestamps out of order; pruning deferred, check the host clock");
-        return Ok(Some(final_path));
+        return Ok(Snapshot::Created(final_path));
     }
-    let unpinned: Vec<_> = generations(&store, vm)?
+    let unpinned: Vec<_> = generations(store, vm)?
         .into_iter()
         .filter(|row| !row.pin)
         .collect();
@@ -355,7 +410,7 @@ fn snapshot(
     if prune != 0 {
         File::open(root)?.sync_all()?;
     }
-    Ok(Some(final_path))
+    Ok(Snapshot::Created(final_path))
 }
 
 fn private_directory(path: &Path) -> Result<()> {

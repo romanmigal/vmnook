@@ -1,5 +1,21 @@
 # VMNook release notes
 
+## v0.2.7 · 2026-12-15
+
+- Pending VM starts take priority over automatic backups. Manual backups still run to completion. The Gateway waits briefly for a resume on page refresh.
+- The lifecycle watcher reclaims verified inactive snapshots for idle-managed VMs. It preserves active, untracked and unverifiable snapshots and yields to pending starts.
+- The Gateway accepts file attachments in chat. An HTTP connection failure no longer interrupts an established observation stream on the same VM. Incomplete HTTP headers have a bounded read time during shutdown.
+- The opt-in short resume trial supports two overlapping tabs and private revalidation of verified UI files. Opening a terminal no longer evicts the startup files. Automatic sleep still uses disk snapshots.
+- Rerun the release installer to upgrade from v0.2.6 or v0.2.7-rc.1. Existing guest disks and helpers can stay in place. Sign in again after the Gateway restarts.
+
+[Installation and upgrade guide](https://github.com/romanmigal/vmnook/blob/v0.2.7/docs/quick-setup-guide.md)
+
+## v0.2.7-rc.1 · 2026-12-14
+
+- The Gateway waits briefly for resume on the next page refresh. A pending start takes priority over an automatic backup. Manual backups still run to completion.
+- An opt-in trial for the dedicated `latency` VM can serve verified interface files and prepare the first session list and WebSocket connections during a short pause. Guest readiness checks still apply. The Gateway falls back to the normal connection path if preparation fails.
+- Automatic sleep still uses disk snapshots. Existing VM disks and guest helpers can stay in place when upgrading from v0.2.6. Restarting a Gateway requires a new browser sign-in.
+
 ## v0.2.6 · 2026-12-13
 
 - A web terminal waiting at the default Bash prompt now lets the VM sleep. Running commands, background jobs and pending input keep it awake. If the guest cannot verify the prompt, it stays awake and reports an unknown probe result.

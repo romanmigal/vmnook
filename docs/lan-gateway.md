@@ -30,7 +30,7 @@ sudo vmnook access list --vm demo
 
 Open the URL printed by setup. If setup created a self-signed certificate, trust the printed public certificate on the client before signing in. Use the exact origin, including its port. The Gateway uses a distinct session cookie name for each origin and VM. Account changes and revocation are in the [access runbook](runbook.md#grant-reset-or-revoke-browser-access).
 
-An authenticated workspace visit can cold-boot or resume the guest. The Gateway returns HTTP 202 while it becomes ready and HTTP 503 when all runtime slots are occupied. Passive reads and observation streams do not wake an idle VM. The [runbook](runbook.md#interrupted-turns-and-connection-breaks) covers failed or uncertain turn delivery.
+An authenticated workspace visit can cold-boot or resume the guest. The first request that starts a wake gets an HTTP 202 progress page. During resume, each subsequent workspace navigation waits up to four seconds for the guest to become ready before returning another progress page. The Gateway returns HTTP 503 when all runtime slots are occupied. Passive reads and observation streams do not wake an idle VM. The [runbook](runbook.md#interrupted-turns-and-connection-breaks) covers failed or uncertain turn delivery.
 
 ## Restricted profile
 
@@ -83,7 +83,7 @@ The permissions below apply to the bundled Harness **0.2.2-rc.5**. A `read` or `
 
 The Gateway forces `session/follow` into passive mode and rejects WebSocket uplink by default. A turn admitted during the final idle probe cancels the stop. After the controller commits to stopping, a turn waits through the stop and is forwarded once after wake. Configure credentials and defaults through host administration. Before updating Harness, review this profile against the new version and repeat the acceptance checks.
 
-To stage a chat image, the browser sends `POST /api/session/uploadFileBinary` with an `application/octet-stream` body of up to 50 MiB, a `sessionId`, an image `mediaType` (PNG, JPEG, WebP or GIF), and an optional `name` in the query. The running guest validates and normalizes the image and returns a receipt for the subsequent prompt.
+To stage a chat attachment, the browser sends `POST /api/session/uploadFileBinary` with an `application/octet-stream` body of up to 50 MiB, a `sessionId`, and an optional `name` in the query. Without `mediaType` the running guest stores the bytes verbatim as a generic file attachment. With an image `mediaType` (PNG, JPEG, WebP or GIF) the guest validates and normalizes the image instead. Both forms return a receipt for the subsequent prompt.
 
 ## Suspend your VM from Harness
 

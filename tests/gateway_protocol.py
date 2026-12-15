@@ -48,6 +48,52 @@ def contend_with_exclusive_lock(path):
         yield
 
 
+@contextmanager
+def during_automatic_backup(root, public, vm, *, starts=True):
+    # The fixture's systemctl pauses after the initial wake check, with
+    # admission held. Resume the backup only once a starter is waiting.
+    store = root / "tmp/wake-backup" / vm
+    wake = root / "srv/ssd/vms" / vm / ".lifecycle/wake.lock"
+    block = root / "tmp" / f"block-backup-firecracker-{vm}.service"
+    block.touch()
+
+    def resume_backup():
+        with wake.open() as probe:
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+                fcntl.flock(probe, fcntl.LOCK_UN)
+                assert time.monotonic() < deadline, "no waiting startup"
+                time.sleep(0.005)
+        # Keep a second waiter until the caller has checked the start result.
+        # The hook must still be waiting, not finished with a full generation.
+        fcntl.flock(waiter, fcntl.LOCK_SH)
+        block.unlink()
+
+    backup = [*public, "host", "vm-disk-backup", "snapshot", "--stop-post", vm, "/tmp/wake-backup"]
+    with expect_open(block):
+        job = subprocess.Popen(backup, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with job, wake.open() as waiter:
+        try:
+            yield resume_backup
+            assert job.poll() is None
+            assert not any(store.glob("*/manifest.json"))
+        finally:
+            fcntl.flock(waiter, fcntl.LOCK_UN)
+            block.unlink(missing_ok=True)
+        out, err = job.communicate(timeout=40)
+        assert job.returncode == 0, (out, err)
+    generations = [p for p in store.iterdir() if p.is_dir()]
+    if starts:
+        assert "wake requested, backup deferred" in out and not generations, (out, err)
+    else:
+        assert generations == [root / out.strip().lstrip("/")], (out, err)
+        assert (generations[0] / "manifest.json").is_file()
+
+
 def frame(opcode, payload, masked=False):
     assert len(payload) < 65536
     mask = b"mask" if masked else b""
@@ -81,6 +127,7 @@ def accept(key):
 def check_gateway(root, public, vm, password):
     deliveries = []
     home_requests = []
+    reject_home = threading.Event()
     asset_connections = []
     stale_requests = []
     connections = itertools.count()
@@ -102,6 +149,11 @@ def check_gateway(root, public, vm, password):
                   "mediaType": "image/png", "width": 1, "height": 1, "bytes": len(preview)}
     receipt = {"ok": True, "value": {"receiptId": "fixture-image", "image": attachment}}
     upload = "/api/session/uploadFileBinary?sessionId=fixture&mediaType=image%2Fpng&name=Screen+Shot.png"
+    note = b"fixture attachment\n"
+    file_upload = "/api/session/uploadFileBinary?sessionId=fixture&name=notes.txt"
+    file_receipt = {"ok": True, "value": {"receiptId": "fixture-file", "file": {
+        "attachmentId": "sha256:" + hashlib.sha256(note).hexdigest(),
+        "name": "notes.txt", "bytes": len(note)}}}
     office_type = "multipart/form-data; boundary=office-preview"
     # Exercise an Office reply beyond the ordinary RPC time and size limits.
     office_preview = b"".join((
@@ -146,15 +198,19 @@ def check_gateway(root, public, vm, password):
             data = self.rfile.read(int(self.headers["Content-Length"]))
             if self.stale():
                 return
-            if self.path == upload:
+            if self.path in (upload, file_upload):
                 assert self.headers["Content-Type"] == "application/octet-stream"
-                assert data == image
                 deliveries.append((self.path, None))
-                if lose_upload_reply.is_set():
-                    self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n?\r\n")
-                    self.close_connection = True
-                    return
-                self.reply(json.dumps(receipt).encode())
+                if self.path == upload:
+                    assert data == image
+                    if lose_upload_reply.is_set():
+                        self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n?\r\n")
+                        self.close_connection = True
+                        return
+                    self.reply(json.dumps(receipt).encode())
+                else:
+                    assert data == note
+                    self.reply(json.dumps(file_receipt).encode())
                 return
             envelope = json.loads(data)
             deliveries.append((self.path, envelope))
@@ -195,6 +251,11 @@ def check_gateway(root, public, vm, password):
                 return
             if self.path == "/":
                 home_requests.append(self.connection_id)
+                if reject_home.is_set():
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             elif self.path.startswith("/assets/concurrent-"):
                 asset_connections.append(self.connection_id)
                 simultaneous_assets.wait()
@@ -300,11 +361,34 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         time.sleep(0.05)
                 else:
                     raise TimeoutError("Gateway TLS listener did not start")
-                yield
+                yield process
             finally:
                 process.terminate()
                 _, logs = process.communicate(timeout=10)
                 assert password not in logs and b"fixture-unlogged-body" not in logs, logs
+
+    def check_shutdown():
+        def connect():
+            return tls.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=15),
+                                   server_hostname="localhost")
+
+        with server() as process, connect() as partial, connect() as accepted:
+            partial.sendall(b"GET /login HTTP/1.1\r\n")
+            accepted.sendall((
+                f"POST /login HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\n"
+                "Content-Type: application/x-www-form-urlencoded\r\n"
+                "Expect: 100-continue\r\nContent-Length: 1\r\n\r\n"
+            ).encode())
+            # The handler is reading the body before we signal shutdown.
+            with accepted.makefile("rb") as stream:
+                assert stream.readline().startswith(b"HTTP/1.1 100 ")
+                assert stream.readline() == b"\r\n"
+                process.terminate()
+                assert partial.recv(1) == b""
+                assert process.poll() is None
+                accepted.sendall(b"x")
+                assert stream.readline().startswith(b"HTTP/1.1 400 ")
+            assert process.wait(timeout=5) == 0
 
     def sign_in(username="fixture"):
         form = urllib.parse.urlencode({"username":username, "password":password.decode()})
@@ -397,6 +481,7 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
             thread = threading.Thread(target=upstream.serve_forever)
             thread.start()
             try:
+                check_shutdown()
                 with server():
                     assert request()[0] == 303
                     assert request(path="/login", headers={"Host":"wrong.test"})[0] == 421
@@ -574,8 +659,13 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert request("POST", upload, b"", {**binary, "Origin": "https://wrong.test"})[0] == 403
                     assert request("POST", upload, b"", {**binary, "Cookie": ""})[0] == 401
                     assert request("POST", upload, b"", common)[0] == 415
-                    assert request("POST", "/api/session/uploadFileBinary?sessionId=fixture", b"", binary)[0] == 403
-                    assert request("POST", upload + "&mediaType=text%2Fplain", b"", binary)[0] == 403
+                    assert request("POST", "/api/session/uploadFileBinary", b"", binary)[0] == 403
+                    assert request("POST", "/api/session/uploadFileBinary?sessionId=", b"", binary)[0] == 403
+                    assert request("POST", "/api/session/uploadFileBinary?sessionId=fixture&mediaType=text%2Fplain&name=notes.txt", b"", binary)[0] == 403
+                    assert request("POST", upload + "&mediaType=image%2Fpng", b"", binary)[0] == 403
+                    assert request("POST", file_upload + "&name=extra.txt", b"", binary)[0] == 403
+                    assert request("POST", "/api/session/uploadFileBinary?sessionId=fixture&sessionId=fixture", b"", binary)[0] == 403
+                    assert request("POST", "/api/session/uploadFileBinary?sessionId=fixture&extra=1", b"", binary)[0] == 403
                     status, _, staged = request("POST", upload, image, binary)
                     assert status == 200 and json.loads(staged) == receipt
                     # Accepted upload, then a lost response. Never replay a POST.
@@ -585,6 +675,8 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         assert deliveries.count((upload, None)) == 2
                     finally:
                         lose_upload_reply.clear()
+                    status, _, staged_file = request("POST", file_upload, note, binary)
+                    assert status == 200 and json.loads(staged_file) == file_receipt
                     read_image = json.loads(rpc("session/attachment"))
                     read_image["payload"] = {"args": {"request": {"sessionId": "fixture", "attachment": attachment}}}
                     status, _, stored = request("POST", "/api/session/attachment", json.dumps(read_image), common)
@@ -637,6 +729,18 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                             if not ok:
                                 assert result["error"]["code"] == "fixture/answer-refused", result
                         return status
+
+                    # A failed document invalidates the HTTP pool. An established
+                    # socket still belongs to the same live, authorized process.
+                    with websocket(token) as (ws, stream):
+                        reject_home.set()
+                        try:
+                            assert request(headers=common)[0] == 503
+                            assert request(path="/assets/no-pool.js", headers=common)[0] == 503
+                            open_events(ws, stream, "live")
+                        finally:
+                            reject_home.clear()
+                    assert finish_wake() == (200, b'{"home":true}')
 
                     with websocket(token) as (ws, stream):
                         open_events(ws, stream, "old")
@@ -831,6 +935,9 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                         rotated["fixture"]["password_hash"] = "pbkdf2-sha256$600000$" + "0" * 32 + "$" + "f" * 64
                         store.write_text(json.dumps(rotated))
                         opcode, data = read_frame(stream)
+                        while opcode == 9:
+                            ws.sendall(frame(10, data, True))
+                            opcode, data = read_frame(stream)
                         assert opcode == 8 and int.from_bytes(data[:2], "big") == 1008, (opcode, data)
                     assert request(path="/assets/example.js", headers=common)[0] == 401
                     store.write_bytes(original_store)
@@ -868,6 +975,43 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     status, _, refused = execute_command("/force-suspend confirm", recent)
                     assert status == 200 and json.loads(refused)["result"]["error"]["code"] == "vmnook/suspend-refused"
                     assert delivery_log.read_bytes() == before_ack
+
+                    # The initial navigation still sees progress. Subsequent
+                    # navigations join this resume until its cookie is published.
+                    status, headers, _ = sign_in()
+                    assert status == 303
+                    other = {**recent, "Cookie": headers["set-cookie"].split(";", 1)[0]}
+                    before = len(home_requests)
+                    block = root / "tmp/block-cookie"
+                    entered = root / "tmp/cookie-entered"
+                    with during_automatic_backup(root, public, vm) as resume_backup, ThreadPoolExecutor(max_workers=3) as pool:
+                        block.touch()
+                        entered.touch()
+                        try:
+                            with expect_open(entered):
+                                status, _, progress = request(headers=recent)
+                                assert status == 202 and b'http-equiv="refresh"' in progress
+                                resume_backup()
+                            # A slow resume still returns a progress page.
+                            assert request(headers=recent, timeout=8)[0] == 202
+                            pending = []
+                            for client in (recent, recent, other):
+                                with expect_open(metadata):
+                                    pending.append(pool.submit(request, headers=client, timeout=8))
+                            assert request("POST", "/logout", b"", other)[0] == 303
+                            assert len(home_requests) == before
+                        finally:
+                            block.unlink(missing_ok=True)
+                            entered.unlink(missing_ok=True)
+                        for doc in pending[:2]:
+                            status, _, page = doc.result(timeout=6)
+                            assert (status, page) == (200, b'{"home":true}')
+                        status, headers, _ = pending[2].result(timeout=6)
+                        assert status == 303 and headers["location"] == "/login"
+                    assert len(home_requests) == before + 2
+                    assert not stale_requests
+                    status, _, suspended = execute_command("/force-suspend confirm", recent)
+                    assert status == 200 and json.loads(suspended)["result"]["ok"], suspended
                     grants = json.loads(config.read_bytes())
                     grants["terminal_user"] = "terminal-fixture"
                     config.write_text(json.dumps(grants))
@@ -877,10 +1021,11 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert grants["terminal_user"] == "terminal-fixture" and grants["approval_user"] is None
                     assert request(path="/assets/example.js", headers=recent)[0] == 403
                 assert [path for path, _ in deliveries] == [
-                    "/api/session/list", "/api/commands/list", upload, upload, "/api/session/attachment",
+                    "/api/session/list", "/api/commands/list", upload, upload, file_upload, "/api/session/attachment",
                     "/api/workspaceFiles/list", "/api/workspaceFiles/read", "/api/workspaceFiles/readBytes",
                     "/api/workspaceFiles/stat", "/api/officeKit/generation", "/api/officeKit/render",
-                    "/api/terminal/environment", "ws", "ws", "/api/$events/result", "/api/$events/result", "/api/$events/result",
+                    "/api/terminal/environment", "ws", "ws", "ws",  # live, old, q
+                    "/api/$events/result", "/api/$events/result", "/api/$events/result",
                     "/api/$events/result", "/api/$events/result", "/api/$events/result",
                     "ws", "ws", "ws", "ws", "ws", "ws", "ws", "ws", "/api/session/list", "ws",
                 ], deliveries

@@ -267,7 +267,9 @@ sudo vmnook acknowledge demo                  # After checking an uncertain turn
 | `policy recover NAME` | Repairs an interrupted transition, preserves recorded snapshots as obsolete and leaves the VM stopped. |
 | `policy prune-snapshots NAME [--dry-run]` | Reports allocated snapshot bytes and prunes eligible inactive generations. `--dry-run` only previews the plan. |
 
-A normal stop or suspend prunes completed generations created under the retention policy once Firecracker is confirmed stopped. The active snapshot stays available for resume. Earlier generations, untracked or incomplete snapshots, and recovery snapshots under `obsolete/` stay on disk. A successful resume can still use the previous memory file until Firecracker stops.
+A normal stop or suspend prunes verified inactive generations once Firecracker is confirmed stopped. The lifecycle watcher retries cleanup on stopped or suspended VMs configured for automatic sleep or shutdown. Start and resume skip cleanup. If the active snapshot fails restore checks, all older generations stay on disk.
+
+The preview labels older registered snapshots with a supported, verifiable manifest as `verified legacy`. It also explains why VMNook keeps a generation. Protected files include the active snapshot, untracked or unverifiable saves, recovery archives under `obsolete/` and files whose identity cannot be confirmed after interrupted pruning.
 
 An `incomplete` snapshot has an interrupted save or missing files. An `obsolete` snapshot no longer matches policy or its recorded files. Start refuses both. Use the command's hint and the [policy procedure](runbook.md#policy-version-and-key-rotation) for drift or invalid state.
 

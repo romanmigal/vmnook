@@ -363,7 +363,11 @@ fi""",
     cli = ["chroot", str(root), "/usr/local/bin/vmnook"]
     snapshot = [*cli, "backup", "create", "capture"]
     before = subprocess.run([*snapshot, "--name", "first", "--pin"], capture_output=True, text=True, check=True)
-    after = subprocess.run(snapshot, capture_output=True, text=True, check=True)
+    wake = source / ".lifecycle/wake.lock"
+    # A manual backup still commits even if a controller wants to start.
+    with wake.open("a") as waiter:
+        fcntl.flock(waiter, fcntl.LOCK_SH)
+        after = subprocess.run(snapshot, capture_output=True, text=True, check=True)
     assert "pinned: yes" in before.stdout
     assert "created" in after.stdout
     store = root / "srv/ssd/backups/capture"
@@ -391,13 +395,22 @@ fi""",
     check_capture = [*cli, "backup", "status", "capture"]
     automatic = [*cli, "host", "vm-disk-backup", "snapshot", "--stop-post",
                  "capture", "/srv/ssd/backups"]
+
+    def open_files(job):
+        try:
+            return {fd.resolve() for fd in Path(f"/proc/{job.pid}/fd").iterdir()}
+        except FileNotFoundError:
+            # A descriptor closed during enumeration. Retry the whole sample
+            # so the lock assertions never rely on a partial set.
+            return set()
+
     # A slow copy holds the store lock. Waiting for it must leave the VM free to wake.
     with (store / ".lock").open() as copying, (source / ".lifecycle/admission.lock").open() as gate:
         fcntl.flock(copying, fcntl.LOCK_EX)
         with subprocess.Popen(automatic, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as job:
             try:
                 deadline = time.monotonic() + 5
-                while not any(fd.resolve() == store / ".lock" for fd in Path(f"/proc/{job.pid}/fd").iterdir()):
+                while store / ".lock" not in open_files(job):
                     assert job.poll() is None and time.monotonic() < deadline
                     time.sleep(0.01)
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -412,9 +425,25 @@ fi""",
     (second / "chunks" / digest).rename(second / "missing-chunk")
     broken = subprocess.run(check_capture, capture_output=True, text=True)
     assert broken.returncode == 3 and "chunk" in broken.stdout, broken
-    repaired = subprocess.run(automatic, check=True, capture_output=True, text=True)
-    latest = root / repaired.stdout.strip().lstrip("/")
-    assert (latest / "chunks" / digest).is_file(), repaired
+    # Cancel a waiting start. The same hook must retry the missing backup.
+    with wake.open() as waiter:
+        fcntl.flock(waiter, fcntl.LOCK_SH)
+        with subprocess.Popen(automatic, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as job:
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    opened = open_files(job)
+                    if wake in opened and opened.isdisjoint({store / ".lock", wake.with_name("admission.lock")}):
+                        break
+                    assert job.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+                assert sorted(p for p in store.iterdir() if p.is_dir()) == [first, second]
+            finally:
+                fcntl.flock(waiter, fcntl.LOCK_UN)
+            out, err = job.communicate(timeout=10)
+            assert job.returncode == 0, (out, err)
+    latest = root / out.strip().lstrip("/")
+    assert (latest / "chunks" / digest).is_file(), (out, err)
     assert subprocess.run(check_capture, capture_output=True).returncode == 0
 
     # On a host with a corrected clock, never prune the backup just created.

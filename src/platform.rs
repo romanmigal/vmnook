@@ -155,15 +155,20 @@ pub fn available_space(directory: &File) -> io::Result<u128> {
     Ok(u128::from(space.f_bavail) * u128::from(space.f_frsize))
 }
 
+/// Read one JSON document through EOF. Use a dedicated reader because
+/// buffered bytes are discarded on error and cannot be read back.
+pub(crate) fn read_json_from(reader: impl Read) -> Result<Value> {
+    // serde_json reads one byte at a time. Buffer only this read, never across opens.
+    Ok(serde_json::from_reader(BufReader::new(reader))?)
+}
+
 pub fn read_json(path: &Path) -> Result<Value> {
-    Ok(serde_json::from_reader(
-        File::open(path).map_err(|error| path_error(error, path))?,
-    )?)
+    read_json_from(File::open(path).map_err(|error| path_error(error, path))?)
 }
 
 pub fn optional_json(path: &Path) -> Result<Option<Value>> {
     match File::open(path) {
-        Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
+        Ok(file) => read_json_from(file).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(path_error(error, path)),
     }
@@ -194,12 +199,36 @@ pub fn assignment_read_lock(vms: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub fn lifecycle_lock(dir: &Path) -> Result<File> {
+fn ensure_lifecycle_dir(dir: &Path) -> Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
-        Err(error) => return Err(path_error(error, dir)),
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(error) => Err(path_error(error, dir)),
     }
+}
+
+pub fn lifecycle_lock(dir: &Path) -> Result<File> {
+    ensure_lifecycle_dir(dir)?;
+    lock_file(&dir.join("admission.lock"), libc::LOCK_EX, true)
+}
+
+// Each waiter holds a shared lock only until admission. The kernel drops
+// the signal on exit, even if a waiting controller is killed.
+pub fn wake_lock(dir: &Path) -> Result<File> {
+    ensure_lifecycle_dir(dir)?;
+    let _waiting = lock_file(&dir.join("wake.lock"), libc::LOCK_SH, true)?;
+    lock_file(&dir.join("admission.lock"), libc::LOCK_EX, true)
+}
+
+// Called with admission held. Never wait here for a controller needing it.
+pub fn wake_pending(dir: &Path) -> Result<bool> {
+    Ok(lock_file_impl(&dir.join("wake.lock"), libc::LOCK_EX | libc::LOCK_NB, true)?.is_none())
+}
+
+// Only call after releasing admission. Wait for queued starters to acquire
+// admission or exit, then join the queue without blocking any new starters.
+pub fn after_wake_lock(dir: &Path) -> Result<File> {
+    drop(lock_file(&dir.join("wake.lock"), libc::LOCK_EX, true)?);
     lock_file(&dir.join("admission.lock"), libc::LOCK_EX, true)
 }
 
@@ -382,6 +411,42 @@ pub fn debugfs(host: &Host, disk: &Path, request: &str, seconds: u64) -> Option<
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn optional_json_only_treats_missing_files_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("optional.json");
+        assert_eq!(optional_json(&path).unwrap(), None);
+        fs::write(&path, "null").unwrap();
+        assert_eq!(optional_json(&path).unwrap(), Some(Value::Null));
+        fs::write(&path, "{").unwrap();
+        assert!(optional_json(&path).is_err());
+    }
+
+    #[test]
+    fn json_reads_are_buffered_and_validate_the_entire_document() {
+        struct CountReads<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+        }
+        impl Read for CountReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.bytes.read(buf)
+            }
+        }
+
+        let value = Value::String("∎".repeat(9000));
+        let text = value.to_string();
+        let mut reader = CountReads {
+            bytes: text.as_bytes(),
+            calls: 0,
+        };
+        assert_eq!(read_json_from(&mut reader).unwrap(), value);
+        assert!(reader.calls < 100, "{} reads", reader.calls);
+        assert!(read_json_from(format!("{text} null").as_bytes()).is_err());
+        assert!(read_json_from(&text.as_bytes()[..text.len() - 1]).is_err());
+    }
 
     #[test]
     fn legacy_integers_and_unknown_fields_round_trip() {
