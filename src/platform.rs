@@ -290,6 +290,13 @@ pub fn run(program: &Path, args: &[&str], timeout: Duration) -> io::Result<Outpu
     run_with_input(program, args, timeout, None)
 }
 
+pub fn stdin_bytes(input: &[u8]) -> io::Result<Stdio> {
+    let mut file = tempfile::tempfile_in("/tmp")?;
+    file.write_all(input)?;
+    file.rewind()?;
+    Ok(Stdio::from(file))
+}
+
 pub fn run_with_input(
     program: &Path,
     args: &[&str],
@@ -297,12 +304,7 @@ pub fn run_with_input(
     input: Option<&[u8]>,
 ) -> io::Result<Output> {
     let stdin = match input {
-        Some(input) => {
-            let mut file = tempfile::tempfile_in("/tmp")?;
-            file.write_all(input)?;
-            file.rewind()?;
-            Stdio::from(file)
-        }
+        Some(input) => stdin_bytes(input)?,
         None => Stdio::null(),
     };
     // Capture in unlinked files so an inherited pipe cannot keep this process waiting.

@@ -1,5 +1,24 @@
 # VMNook release notes
 
+## v0.2.11 · 2026-12-16
+
+- Run one Bash command as the VM user with `sudo vmnook sh demo 'df -h | head'`. Use `sudo vmnook run demo 'df -h | head'` to start or resume the VM first and suspend it afterwards if idle.
+- Ask the configured Harness model a question with `sudo vmnook ask --start --suspend demo 'What is 2 + 2?'`. Only the final answer goes to stdout. Missing or empty answers produce an error.
+- Both `sh` and `ask` require a running VM by default. Add `--start` to wake it and choose either `--suspend` or `--stop` for the action after the command. VMNook skips that action on SSH connection failure or exit code 255.
+- Upgrades from v0.2.9 also include parallel snapshot restores, safer slot recovery and a model proxy queue for up to eight waiting requests.
+- Rerun the release installer and sign in again after the Gateway restarts. New VMs get a dedicated shell key. To enable the commands on an older VM, save your work, stop it normally and run `sudo vmnook enroll NAME` with no active snapshot. Existing VMs can keep running without the new commands.
+
+[CLI examples](https://github.com/romanmigal/vmnook/blob/v0.2.11/docs/vmnook-cli.md#run-a-guest-command) · [Installation and upgrade guide](https://github.com/romanmigal/vmnook/blob/v0.2.11/docs/quick-setup-guide.md)
+
+## v0.2.10 · 2026-12-15
+
+- Multiple VMs can restore their snapshots in parallel. Network setup stays serialized, and the host reserves a slot for each VM before starting its restore.
+- Concurrent updates to the slot table no longer cause spurious permission errors on launch. If a controller exits during startup, the host checks the Firecracker service before freeing capacity.
+- The model proxy can queue eight requests for up to 15 seconds while four requests are active.
+- Rerun the release installer and sign in again after the Gateway restarts. Existing VM disks and guest helpers can stay in place.
+
+[Installation and upgrade guide](docs/quick-setup-guide.md)
+
 ## v0.2.9 · 2026-12-15
 
 - Choose **Wake up** in an open Harness tab to resume a sleeping VM. The button appears in the sidebar. If the sidebar is collapsed or the terminal is full screen, look at the top of the window. Your draft stays in place, and the terminal reconnects without sending any input.

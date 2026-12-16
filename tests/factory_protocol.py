@@ -113,6 +113,8 @@ with tempfile.TemporaryDirectory() as temporary:
     put(root, "guest/etc/ssh/ssh_host_ed25519_key", host_key, 0o600)
     put(root, "guest/etc/ssh/ssh_host_ed25519_key.pub", host_key)
     put(root, "controller-payload", controller_key)
+    shell_key = b"ssh-ed25519 " + base64.b64encode(key_prefix + bytes([2]) * 32) + b"\n"
+    put(root, "shell-payload", shell_key)
     tools = {
         "usr/bin/mount": """set -e
 case "$4" in
@@ -240,6 +242,13 @@ elif [ "$1" = start ]; then
     printf '9 (firecracker) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99\\n' > /proc/9/stat
 elif [ "$1" = restart ]; then
     printf '%s\\n' "$*" >> /tmp/factory-actions
+    block="/tmp/fail-restart-$2"
+    if test -f "$block"; then
+        echo restarting > "$block"
+        while test -f "$block"; do /bin/busybox sleep 0.02; done
+        echo "simulated restart failure" >&2
+        exit 1
+    fi
     if [ "$2" = vm-lifecycle.service ]; then start_fixture_watcher; fi
 elif [ "$1" = reset-failed ] && [ "$2" = vm-lifecycle.service ]; then
     printf '%s\\n' "$*" >> /tmp/factory-actions
@@ -293,20 +302,38 @@ fi""",
 if [ "$2" = -f ]; then test -f "$3"; exit $?; fi
 test ! -f /tmp/fail-rsyslog-full-config""",
         "usr/bin/ssh-keygen": """case "$1" in
--q) /bin/cp /controller-payload "$9" && /bin/cp /controller-payload "$9.pub" ;;
+-q) case "$9" in */.lifecycle/*) key=/shell-payload ;; *) key=/controller-payload ;; esac
+    /bin/cp "$key" "$9" && /bin/cp "$key" "$9.pub" ;;
 -y) /bin/busybox cat "$5" ;;
 -F) /bin/busybox awk -v alias="$2" '$1 == alias { print; found=1 } END { exit !found }' "$4" ;;
 -l) test "$2" = -f && test -f "$3" ;;
 *) exit 7 ;;
 esac""",
         "usr/bin/ssh": """for operation do :; done
+case "$*" in
+    *'/.lifecycle/ssh-shell '*)
+        printf '%s\\0' "$@" > /tmp/shell-args
+        if test -f /tmp/block-shell; then
+            /bin/busybox touch /tmp/pre-auth
+            while test -f /tmp/block-shell; do /bin/busybox sleep 0.02; done
+        fi
+        if test -f /tmp/fail-shell; then
+            echo 'SSH connection failed' >&2
+            exit "$(/bin/busybox cat /tmp/fail-shell)"
+        fi
+        HOME=/guest-home exec /bin/busybox sh -c "$operation" ;;
+esac
 case "$operation" in
 probe) printf 'probe\\n' >> /tmp/stop-order
        while test -f /tmp/block-probe; do /bin/busybox sleep 0.02; done
        if test -f /tmp/busy-probe; then printf '{"result":"busy","sessions":1}\\n'; exit 1; fi
        if test -f /tmp/unknown-probe; then exit 2; fi
        printf '{"result":"idle","sessions":0}\\n' ;;
-ready) exit 0 ;;
+ready) if test -f /tmp/delay-ready; then
+           /bin/busybox rm /tmp/delay-ready
+           exit 1
+       fi
+       exit 0 ;;
 idle-guard) if test -f /tmp/guard-busy; then exit 1; fi
             printf 'guard\\n' >> /tmp/stop-order
             printf 'ready\\n'
@@ -523,12 +550,24 @@ esac""",
         assert (binary.parent / alias).samefile(binary), alias
     assert (guest / "etc/ssh/harness-lifecycle.keys").read_bytes() == b'restrict,command="vmnook-controller" ' + controller_key
 
+    shell_path = vm / ".lifecycle/ssh-shell"
+    assert stat.S_IMODE(shell_path.stat().st_mode) == 0o600
+    assert (guest / "etc/ssh/harness-admin.keys").read_bytes() == b'restrict,command="vmnook-admin-shell" ' + shell_key
+
     def run(*args, **kwargs):
         return subprocess.run([*public, *args], capture_output=True, text=True, timeout=40, **kwargs)
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
 
     [guest_disk] = (root / "tmp").glob(".creating-detached-*")
     put(guest_disk, "etc/shadow", b"detached:!:1:0:99999:7:::\n", 0o600)
     state = put(vm, ".lifecycle/registry.json", b'{"phase":"suspended","snapshot":"active"}', 0o600)
+    blocked = run("sh", "detached", "true")
+    assert blocked.returncode == 3 and "start the VM first" in blocked.stderr, blocked
     blocked = run("guest-password", "set", "detached")
     assert blocked.returncode == 3 and "retire its active snapshot" in blocked.stderr, blocked
     state.write_text('{"phase":"stopped"}')
@@ -873,6 +912,8 @@ esac""",
     block_snapshot = threading.Event()
     snapshot_entered = threading.Event()
     snapshot_continue = threading.Event()
+    load_entered = threading.Event()
+    load_continue = threading.Event()
 
     class Firecracker(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -890,6 +931,9 @@ esac""",
         def do_PUT(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             ops.append(("PUT", self.path, data))
+            if self.path == "/snapshot/load":
+                load_entered.set()
+                assert load_continue.wait(10)
             if self.path == "/snapshot/create":
                 with (root / "tmp/stop-order").open("a") as log:
                     log.write("snapshot\n")
@@ -947,6 +991,31 @@ esac""",
                 assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
                 registry = assigned_vm / ".lifecycle/registry.json"
                 assert json.loads(registry.read_text())["process"] == ["fixture-boot", 9, "99"]
+                script = 'read -r line; echo "$HOME: $line" | /bin/busybox cat; echo diagnostic >&2; exit 42'
+                result = run("sh", assigned, script, input="hello guest\n")
+                assert (result.returncode, result.stdout, result.stderr) == (42, "/guest-home: hello guest\n", "diagnostic\n"), result
+                args = (root / "tmp/shell-args").read_text().split("\0")[:-1]
+                ip = json.loads((assigned_vm / "vm.json").read_text())["guest"]
+                assert args[-5:-1] == ["-i", f"/srv/ssd/vms/{assigned}/.lifecycle/ssh-shell", "--", f"{assigned}@{ip}"], args
+                assert args[-1].endswith("\n" + script), args
+                for flag in ("-T", "ControlPath=none", "IdentityAgent=none", "IdentitiesOnly=yes",
+                             "StrictHostKeyChecking=yes", f"HostKeyAlias=vmnook-{assigned}"):
+                    assert flag in args, args
+
+                # Older enrollments still work. Never fall back to the controller key.
+                enrolled_path = registry.with_name("enrollment.json")
+                saved = enrolled_path.read_bytes()
+                legacy_record = json.loads(saved)
+                del legacy_record["inputs"]["shell_key"]
+                try:
+                    for fingerprint in (None, legacy_record["inputs"]["controller_key"]):
+                        if fingerprint:
+                            legacy_record["inputs"]["shell_key"] = fingerprint
+                        enrolled_path.write_text(json.dumps(legacy_record))
+                        refused = run("sh", assigned, "true")
+                        assert refused.returncode == 3 and f"sudo vmnook enroll {assigned}" in refused.stderr, refused
+                finally:
+                    enrolled_path.write_bytes(saved)
                 limited = "testtwo" if assigned == "detached" else "detached"
                 result = run("slot", "assign", "29", limited)
                 assert result.returncode == 0, result
@@ -1150,8 +1219,74 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 assert older.is_dir() and json.loads(registry.read_text()) == sleeping
             put(generation, "manifest.json", json.dumps(manifest).encode(), 0o600)
             power[0] = "Not started"
-            result = run("start", assigned)
-            assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
+            # Network setup must hold the network lock, but leave admission
+            # available to other VMs. Failure must free only our reservation.
+            setup_lock = reservations.with_name("restore-network.lock")
+            block = root / "tmp" / f"fail-restart-firecracker-network-{assigned}.service"
+            block.touch()
+            with subprocess.Popen([*public, "start", assigned], stderr=subprocess.PIPE, text=True) as failing:
+                try:
+                    wait_for(lambda: block.stat().st_size)
+                    with setup_lock.open() as setup:
+                        try:
+                            fcntl.flock(setup, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            raise AssertionError("network restart must be serialized")
+                    with reservations.with_name("slots.lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        held = json.loads(reservations.read_text())
+                        assert held[assigned] == ["fixture-boot", failing.pid, "42"], held
+                        put(root, "proc/18/stat", b"18 (other) S" + b" 0" * 18 + b" 55\n")
+                        held["other-vm"] = ["fixture-boot", 18, "55"]
+                        reservations.write_text(json.dumps(held))
+                finally:
+                    block.unlink()
+                _, error = failing.communicate(timeout=10)
+                assert failing.returncode == 1 and "simulated restart failure" in error, error
+            del held[assigned]
+            assert json.loads(reservations.read_text()) == held
+            assert json.loads(registry.read_text()) == sleeping
+
+            # Pause the first restore in Firecracker. A second controller must
+            # be able to update its own slot before this load returns.
+            with (
+                subprocess.Popen([*public, "start", assigned], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) as waking,
+                setup_lock.open() as setup,
+            ):
+                try:
+                    assert load_entered.wait(5)
+                    with reservations.with_name("slots.lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        held = json.loads(reservations.read_text())
+                        assert held[assigned] == ["fixture-boot", waking.pid, "42"], held
+                        put(root, "proc/19/stat", b"19 (other) S" + b" 0" * 18 + b" 56\n")
+                        held["other-vm"] = ["fixture-boot", 19, "56"]
+                        reservations.write_text(json.dumps(held))
+                    # The first VM must be able to finish while its peer is
+                    # configuring networking. Neither slot is free yet.
+                    fcntl.flock(setup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    refused = run("start", limited)
+                    assert refused.returncode == 3 and "VM limit reached (2)" in refused.stderr, refused
+                    # The controller disappears before the registry records
+                    # Firecracker's PID. The active unit still consumes a slot.
+                    restoring = json.loads(registry.read_text())
+                    assert restoring["phase"] == "restoring" and restoring["process"] is None
+                    stat_file = root / f"proc/{waking.pid}/stat"
+                    stat_file.write_bytes(stat_file.read_bytes().replace(b") S ", b") Z "))
+                    refused = run("start", limited)
+                    assert refused.returncode == 3 and "VM limit reached (2)" in refused.stderr, refused
+                    assert assigned in refused.stderr and "other-vm" in refused.stderr
+                finally:
+                    load_continue.set()
+                out, err = waking.communicate(timeout=10)
+                assert (waking.returncode, out, err) == (0, f"{assigned}: running\n", "")
+            held[assigned] = ["fixture-boot", 9, "99"]
+            assert json.loads(reservations.read_text()) == held
+            del held["other-vm"]
+            reservations.write_text(json.dumps(held))
             assert [(verb, path) for verb, path, _ in ops] == [("PUT", "/snapshot/load"), ("PATCH", "/vm")], ops
             assert ops[0][2]["resume_vm"] is False and ops[1][2]["state"] == "Resumed", ops
             assert json.loads(registry.read_text())["snapshot"] is None
@@ -1289,6 +1424,163 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert json.loads(registry.read_text())["phase"] == "stopped"
 
             trace = root / "tmp/stop-order"
+            # A cold start must wait for readiness without replaying the command.
+            delay_ready = root / "tmp/delay-ready"
+            delay_ready.touch()
+            trace.write_text("")
+            script = 'test ! -f /tmp/delay-ready || exit 5; echo ran >> /tmp/stop-order; read -r line; echo "$line"'
+            result = run("sh", "--start", "--suspend", assigned, script, input="hello guest\n")
+            assert (result.returncode, result.stdout, result.stderr) == (0, "hello guest\n", ""), result
+            assert trace.read_text().splitlines() == ["ran", "probe", "guard", "flush", "snapshot", "stop"]
+            assert json.loads(registry.read_text())["phase"] == "suspended"
+
+            power[0] = "Not started"
+            result = run("sh", assigned, "--start", "--stop", 'echo failed >&2; exit 42')
+            assert (result.returncode, result.stdout, result.stderr) == (42, "", "failed\n"), result
+            assert json.loads(registry.read_text())["phase"] == "stopped"
+
+            result = run("sh", "--start", assigned, "echo awake")
+            assert (result.returncode, result.stdout, result.stderr) == (0, "awake\n", ""), result
+            assert json.loads(registry.read_text())["phase"] == "running"
+
+            # A crash can leave "running" in the registry after the unit and PID are gone.
+            unit_active.unlink()
+            (root / "proc/9/stat").unlink()
+            result = run("sh", "--start", assigned, "echo restarted")
+            assert (result.returncode, result.stdout, result.stderr) == (0, "restarted\n", ""), result
+            assert unit_active.exists()
+
+            # Admission must cover the SSH handshake but not the command's lifetime.
+            for flags in ([], ["--start", "--stop"]):
+                block = root / "tmp/block-shell"
+                marker = root / "tmp/pre-auth"
+                block.touch()
+                with subprocess.Popen([*public, "sh", *flags, assigned, "echo running; read -r line"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as incoming:
+                    try:
+                        wait_for(marker.exists)
+                        with registry.with_name("admission.lock").open() as gate:
+                            try:
+                                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                raise AssertionError("unprotected SSH handshake")
+                            except BlockingIOError:
+                                pass
+                            block.unlink()
+                            assert select.select([incoming.stdout], [], [], 5)[0]
+                            assert incoming.stdout.readline() == b"running\n"
+                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        out, err = incoming.communicate(b"finished\n", timeout=10)
+                        assert (incoming.returncode, out, err) == (0, b"", b""), (out, err)
+                    finally:
+                        block.unlink(missing_ok=True)
+                        marker.unlink(missing_ok=True)
+                        if incoming.poll() is None:
+                            incoming.kill()
+            assert json.loads(registry.read_text())["phase"] == "stopped"
+            assert run("start", assigned).returncode == 0
+
+            # No power action on failed SSH, a rejected login or a lost transport.
+            failure = root / "tmp/fail-shell"
+            for code in (255, 2):
+                failure.write_text(str(code))
+                for flag in ("--stop", "--suspend"):
+                    result = run("sh", flag, assigned, "echo unreachable")
+                    assert (result.returncode, result.stdout, result.stderr) == (code, "", "SSH connection failed\n"), result
+                    assert json.loads(registry.read_text())["phase"] == "running"
+            failure.unlink()
+            result = run("sh", "--stop", assigned, "exit 255")
+            assert result.returncode == 255 and json.loads(registry.read_text())["phase"] == "running", result
+            busy_probe.touch()
+            try:
+                for flag, code in (("--stop", 0), ("--suspend", 7)):
+                    result = run("sh", flag, assigned, f"echo ran; exit {code}")
+                    assert result.returncode == (code or 3) and result.stdout == "ran\n", result
+                    assert "guest is busy" in result.stderr, result
+                    assert json.loads(registry.read_text())["phase"] == "running"
+            finally:
+                busy_probe.unlink()
+
+            # run always requests suspend, even if the VM was running already.
+            for initial in ("running", "suspended"):
+                assert json.loads(registry.read_text())["phase"] == initial
+                if initial == "suspended":
+                    power[0] = "Not started"
+                result = run("run", assigned, 'echo "$HOME"; exit 42')
+                assert (result.returncode, result.stdout, result.stderr) == (42, "/guest-home\n", ""), result
+                assert json.loads(registry.read_text())["phase"] == "suspended"
+            power[0] = "Not started"
+
+            # ask uses the same shell and power controls, but only stdin carries the prompt.
+            prompt = "Explain '$HOME' and π.\n$(echo bad) `id` ; exit 9"
+            refused = run("ask", assigned, prompt)
+            assert refused.returncode == 3 and "start the VM first" in refused.stderr, refused
+            for applet in ("cat", "mktemp", "rm"):
+                os.link(shell, root / "bin" / applet)
+            put(root, "guest-home/.config/dsh/opencode-go-api-key", b"fixture-token\n")
+            put(root, "guest-home/.config/dsh/model-proxy-ca.pem", b"test-ca")
+            put(root, "opt/node/bin/node", b"""#!/bin/busybox sh
+test "$3" = /guest-home/.dsh/profiles/web/cordis.patch.yml || exit 12
+echo settings
+""", 0o755)
+            # Run the actual guest filter, including its JSON parsing and exit status.
+            jq = Path(shutil.which("jq"))
+            put(root, "usr/bin/jq", jq.read_bytes(), 0o755)
+            for lib in subprocess.check_output(["ldd", jq], text=True).split():
+                if lib.startswith("/"):
+                    put(root, lib.lstrip("/"), Path(lib).read_bytes(), 0o755)
+            put(root, "opt/harness/bin/dsh", b"""#!/bin/busybox sh
+set -eu
+test "$1 $2 $4 $5" = "headless --patch --json -"
+test "$(cat "$3")" = settings
+if test -f /guest-home/.config/dsh/api-key; then
+    test "$DEEPSEEK_API_KEY" = direct-fixture
+else
+    test "$OPENCODE_GO_API_KEY" = fixture-token
+    test "$NODE_EXTRA_CA_CERTS" = /guest-home/.config/dsh/model-proxy-ca.pem
+fi
+echo asked >>/tmp/questions
+cat >/tmp/ask-input
+echo '{"type":"thinking","text":"hidden"}'
+echo '{"type":"text","text":"intermediate"}'
+if test -f /tmp/model-error; then echo failed >&2; exit 42; fi
+cat /tmp/model-response
+""", 0o755)
+            response = root / "tmp/model-response"
+            answer = "first line\nsecond line"
+            response.write_text(json.dumps({"type": "final", "text": answer}))
+            cases = [
+                (["--start"], "running", 0),
+                ([], "running", 0),
+                (["--suspend"], "suspended", 0),
+                (["--start", "--stop"], "stopped", 42),
+                (["--start", "--suspend"], "suspended", 42),
+            ]
+            for flags, phase, code in cases:
+                if code:
+                    (root / "tmp/model-error").touch()
+                result = run("ask", *flags, assigned, prompt, input="ignored")
+                assert (result.returncode, result.stdout, result.stderr) == (
+                    code, "" if code else answer + "\n", "failed\n" if code else ""
+                ), result
+                assert (root / "tmp/ask-input").read_text() == prompt
+                assert prompt not in (root / "tmp/shell-args").read_text()
+                assert not list((root / "tmp").glob("vmnook-ask.*"))
+                assert json.loads(registry.read_text())["phase"] == phase
+                if not flags:
+                    put(root, "guest-home/.config/dsh/api-key", b"direct-fixture\n")
+                    for event in ("", '{"type":"final"}', '{"type":"final","text":null}',
+                                  '{"type":"final","text":42}', '{"type":"final","text":""}', "{"):
+                        response.write_text(event)
+                        failed = run("ask", assigned, prompt)
+                        assert failed.returncode != 0 and failed.stdout == "" and failed.stderr, failed
+                        if event != "{":
+                            assert "no final answer" in failed.stderr, failed
+                    response.write_text(json.dumps({"type": "final", "text": answer}))
+                # Only a restore starts with an empty Firecracker instance.
+                if phase == "suspended":
+                    power[0] = "Not started"
+            assert (root / "tmp/questions").read_text().splitlines() == ["asked"] * (len(cases) + 6)
+
             block_flush = root / "tmp/block-flush"
             fail_flush = root / "tmp/fail-flush"
             assigned_config_data = json.loads(config.read_text())
@@ -1298,17 +1590,12 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 current = json.loads(registry.read_text())
                 registry.write_text(json.dumps(dict(current, idle_since=-1000)))
 
-            def wait_for(predicate):
-                deadline = time.monotonic() + 5
-                while not predicate():
-                    assert time.monotonic() < deadline
-                    time.sleep(0.02)
-
             assert run("start", assigned).returncode == 0
             assigned_config_data["vms"][assigned]["idle_mode"] = "poweroff"
             config.write_text(json.dumps(assigned_config_data))
             assert "poweroff after" in run("idle", "get", assigned).stdout
-            assigned_owner_keys = put(assigned_vm, ".lifecycle/ssh-admin.keys", owner_key.read_bytes(), 0o600)
+            # Even without an owner key the host shell needs the stop guard.
+            assigned_owner_keys = put(assigned_vm, ".lifecycle/ssh-admin.keys", b"", 0o600)
             busy_guard = root / "tmp/guard-busy"
             expired_idle()
             busy_guard.touch()
@@ -1318,7 +1605,6 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert result.returncode == 1 and "owner SSH is active" in result.stderr, result
             assert trace.read_text().splitlines() == ["probe"] and ops == previous_ops
             assert json.loads(registry.read_text())["phase"] == "running"
-            assigned_owner_keys.write_bytes(b"")
 
             for outcome in ("busy", "unknown"):
                 expired_idle()
@@ -1354,7 +1640,7 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             result = run(*tick)
             fail_flush.unlink()
             assert result.returncode == 1 and "upgrade the managed guest helper" in result.stderr, result
-            assert trace.read_text().splitlines() == ["probe", "flush"]
+            assert trace.read_text().splitlines() == ["probe", "guard", "flush"]
             assert json.loads(registry.read_text())["phase"] == "running"
 
             if os.environ.get("VMNOOK_TEST_FLUSH_TIMEOUT"):
@@ -1364,7 +1650,7 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 result = subprocess.run([*public, *tick], capture_output=True, text=True, timeout=65)
                 slow_flush.unlink()
                 assert result.returncode == 1 and "timed out after 55 seconds" in result.stderr, result
-                assert trace.read_text().splitlines() == ["probe", "flush"]
+                assert trace.read_text().splitlines() == ["probe", "guard", "flush"]
                 assert json.loads(registry.read_text())["phase"] == "running"
 
             expired_idle()
@@ -1382,7 +1668,7 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                 work.join(timeout=10)
             assert request[0].returncode == 0, request
             assert auto.returncode == 1 and "work queued during the flush" in error, error
-            assert trace.read_text().splitlines() == ["probe", "flush"]
+            assert trace.read_text().splitlines() == ["probe", "guard", "flush"]
 
             process_stat = root / "proc/9/stat"
             original_stat = process_stat.read_text()
@@ -1400,13 +1686,13 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
                         block_flush.unlink()
                     _, error = auto.communicate(timeout=10)
                 assert auto.returncode != 0 and message in error, error
-                assert trace.read_text().splitlines() == ["probe", "flush"]
+                assert trace.read_text().splitlines() == ["probe", "guard", "flush"]
                 assert json.loads(registry.read_text())["phase"] == "running"
             process_stat.write_text(original_stat)
 
             expired_idle()
             assert run(*tick).returncode == 0
-            assert trace.read_text().splitlines() == ["probe", "flush", "stop"]
+            assert trace.read_text().splitlines() == ["probe", "guard", "flush", "stop"]
             assert json.loads(registry.read_text())["phase"] == "stopped"
 
             assert run("start", assigned).returncode == 0

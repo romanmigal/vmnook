@@ -11,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ORIGIN: &str = "http://127.0.0.1:8765";
 const MAX_REQUEST: u64 = 1024 * 1024;
@@ -294,8 +294,19 @@ fn ssh_lock(exclusive: bool) -> AccessResult<File> {
     } else {
         libc::LOCK_SH
     };
-    if unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error().into());
+    // A snapshot includes idle-guard. After resume sshd needs time to notice
+    // the old client is gone (ClientAliveInterval 10, ClientAliveCountMax 2).
+    // Wait only before launching Bash. Probes and stop guards must fail fast.
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while unsafe { libc::flock(lock.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if exclusive || error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error("Timed out waiting for the guest shell lock"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(lock)
 }

@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_REQUEST: u64 = 1024 * 1024;
 const INSPECTION: &[&str] = &[
@@ -121,17 +121,8 @@ pub(super) fn submit(
         if unresolved(&state) && (!inspection || state["phase"] != "running") {
             return Err(SubmissionError::Blocked);
         }
-        if state["phase"] != "running" {
-            let result = vm.start(None);
-            super::audit("lifecycle.start", name, &result, json!({}));
-            result?;
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while !vm.guest("ready", None, 25)?.status.success() {
-                if Instant::now() >= deadline {
-                    return Err(SubmissionError::NotSent);
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
+        if state["phase"] != "running" && !vm.start_and_wait_ready()? {
+            return Err(SubmissionError::NotSent);
         }
         drop(package);
         authorize(&vm, true)?;
@@ -317,7 +308,7 @@ fn tick_vm(vm: &Vm<'_>, retention: &mut RetentionCheck) -> Result<bool> {
     }
     drop(gate);
     let process = &state["process"];
-    let idle = vm.probe(process)?;
+    let idle = vm.probe(process, true)?;
     let observed = monotonic()?;
     let Some(_gate) = acquire(vm, "admission.lock")? else {
         vm.record(json!({"idle_since":null}))?;

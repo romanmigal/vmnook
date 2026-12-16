@@ -271,6 +271,12 @@ with tempfile.TemporaryDirectory() as temporary, HarnessServer(("127.0.0.1", 876
             if tunnel.poll() is None:
                 tunnel.kill()
 
+    # Simulate the exclusive guard restored from a snapshot. The shell must
+    # wait before executing even the first command and preserve its exit code.
+    (root / "bin").mkdir()
+    shutil.copy("/bin/busybox.static", root / "bin/busybox")
+    (root / "bin/bash").write_text('#!/bin/busybox sh\nexec /bin/busybox sh "$@"\n')
+    (root / "bin/bash").chmod(0o755)
     with subprocess.Popen(
         [*command, "/usr/local/bin/harness-lifecycle-access"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         env={**os.environ, "SSH_ORIGINAL_COMMAND": "idle-guard"},
@@ -278,8 +284,17 @@ with tempfile.TemporaryDirectory() as temporary, HarnessServer(("127.0.0.1", 876
         assert guard.stdout.readline() == b"ready\n"
         probe = run("probe", b'{"budget":1}')
         assert (probe.returncode, json.loads(probe.stdout)) == (1, {"result": "busy", "sessions": None}), probe
-        guard.stdin.close()
-        assert guard.wait(timeout=5) == 0
+        with subprocess.Popen(
+            [*command, "/usr/local/bin/harness-lifecycle-access", "-c", "vmnook-admin-shell"],
+            env={**os.environ, "SSH_ORIGINAL_COMMAND": "echo once; exit 42"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as shell:
+            time.sleep(0.3)
+            waiting = shell.poll() is None
+            guard.stdin.close()
+            assert guard.wait(timeout=5) == 0
+            out, err = shell.communicate(timeout=5)
+            assert waiting and (shell.returncode, out, err) == (42, b"once\n", b""), (shell.returncode, out, err)
     check_terminal_activity(root, upstream, run)
     upstream.shutdown()
 

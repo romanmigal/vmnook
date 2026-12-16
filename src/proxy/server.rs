@@ -31,8 +31,8 @@ const SSE_LIMIT: usize = 1024 * 1024;
 // usual two-VM host gets four slots, or at most 128 MiB of raw request bodies.
 const GUEST_SLOTS: usize = 2;
 const REQUEST_SLOTS: usize = 4;
-const WAITING_SLOTS: usize = 4;
-const ADMISSION_WAIT: Duration = Duration::from_secs(1);
+const WAITING_SLOTS: usize = 8;
+const ADMISSION_WAIT: Duration = Duration::from_secs(15);
 const BODY_DEADLINE: Duration = Duration::from_secs(15);
 
 struct Route {
@@ -686,6 +686,33 @@ impl Usage {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn queues_eight_requests_for_up_to_fifteen_seconds() {
+        let admission = Admission::new(BODY_DEADLINE);
+        let guest = |i| IpAddr::from([127, 0, 0, i]);
+        let mut active = Vec::new();
+        for i in 1..=4 {
+            active.push(admission.acquire(guest(i)).await.unwrap());
+        }
+        let mut waiting = Vec::new();
+        for i in 5..=12 {
+            let mut request = Box::pin(admission.acquire(guest(i)));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            waiting.push(request);
+        }
+        let start = tokio::time::Instant::now();
+        assert!(admission.acquire(guest(13)).await.is_none());
+        assert!(start.elapsed().is_zero());
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        drop(active.pop());
+        let _admitted = waiting.remove(0).await.unwrap();
+        assert!(waiting.remove(0).await.is_none());
+        assert_eq!(start.elapsed().as_secs(), 15);
+        drop(waiting);
+        assert_eq!(admission.waiting.available_permits(), 8);
+    }
+
     #[tokio::test]
     async fn bounds_request_bodies_and_holds_slots_through_response_streams() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -783,7 +810,9 @@ mod tests {
 
         let first = request("demo", Body::from("{}")).await;
         let second = request("demo", Body::from("{}")).await;
+        tokio::time::pause();
         let busy = request("demo", slow()).await;
+        tokio::time::resume();
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
         drop(first);

@@ -2,7 +2,9 @@
 
 Run these commands on the VMNook host. The proxy stores the provider API key on the host and gives each connected VM its own token.
 
-The proxy admits four requests at a time, with two slots per guest IP. This lets two VMs each stream a response and issue another request. A slot covers body reads, upstream work and the full response stream. A full four-request queue or a one-second admission timeout returns HTTP 503 with `Retry-After: 1`. Request bodies are capped at 32 MiB and must arrive within 15 seconds of admission. The existing upstream timeout governs the response stream.
+The proxy admits four requests at a time, with two slots per guest IP. This lets two VMs each stream a response and issue another request. A slot covers body reads, upstream work and the full response stream.
+
+Up to eight more requests can wait for a slot for up to 15 seconds. If the queue is full or the wait expires, the proxy returns HTTP 503 with `Retry-After: 1`. Once admitted, a request has a separate 15-second deadline to send its body, capped at 32 MiB. The upstream timeout governs the response stream.
 
 ## Enable automatic setup
 

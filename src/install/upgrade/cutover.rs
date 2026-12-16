@@ -924,6 +924,8 @@ fn inventory(host: &Host, root: &Path, config: &Map<String, Value>) -> Result<()
         let lifecycle = host.vms.join(name).join(".lifecycle");
         files.insert(lifecycle.join("enrollment.json"));
         files.insert(lifecycle.join("ssh-admin.keys"));
+        files.insert(lifecycle.join("ssh-shell"));
+        files.insert(lifecycle.join("ssh-shell.pub"));
         files.insert(
             host.config
                 .with_file_name("vm-lifecycle")

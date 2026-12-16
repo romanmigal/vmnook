@@ -57,6 +57,10 @@ wait_guest_ssh() {
 }
 wait_guest_ssh &&
 guest_ssh 'set -e; uname -m; /usr/bin/env PATH=/opt/node/bin:/opt/harness/bin:/usr/bin:/bin dsh --version; printf "release check\n" > ~/.vmnook-release-check; sync'
+test "$(printf 'guest input\n' | sudo vmnook sh demo 'read -r line && echo "$(id -un): $line"')" = "demo: guest input"
+status=0
+sudo vmnook sh demo 'exit 42' || status=$?
+test "$status" -eq 42
 findmnt --mountpoint /srv/ssd
 disk_inode=$(sudo stat -c %i /srv/ssd/vms/demo/rootfs.ext4)
 ```
@@ -77,6 +81,8 @@ guest_ssh 'test "$(cat ~/.vmnook-release-check)" = "release check"'
 Confirm the uninstall prompt. Give Harness time to finish starting before suspending a newly booted guest. If the guest is busy, wait until it is idle. Check that the release command and owned units are gone after uninstall, and that unrelated units, packages and fstab entries remain. Use the [GICv2 regression](#kvm-regression) on a Pi 4.
 
 Use the [browser setup](quick-setup-guide.md#3-add-a-browser-workspace) to complete a prompt on each architecture. Leave the tab open through sleep and [test **Wake up** with a draft and an idle terminal](lan-gateway.md#acceptance-on-a-dedicated-guest). Check that the session history is intact. Record the result separately from the SSH boot check.
+
+On an idle VM with a configured model, run `sudo vmnook ask --start --suspend prompt-demo 'Reply with just the number 42.'`. Check the answer on stdout, the exit code and the suspended state. Repeat with a direct provider and a managed model proxy. These checks send real model requests.
 
 The following protocol test runs in a disposable container. It uses real bind and loop-backed ext4 mounts and fixtures for systemd, Firecracker, the successful KVM probe and the guest build. It covers build failure and retry, verified template reuse, a damaged archive, a resumed download, a busy guest and a disconnected volume.
 
@@ -251,7 +257,7 @@ On an isolated KVM host, repeat with two managed Firecracker VMs and a controlle
 
 This repository contains the Rust implementation. Run the operational procedures above to verify a live deployment.
 
-Run from the repository root in an ARM64 Linux build container. The CI job uses `rust:1.88.0-alpine3.22` with `binutils`, `busybox-static`, `coreutils`, `e2fsprogs`, `e2fsprogs-extra`, `musl-dev`, `openssl`, `python3`, `rsync` and `tzdata`. The chroot checks require root inside the disposable container. Python runs the fixture driver outside the chroot.
+Run from the repository root in an ARM64 Linux build container. The CI job uses `rust:1.88.0-alpine3.22` with `binutils`, `busybox-static`, `coreutils`, `e2fsprogs`, `e2fsprogs-extra`, `jq`, `musl-dev`, `openssl`, `python3`, `rsync` and `tzdata`. The chroot checks require root inside the disposable container. Python runs the fixture driver outside the chroot.
 
 ```sh
 export CARGO_TARGET_DIR=/tmp/vmnook-target

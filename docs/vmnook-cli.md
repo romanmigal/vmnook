@@ -17,6 +17,8 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [Policy and recovery](#policy-and-recovery)
 - [Gateway setup](#gateway-setup)
 - [Access](#access)
+  - [Run a guest command](#run-a-guest-command)
+  - [Ask the configured model](#ask-the-configured-model)
   - [Owner SSH access](#owner-ssh-access)
   - [Local console](#local-console)
 - [Model setup](#model-setup)
@@ -40,6 +42,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`access reset-password`](#access)
 - [`access revoke`](#access)
 - [`acknowledge`](#start-stop-and-suspend)
+- [`ask`](#ask-the-configured-model)
 - [`audit log`](#inspect-vms)
 - [`backup copy`](#backups)
 - [`backup create`](#backups)
@@ -114,6 +117,8 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`policy recover`](#policy-and-recovery)
 - [`policy prune-snapshots`](#policy-and-recovery)
 - [`policy status`](#policy-and-recovery)
+- [`run`](#run-a-guest-command)
+- [`sh`](#run-a-guest-command)
 - [`slot assign`](#network-slots)
 - [`slot reconcile`](#network-slots)
 - [`slot release`](#network-slots)
@@ -325,6 +330,46 @@ sudo vmnook access reset-password demo-helper
 sudo vmnook access revoke demo-helper
 sudo vmnook access check
 ```
+
+### Run a guest command
+
+`run NAME COMMAND` is shorthand for `sh --start --suspend NAME COMMAND`. It starts or resumes the VM if needed, runs the command once and requests suspension even if the VM was already running.
+
+```sh
+sudo vmnook run demo 'df -h | head'
+```
+
+`sh [--start] [--suspend | --stop] NAME COMMAND` runs one Bash command as the VM's Linux user. Use single quotes to let the guest expand variables, pipes and redirects.
+
+```sh
+sudo vmnook sh demo 'df -h | head'
+sudo vmnook sh --start demo 'echo "$HOME"'
+sudo vmnook sh --start --suspend demo 'uname -m'
+sudo vmnook sh --stop demo 'df -h /'
+printf 'one\ntwo\n' | sudo vmnook sh demo 'wc -l'
+```
+
+By default the VM must be running. `--start` starts a stopped VM or resumes a suspended one and waits for readiness. It leaves a running VM in place.
+
+Choose at most one action after the command exits. `--suspend` saves the VM's state and `--stop` powers it off. Both apply even if the VM was already running or the command returned a nonzero status. The usual idle and queue checks apply. If the action fails, VMNook reports the error on stderr and returns the command's nonzero status, or the action's error code if the command succeeded.
+
+The command uses standard input, output and error without a TTY. It returns the guest command's exit status. VMNook protects the VM from stop and suspend while SSH connects and the guest takes its shell lock. If the shell does not start, VMNook skips the requested power action. It also skips the action on exit status 255 because SSH uses the same status for connection failures and a guest command that exits with 255.
+
+Immediately after resume, the shell may wait up to 35 seconds for the previous suspend lock to clear. This wait happens before Bash runs the command.
+
+`create` and `enroll` provision a separate shell key on the host. For a VM enrolled before this feature, stop it without an active snapshot, run `sudo vmnook enroll demo` once, then start it again. No owner key is required.
+
+### Ask the configured model
+
+`ask [--start] [--suspend | --stop] NAME PROMPT` runs one DeepSeek Harness task as the VM user. It uses the [configured model](#model-setup) and the same shell access and power controls as [`sh`](#run-a-guest-command). The VM must be running by default and stays running.
+
+```sh
+sudo vmnook ask demo 'What is 2 + 2?'
+sudo vmnook ask --start --suspend demo 'Explain the difference between $HOME and $PWD.'
+sudo vmnook ask --start --stop demo 'Summarize the README in my home directory.'
+```
+
+Pass the prompt as one quoted argument. VMNook sends it to `dsh headless` over stdin. The guest shell never expands the prompt. Harness can use tools with the VM user's permissions. Only the final answer goes to stdout. VMNook hides reasoning and intermediate messages and keeps errors on stderr. A missing, empty or non-string final answer is an error. The same power rules as `sh` apply after a failed task.
 
 ### Owner SSH access
 

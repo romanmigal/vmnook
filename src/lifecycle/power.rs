@@ -9,7 +9,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,17 @@ impl Vm<'_> {
             0o022,
             true,
         )?)?;
+        self.ssh_command(&row, key, known, operation, isolated)
+    }
+
+    fn ssh_command(
+        &self,
+        row: &Value,
+        key: &str,
+        known: &str,
+        operation: &str,
+        isolated: bool,
+    ) -> Result<Vec<String>> {
         let guest = row["guest"]
             .as_str()
             .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
@@ -98,6 +109,7 @@ impl Vm<'_> {
         arguments.extend([
             "-i".into(),
             key.into(),
+            "--".into(),
             format!("{}@{guest}", self.name),
             operation.into(),
         ]);
@@ -120,7 +132,7 @@ impl Vm<'_> {
         )?)
     }
 
-    pub(super) fn probe(&self, process: &Value) -> Result<bool> {
+    pub(super) fn probe(&self, process: &Value, report: bool) -> Result<bool> {
         let budget = self.options["probe_budget_seconds"].as_u64().unwrap_or(15);
         let started = Instant::now();
         let data = serde_json::to_vec(&json!({"budget":budget}))?;
@@ -156,15 +168,17 @@ impl Vm<'_> {
             }),
         )?;
         self.note_probe(result, process, now)?;
-        let count = sessions
-            .as_u64()
-            .map(|number| number.to_string())
-            .unwrap_or_else(|| "?".into());
-        println!(
-            "probe {}: {result} {elapsed:.2}/{budget}s sessions={count} ({:.0}%)",
-            self.name,
-            elapsed / budget as f64 * 100.0
-        );
+        if report {
+            let count = sessions
+                .as_u64()
+                .map(|number| number.to_string())
+                .unwrap_or_else(|| "?".into());
+            println!(
+                "probe {}: {result} {elapsed:.2}/{budget}s sessions={count} ({:.0}%)",
+                self.name,
+                elapsed / budget as f64 * 100.0
+            );
+        }
         Ok(result == "idle")
     }
 
@@ -262,8 +276,18 @@ impl Vm<'_> {
         Ok(generation)
     }
 
-    fn idle_stop(&self, suspend: bool) -> Result<Option<OwnerGuard>> {
+    fn idle_stop(
+        &self,
+        suspend: bool,
+        shell_process: Option<&Value>,
+    ) -> Result<Option<OwnerGuard>> {
         let state = self.reconcile()?;
+        if shell_process.is_some_and(|expected| expected != &state["process"]) {
+            return Err(Failure::refused(format!(
+                "{}: VM changed during the shell command; skipping the requested power action",
+                self.name
+            )));
+        }
         if state["phase"] == "stopped" && !suspend {
             self.prune_after_stop(&state);
             return Ok(None);
@@ -303,7 +327,7 @@ impl Vm<'_> {
             self.generation()?
         };
         self.guest_command("probe", false)?;
-        if !self.probe(process)? {
+        if !self.probe(process, shell_process.is_none())? {
             return Err(Failure::refused(if suspend {
                 format!(
                     "{}: guest is busy or the idle probe was inconclusive; wait and check sudo vmnook status {}",
@@ -498,11 +522,13 @@ impl Vm<'_> {
 
     fn owner_guard(&self) -> Result<Option<OwnerGuard>> {
         let path = self.state.join("ssh-admin.keys");
-        match platform::open_owned(&path, 0o077, true) {
-            Ok(keys) if keys.metadata()?.len() == 0 => return Ok(None),
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        let owners = match platform::open_owned(&path, 0o077, true) {
+            Ok(keys) => keys.metadata()?.len() != 0,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
+        };
+        if !owners && enrollment::shell_fingerprint(&self.state)?.is_none() {
+            return Ok(None);
         }
         let mut guard = OwnerGuard(
             Command::new("/usr/bin/ssh")
@@ -543,8 +569,119 @@ impl Drop for OwnerGuard {
     }
 }
 
+pub enum ShellAfter {
+    Suspend,
+    Stop,
+}
+
+pub enum GuestCommand<'a> {
+    Bash(&'a str),
+    Ask(&'a str),
+}
+
+pub fn shell(
+    host: &Host,
+    name: &str,
+    command: GuestCommand<'_>,
+    start: bool,
+    after: Option<ShellAfter>,
+) -> Result<u8> {
+    let mut ssh = Command::new("/usr/bin/ssh");
+    let script = match command {
+        GuestCommand::Bash(script) => script,
+        GuestCommand::Ask(prompt) => {
+            // Only the fixed launcher reaches Bash. Harness reads the prompt from stdin.
+            ssh.stdin(platform::stdin_bytes(prompt.as_bytes())?);
+            include_str!("ask.sh")
+        }
+    };
+    let vm = Vm::open(host, name)?;
+    let admission = if start {
+        platform::wake_lock(&vm.state)?
+    } else {
+        platform::try_lifecycle_lock(&vm.state, libc::LOCK_SH)?
+            .ok_or_else(|| Failure::refused(format!("{name}: lifecycle operation in progress")))?
+    };
+    vm.require_enrollment()?;
+    let key = enrollment::shell_identity(host, &vm.state, name)?;
+    if start && vm.reconcile()?["phase"] != "running" {
+        let _package = crate::install::release::vm_start_lock(host)?;
+        if !vm.start_and_wait_ready()? {
+            return Err(Failure::failed(format!(
+                "{name}: guest not ready; command not sent"
+            )));
+        }
+    }
+    let state = vm.state()?;
+    if state["phase"] != "running"
+        || vm.actual(false)? != (Power::Running, state["process"].clone())
+    {
+        return Err(Failure::refused(format!(
+            "{name}: start the VM first with sudo vmnook start {name}"
+        )));
+    }
+    let known = vm.options["ssh"]["known_hosts"]
+        .as_str()
+        .expect("verified enrollment");
+    let assignment = platform::assignment_read_lock(&host.vms)?;
+    let row = vm.assigned_under_lock()?;
+    // The guest login shell takes the shared idle lock before it starts Bash.
+    // Keep admission until Bash acknowledges that handoff, even without --stop.
+    let script = format!("printf '\\000' || exit 255\n{script}");
+    let args = vm.ssh_command(&row, &key, known, &script, true)?;
+    let mut child = ssh.env_clear().args(args).stdout(Stdio::piped()).spawn()?;
+    drop(assignment);
+    let mut output = child.stdout.take().unwrap();
+    let forwarded = (|| -> io::Result<bool> {
+        let mut ack = [0];
+        let acknowledged = output.read(&mut ack)? == 1 && ack == [0];
+        drop(admission);
+        if acknowledged {
+            let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+            io::copy(&mut output, &mut stdout)?;
+        }
+        Ok(acknowledged)
+    })();
+    drop(output);
+    if forwarded.is_err() {
+        let _ = child.kill();
+    }
+    let code = child.wait()?.code().unwrap_or(255) as u8;
+    if !forwarded? {
+        return if code == 0 {
+            Err(Failure::failed(
+                "Guest shell did not acknowledge the command",
+            ))
+        } else {
+            Ok(code)
+        };
+    }
+    let Some(after) = after else {
+        return Ok(code);
+    };
+    // OpenSSH also returns 255 on transport failure. Completion is uncertain.
+    if code == 255 {
+        return Ok(code);
+    }
+    let suspend = matches!(after, ShellAfter::Suspend);
+    if let Err(error) = stop_vm(&vm, suspend, false, Some(&state["process"])) {
+        if code == 0 {
+            return Err(error);
+        }
+        eprintln!("{}", error.message);
+    }
+    Ok(code)
+}
+
 pub fn stop(host: &Host, name: &str, suspend: bool, abandon: bool) -> Result<u8> {
     let vm = Vm::open(host, name)?;
+    stop_vm(&vm, suspend, abandon, None)?;
+    println!("{name}: {}", if suspend { "suspended" } else { "stopped" });
+    Ok(0)
+}
+
+fn stop_vm(vm: &Vm<'_>, suspend: bool, abandon: bool, shell_process: Option<&Value>) -> Result<()> {
+    let name = vm.name;
     let mode = if suspend {
         "suspend"
     } else if abandon {
@@ -581,7 +718,7 @@ pub fn stop(host: &Host, name: &str, suspend: bool, abandon: bool) -> Result<u8>
             }
             vm.retire_snapshot(&state)
         } else {
-            handoff = vm.idle_stop(suspend)?;
+            handoff = vm.idle_stop(suspend, shell_process)?;
             Ok(())
         }
     })();
@@ -589,9 +726,7 @@ pub fn stop(host: &Host, name: &str, suspend: bool, abandon: bool) -> Result<u8>
     // The guard was alive throughout the flush and full snapshot.
     drop(handoff);
     audit("lifecycle.stop", name, &result, json!({"mode":mode}));
-    result?;
-    println!("{name}: {}", if suspend { "suspended" } else { "stopped" });
-    Ok(0)
+    result
 }
 
 pub fn acknowledge(host: &Host, name: &str, interactive: bool) -> Result<u8> {

@@ -283,7 +283,7 @@ fn default_options(host: &Host, name: &str, class: &str) -> Result<Value> {
     }))
 }
 
-fn controller_key(host: &Host, identity: &str, allow_missing: bool) -> Result<Option<String>> {
+fn managed_key(host: &Host, identity: &str, allow_missing: bool) -> Result<Option<String>> {
     let missing = |path: &Path| {
         path.symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -296,9 +296,34 @@ fn controller_key(host: &Host, identity: &str, allow_missing: bool) -> Result<Op
     }
     key_pair(host, identity).map(Some).ok_or_else(|| {
         Failure::refused(format!(
-            "Missing, mismatched or unsafe controller key pair at {identity} and {identity}.pub"
+            "Missing, mismatched or unsafe SSH key pair at {identity} and {identity}.pub"
         ))
     })
+}
+
+pub(crate) fn shell_fingerprint(state: &Path) -> Result<Option<String>> {
+    let record = match platform::open_owned(&state.join("enrollment.json"), 0o077, true) {
+        Ok(file) => platform::read_json_from(file)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(record["inputs"]["shell_key"].as_str().map(str::to_owned))
+}
+
+pub(crate) fn shell_identity(host: &Host, state: &Path, name: &str) -> Result<String> {
+    let path = state.join("ssh-shell");
+    let identity = path_arg(&path)?;
+    let unavailable = || {
+        Failure::refused(format!(
+            "{name}: shell key unavailable; stop the VM and run sudo vmnook enroll {name}"
+        ))
+    };
+    let expected = shell_fingerprint(state)?.ok_or_else(unavailable)?;
+    let public = key_pair(host, identity).ok_or_else(unavailable)?;
+    if sha256(public.as_bytes()) != expected {
+        return Err(unavailable());
+    }
+    Ok(identity.to_owned())
 }
 
 fn paths(options: &Value) -> Result<(&str, &str)> {
@@ -338,7 +363,7 @@ pub fn create(host: &Host, args: &clap::ArgMatches) -> Result<u8> {
         let default = default_options(host, name, class)?;
         let options = configuration.get(name).unwrap_or(&default);
         let (identity, _) = paths(options)?;
-        controller_key(host, identity, !configuration.contains_key(name))?;
+        managed_key(host, identity, !configuration.contains_key(name))?;
         crate::factory::provision(
             host,
             name,
@@ -535,6 +560,7 @@ fn enroll(host: &Host, name: &str, invalidate: bool, detail: &mut Value) -> Resu
     let mut options = Value::Null;
     let mut metadata = Value::Null;
     let mut public = String::new();
+    let mut shell = String::new();
     let mut guest = String::new();
     stage("validate", &mut || {
         metadata = meta()?;
@@ -549,16 +575,27 @@ fn enroll(host: &Host, name: &str, invalidate: bool, detail: &mut Value) -> Resu
         let entry = configuration.get(name);
         options = entry.cloned().unwrap_or(fallback);
         let (identity, _) = paths(&options)?;
-        public = match controller_key(host, identity, entry.is_none())? {
+        public = match managed_key(host, identity, entry.is_none())? {
             Some(key) => key,
             None => generate_key(host, identity)?,
         };
+        let shell_path = directory.join("ssh-shell");
+        let shell_path = path_arg(&shell_path)?;
+        shell = match managed_key(host, shell_path, true)? {
+            Some(key) => key,
+            None => generate_key(host, shell_path)?,
+        };
+        if public == shell {
+            return Err(Failure::refused(
+                "The shell and controller keys must be distinct",
+            ));
+        }
         Ok(())
     })?;
     let (identity, hosts) = paths(&options)?;
     stage("guest", &mut || {
         close_control(name, metadata["guest"].as_str().unwrap_or("127.0.0.1"))?;
-        guest = enroll_guest(host, &root, &directory, name, &public)?;
+        guest = enroll_guest(host, &root, &directory, name, &public, &shell)?;
         Ok(())
     })?;
     stage("known_hosts", &mut || {
@@ -585,8 +622,11 @@ fn enroll(host: &Host, name: &str, invalidate: bool, detail: &mut Value) -> Resu
         check_units(host, name, true).map_err(Failure::refused)
     })?;
     stage("policy", &mut || initialize_policy(host, &root, name))?;
-    let inputs = json!({"identity":identity,"known_hosts":hosts,"controller_key":sha256(public.as_bytes()),
-                        "host_key":sha256(guest.as_bytes()),"helper_version":crate::guest::PROTOCOL_VERSION});
+    let inputs = json!({
+        "identity": identity, "known_hosts": hosts,
+        "controller_key": sha256(public.as_bytes()), "shell_key": sha256(shell.as_bytes()),
+        "host_key": sha256(guest.as_bytes()), "helper_version": crate::guest::PROTOCOL_VERSION
+    });
     stage("verify", &mut || {
         if crate::inspect::config(host)?.get(name) != Some(&options) {
             return Err(Failure::refused(
@@ -740,14 +780,14 @@ fn generate_key(host: &Host, path: &str) -> Result<String> {
     let key_path = Path::new(path);
     let parent = key_path
         .parent()
-        .ok_or_else(|| Failure::refused("Invalid controller key directory"))?;
+        .ok_or_else(|| Failure::refused("Invalid SSH key directory"))?;
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(parent)?;
     let info = parent.symlink_metadata()?;
     if !(info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0) {
-        return Err(Failure::refused("Unsafe controller key directory"));
+        return Err(Failure::refused("Unsafe SSH key directory"));
     }
     let staging = tempfile::Builder::new()
         .prefix(".vmnook-key-")
@@ -756,7 +796,7 @@ fn generate_key(host: &Host, path: &str) -> Result<String> {
     let public = staging.path().join("key.pub");
     let private_path = private
         .to_str()
-        .ok_or_else(|| Failure::refused("Invalid controller key path"))?;
+        .ok_or_else(|| Failure::refused("Invalid SSH key path"))?;
     let name = key_path.file_name().unwrap_or_default().to_string_lossy();
     checked(
         &host.ssh_keygen,
@@ -776,7 +816,7 @@ fn generate_key(host: &Host, path: &str) -> Result<String> {
     File::open(&public)?.set_permissions(fs::Permissions::from_mode(0o644))?;
     File::open(&private)?.sync_all()?;
     File::open(&public)?.sync_all()?;
-    let key = controller_key(host, private_path, false)?.expect("generated private key");
+    let key = managed_key(host, private_path, false)?.expect("generated private key");
     fs::hard_link(&private, key_path)?;
     if let Err(error) = fs::hard_link(&public, format!("{path}.pub")) {
         let original = private.metadata()?;
@@ -826,7 +866,14 @@ fn record_alias(host: &Host, hosts: &str, name: &str, key: &str) -> Result<()> {
     platform::write_atomic(hosts, &buffer, 0o600)
 }
 
-fn enroll_guest(host: &Host, vm: &Path, state: &Path, name: &str, public: &str) -> Result<String> {
+fn enroll_guest(
+    host: &Host,
+    vm: &Path,
+    state: &Path,
+    name: &str,
+    public: &str,
+    shell: &str,
+) -> Result<String> {
     with_guest_disk(host, vm, state, name, |mount| {
         let ssh = crate::install::guest_directory(mount, &["etc", "ssh"])?;
         let host_path = ssh.join("ssh_host_ed25519_key");
@@ -839,7 +886,7 @@ fn enroll_guest(host: &Host, vm: &Path, state: &Path, name: &str, public: &str) 
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        crate::install::managed::install(host, mount, name, public, owners)?;
+        crate::install::managed::install(host, mount, name, public, Some(shell), owners)?;
         Ok(host_key)
     })
 }

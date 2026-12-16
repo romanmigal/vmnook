@@ -83,6 +83,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         args.get_one::<PathBuf>("root").unwrap(),
         args.get_one::<String>("user").unwrap(),
         &key,
+        None,
         args.get_one::<PathBuf>("owner-keys").map(PathBuf::as_path),
     )?;
     Ok(0)
@@ -115,6 +116,7 @@ pub fn install(
     root: &Path,
     user: &str,
     public: &str,
+    shell_key: Option<&str>,
     owners: Option<&Path>,
 ) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
@@ -140,6 +142,12 @@ pub fn install(
     }
     let public = ed25519(public, false)?;
     let mut admin = String::new();
+    if let Some(key) = shell_key {
+        admin.push_str(&format!(
+            "restrict,command=\"vmnook-admin-shell\" {}\n",
+            ed25519(key, false)?
+        ));
+    }
     if let Some(owners) = owners {
         for line in key_file(owners, 0o077)?.lines() {
             admin.push_str(&format!(

@@ -47,7 +47,7 @@ jobs:
             -v "$RUNNER_TEMP/bundle:/output" \
             -e ARCH -e CARGO_TARGET_DIR=/tmp/target \
             -w /source rust:1.88.0-alpine3.22 sh -ec '
-              apk add --no-cache binutils busybox-static coreutils e2fsprogs e2fsprogs-extra musl-dev openssl python3 rsync tzdata
+              apk add --no-cache binutils busybox-static coreutils e2fsprogs e2fsprogs-extra jq musl-dev openssl python3 rsync tzdata
               cargo test --locked
               cargo build --locked --release --target "$ARCH-unknown-linux-musl" --bin vmnook
               install -m 755 "/tmp/target/$ARCH-unknown-linux-musl/release/vmnook" /output/vmnook

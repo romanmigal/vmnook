@@ -435,23 +435,32 @@ impl<'a> Vm<'a> {
         let mut slots = read_slots()?;
         let owners = slots.as_object_mut().unwrap();
         owners.retain(|_, process| self.host.alive(process));
+        let mut interrupted = Vec::new();
         for record in inspect::inventory(self.host)? {
             let name = record["name"].as_str().unwrap();
+            if owners.contains_key(name) {
+                continue;
+            }
             let registry = self.host.vms.join(name).join(".lifecycle/registry.json");
-            if let Ok(state) = platform::read_json(&registry)
-                && state["phase"]
-                    .as_str()
-                    .is_some_and(|phase| ACTIVE.contains(&phase))
-                && self.host.alive(&state["process"])
+            let Ok(state) = platform::read_json(&registry) else {
+                continue;
+            };
+            let phase = state["phase"].as_str().unwrap_or_default();
+            if ACTIVE.contains(&phase) && self.host.alive(&state["process"]) {
+                owners.insert(name.to_owned(), state["process"].clone());
+            } else if matches!(phase, "starting" | "restoring")
+                && !matches!(policy::confirmed_stopped(self.host, name), Ok(true))
             {
-                owners
-                    .entry(name)
-                    .or_insert_with(|| state["process"].clone());
+                // The controller can exit before it records the Firecracker PID.
+                // Count this VM without granting launch rights to a stale owner.
+                interrupted.push(name.to_owned());
             }
         }
         let limit = inspect::running_limit(&platform::read_json(&self.host.config)?)?;
-        if !owners.contains_key(self.name) && owners.len() >= usize::from(limit) {
-            let mut names: Vec<_> = owners.keys().map(String::as_str).collect();
+        let occupied = owners.len() + interrupted.len();
+        if !owners.contains_key(self.name) && occupied >= usize::from(limit) {
+            let mut names = interrupted;
+            names.extend(owners.keys().cloned());
             names.sort_unstable();
             return Err(Failure::refused(format!(
                 "VM limit reached ({limit}); slots held by: {}",
@@ -459,6 +468,21 @@ impl<'a> Vm<'a> {
             )));
         }
         Ok((lock, slots))
+    }
+
+    // Caller holds wake admission. Retry only the readiness check, never the payload.
+    fn start_and_wait_ready(&self) -> Result<bool> {
+        let result = self.start(None);
+        audit("lifecycle.start", self.name, &result, json!({}));
+        result?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !self.guest("ready", None, 25)?.status.success() {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Ok(true)
     }
 
     fn start(&self, capacity: Option<(File, Value)>) -> Result<()> {
@@ -499,7 +523,7 @@ impl<'a> Vm<'a> {
         if before_start["phase"] == "running" {
             return Ok(());
         }
-        let (_limit, mut slots) = match capacity {
+        let (limit, mut slots) = match capacity {
             Some(slots) => slots,
             None => self.available_slots()?,
         };
@@ -510,6 +534,7 @@ impl<'a> Vm<'a> {
             .ok_or_else(|| Failure::failed("Cannot identify the controller process"))?;
         slots[self.name] = this;
         platform::write_json(&path, &slots)?;
+        let mut limit = Some(limit);
         let result = (|| {
             let state = self.reconcile()?;
             if state["phase"] == "running" {
@@ -522,6 +547,20 @@ impl<'a> Vm<'a> {
                 "starting"
             };
             self.record(json!({"phase":phase,"idle_since":null}))?;
+            // The controller owns a slot and still holds per-VM admission.
+            // Serialize only network setup: those units need exclusive access
+            // to assignments, which the first restored guests need to read.
+            // Never make a completed restore wait for this queue to drain.
+            let setup = if phase == "restoring" {
+                drop(limit.take());
+                Some(platform::lock_file(
+                    &runtime_dir()?.join("restore-network.lock"),
+                    libc::LOCK_EX,
+                    true,
+                )?)
+            } else {
+                None
+            };
             self.systemctl(
                 &[
                     "restart",
@@ -529,6 +568,7 @@ impl<'a> Vm<'a> {
                 ],
                 60,
             )?;
+            drop(setup);
             self.systemctl(&["start", &self.unit], 60)?;
             if self.reconcile()?["phase"] != "running" {
                 return Err(Failure::failed(format!(
@@ -549,6 +589,16 @@ impl<'a> Vm<'a> {
             let _ = self.reconcile();
         }
         let current = self.state()?;
+        // Other controllers can have reserved, completed or failed meanwhile.
+        // Merge only our own result into the latest table under the same lock.
+        let _limit = match limit {
+            Some(lock) => lock,
+            None => {
+                let lock = lock_runtime_slots()?;
+                slots = read_slots()?;
+                lock
+            }
+        };
         if current["phase"]
             .as_str()
             .is_some_and(|phase| ACTIVE.contains(&phase))
@@ -655,18 +705,30 @@ pub fn capacity(host: &Host, count: Option<u8>) -> Result<u8> {
 
 fn read_slots() -> Result<Value> {
     let path = Path::new(RUNTIME).join("slots.json");
-    match platform::open_owned(&path, 0o077, true) {
-        Ok(file) => {
-            let data: Value = serde_json::from_reader(file)?;
-            if data.is_object() {
-                Ok(data)
-            } else {
-                Err(Failure::failed("Invalid runtime slot table"))
-            }
+    read_slots_with(|| platform::open_owned(&path, 0o077, false))
+}
+
+fn read_slots_with(mut open: impl FnMut() -> io::Result<File>) -> Result<Value> {
+    // Launch cannot wait for slots.lock: its parent holds it on cold boots.
+    // A concurrent atomic replacement can unlink our fd between open and stat.
+    for _ in 0..4 {
+        let file = match open() {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+            Err(error) => return Err(error.into()),
+        };
+        match file.metadata()?.nlink() {
+            0 => continue,
+            1 => {}
+            _ => return Err(Failure::failed("Unsafe hard links to runtime slot table")),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({})),
-        Err(error) => Err(error.into()),
+        let data = platform::read_json_from(file)?;
+        if !data.is_object() {
+            return Err(Failure::failed("Invalid runtime slot table"));
+        }
+        return Ok(data);
     }
+    Err(Failure::failed("Runtime slot table changed repeatedly"))
 }
 
 pub fn launch(host: &Host, name: &str) -> Result<u8> {
@@ -948,6 +1010,46 @@ pub(crate) fn firecracker_api(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_reopen_a_replaced_file_and_reject_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slots.json");
+        let open = || platform::open_owned(&path, 0o077, false);
+        assert_eq!(read_slots_with(open).unwrap(), json!({}));
+        platform::write_json(&path, &json!({"old":1})).unwrap();
+        let current = json!({"demo":["boot",9,"99"]});
+        let mut first = true;
+        let slots = read_slots_with(|| {
+            let file = open()?;
+            if first {
+                first = false;
+                platform::write_json(&path, &current).unwrap();
+            }
+            Ok(file)
+        })
+        .unwrap();
+        assert_eq!(slots, current);
+        fs::hard_link(&path, dir.path().join("alias")).unwrap();
+        assert!(read_slots_with(open).is_err());
+    }
+
+    #[test]
+    fn slots_do_not_retry_replacements_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slots.json");
+        platform::write_json(&path, &json!({})).unwrap();
+        let stale = platform::open_owned(&path, 0o077, true).unwrap();
+        platform::write_json(&path, &json!({})).unwrap();
+        let mut attempts = 0;
+        let result = read_slots_with(|| {
+            attempts += 1;
+            assert!(attempts <= 4);
+            stale.try_clone()
+        });
+        assert!(result.is_err());
+        assert!(attempts > 1);
+    }
 
     #[test]
     fn only_a_missing_registry_defaults_to_stopped() {

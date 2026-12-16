@@ -264,6 +264,8 @@ with tempfile.TemporaryDirectory() as temporary:
         "etc/vm-lifecycle/policy/fixture.json": b'{"digest":"fixture","key_epoch":7}\n',
         "srv/ssd/vms/fixture/.lifecycle/enrollment.json": b'{"state":"complete","version":2}\n',
         "srv/ssd/vms/fixture/.lifecycle/ssh-admin.keys": b"synthetic admin key\n",
+        "srv/ssd/vms/fixture/.lifecycle/ssh-shell": b"synthetic shell private key\n",
+        "srv/ssd/vms/fixture/.lifecycle/ssh-shell.pub": b"synthetic shell public key\n",
     }
     before = {path: inode_bytes(put(root, path, body, 0o600)) for path, body in protected.items()}
     proxy_path = "/etc/vmnook-model-proxy.json"

@@ -11,6 +11,18 @@ VMNook passed hardware checks on Raspberry Pi 4 (ARM64) and Intel Core i5 (x86_6
 - [CLI reference](docs/vmnook-cli.md) — commands, options and examples.
 - [Runbook](docs/runbook.md) — manage access, backups, updates and recovery.
 
+## From the host terminal
+
+After setup, [run a guest command](docs/vmnook-cli.md#run-a-guest-command) or [ask the configured model](docs/vmnook-cli.md#ask-the-configured-model). Replace `demo` with the VM name.
+
+```sh
+sudo vmnook sh --start demo 'df -h | head'
+sudo vmnook ask demo 'What is 2 + 2?'
+sudo vmnook run demo 'uptime'
+```
+
+`run` is shorthand for `sh --start --suspend`. It suspends an idle VM even if it was already running. For VMs enrolled before v0.2.11, follow the [shell key setup](docs/vmnook-cli.md#run-a-guest-command) first.
+
 ## Uninstall
 
 When you want to remove VMNook, run:

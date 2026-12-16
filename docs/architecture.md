@@ -35,7 +35,9 @@ The optional shared storage serves the same host directories over SMB to LAN cli
 
 ## Browser access and lifecycle
 
-A Gateway serves one VM on its own LAN HTTPS origin. A host-side account is bound to one VM. Gateway sessions are checked against that binding, and the [restricted Harness profile](lan-gateway.md#restricted-profile) limits browser RPCs and observation streams. Harness listens on guest loopback. The controller reaches it through a pinned SSH host key and a forced guest command. The controller key can run only the managed helper. The operator can authorize a separate, tracked shell key.
+A Gateway serves one VM on its own LAN HTTPS origin. A host-side account is bound to one VM. Gateway sessions are checked against that binding, and the [restricted Harness profile](lan-gateway.md#restricted-profile) limits browser RPCs and observation streams. Harness listens on guest loopback. The controller reaches it through a pinned SSH host key and a forced guest command. The controller key can run only the managed helper.
+
+Enrollment creates a separate Ed25519 key for [`vmnook sh`](vmnook-cli.md#run-a-guest-command) in the VM's root-only `.lifecycle/ssh-shell` file on the host. The guest accepts this key for the tracked user shell with no PTY or forwarding. The operator can also authorize owner keys for interactive SSH. Both kinds of shell take the same lock against stop and suspend.
 
 Opening the Gateway page or submitting a chat command can wake a VM. The Gateway shows progress while the guest starts and returns a retry page if the start fails. The controller admits work and checks for idleness before saving state. It rechecks admission before suspending so a request arriving during the check can cancel the stop or wait for wake. A failed connection after handoff can leave the request outcome uncertain. The operator checks the session before clearing that state.
 

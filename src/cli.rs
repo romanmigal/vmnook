@@ -110,6 +110,9 @@ impl Schema {
         if name == "versions" {
             command = command.mut_arg("verify_backup", |arg| arg.requires("preflight"));
         }
+        if matches!(name, "sh" | "ask") {
+            command = command.group(ArgGroup::new("after").args(["suspend", "stop"]));
+        }
         if name == "model" {
             command = command.subcommand(proxy::managed::command());
         }
@@ -130,6 +133,20 @@ impl Argument {
         }
         match self.kind.as_str() {
             "flag" => argument.action(ArgAction::SetTrue),
+            "shell_command" | "prompt" => {
+                let message = if self.kind == "prompt" {
+                    "Expected a non-empty prompt"
+                } else {
+                    "Expected a non-empty Bash command"
+                };
+                argument.value_parser(ValueParser::new(move |value: &str| {
+                    if value.trim().is_empty() {
+                        Err(message)
+                    } else {
+                        Ok(value.to_owned())
+                    }
+                }))
+            }
             "repeat" => argument.action(ArgAction::Append),
             "dns_names" => argument
                 .action(ArgAction::Append)
@@ -407,6 +424,29 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
                 }
                 _ => unreachable!("idle action"),
             }
+        }
+        Some((verb @ ("sh" | "run" | "ask"), args)) => {
+            use crate::lifecycle::power::{GuestCommand, ShellAfter, shell};
+            let command = if verb == "ask" {
+                GuestCommand::Ask(args.get_one::<String>("prompt").unwrap())
+            } else {
+                GuestCommand::Bash(args.get_one::<String>("command").unwrap())
+            };
+            let run = verb == "run";
+            let after = if run || args.get_flag("suspend") {
+                Some(ShellAfter::Suspend)
+            } else if args.get_flag("stop") {
+                Some(ShellAfter::Stop)
+            } else {
+                None
+            };
+            shell(
+                &host,
+                args.get_one::<String>("name").unwrap(),
+                command,
+                run || args.get_flag("start"),
+                after,
+            )
         }
         Some(("console", args)) => console::public(args.get_one::<String>("name").unwrap()),
         Some(("guest-password", args)) => {
