@@ -1838,25 +1838,29 @@ cat /tmp/model-response
     result = run("destroy", assigned, input=f"{assigned}\n")
     assert result.returncode == 3 and result.stderr == "Destroy cancelled\n", result
 
-    def destruction(answer):
+    def destruction(answer, name=assigned):
         master, slave = pty.openpty()
         try:
             os.write(master, f"{answer}\n".encode())
-            return run("destroy", assigned, stdin=slave)
+            return run("destroy", name, stdin=slave)
         finally:
             os.close(master)
             os.close(slave)
 
     result = destruction("another-vm")
     assert result.returncode == 3 and assigned_vm.is_dir(), result
+    assigned_policy = root / "etc/vm-lifecycle/policy" / f"{assigned}.json"
+    before_destroy = assigned_policy.read_bytes()
     interruption = root / "tmp/fail-destroy"
     interruption.touch()
     result = destruction(assigned)
     assert result.returncode == 1 and "systemctl disable" in result.stderr and assigned_vm.is_dir(), result
+    assert assigned_policy.read_bytes() == before_destroy
     interruption.unlink()
     result = destruction(assigned)
     assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: destroyed\n"), result
     assert not assigned_vm.exists() and assigned not in json.loads(config.read_text())["vms"]
+    assert not assigned_policy.exists()
     assert kept_backup.read_bytes() == b"backup" and kept_share.read_bytes() == b"share"
     before_manifest = (archived / "manifest.json").read_bytes()
     before_network = (archived / "metadata/vm/network.sh").read_bytes()
@@ -2120,7 +2124,51 @@ printf 'ext4 1234-5678\n'
     base_group = (root / "guest/etc/group").read_bytes()
     base_passwd = (root / "guest/etc/passwd").read_bytes()
     other_group = (guests[0] / "etc/group").read_bytes()
-    new_vm(root, "adm", 33, "test")
+    # admin setup provisions a test VM even when the previous adm was a member.
+    result = run("create", "adm", "--class", "member")
+    assert result.returncode == 0, result
+    adm_policy = root / "etc/vm-lifecycle/policy/adm.json"
+    original = adm_policy.read_bytes()
+    neighbour = adm_policy.with_name("from-release.json")
+    untouched = neighbour.read_bytes()
+    result = destruction("cancel", "adm")
+    assert result.returncode == 3 and adm_policy.read_bytes() == original, result
+    result = destruction("adm", "adm")
+    assert result.returncode == 0 and not adm_policy.exists(), result
+    [old_guest] = (root / "tmp").glob(".creating-adm-*")
+    old_guest.rename(root / "tmp/retired-adm")
+    result = run("create", "adm", "--class", "test")
+    assert result.returncode == 0 and "adm: enrollment complete" in result.stdout, result
+    assert json.loads(adm_policy.read_bytes())["key_epoch"] != json.loads(original)["key_epoch"]
+    assert run("policy", "check", "adm").returncode == 0
+    assert neighbour.read_bytes() == untouched
+
+    # A previous release could leave just the old policy. Do not silently
+    # accept a leftover Gateway, or reset policy when re-enrolling a live disk.
+    orphan = adm_policy.with_name("retired.json")
+    orphan.write_bytes(original)
+    orphan.chmod(0o600)
+    pending = put(root, "etc/harness-gateway/retired.setup", b"{}", 0o600)
+    result = run("create", "retired", "--class", "test")
+    assert result.returncode == 3 and "remaining Gateway access" in result.stderr, result
+    assert orphan.read_bytes() == original and not (root / "srv/ssd/vms/retired").exists()
+    pending.unlink()
+    result = run("create", "retired", "--class", "test")
+    assert result.returncode == 0 and "retired: enrollment complete" in result.stdout, result
+    assert json.loads(orphan.read_bytes())["key_epoch"] != json.loads(original)["key_epoch"]
+    assert run("policy", "check", "retired").returncode == 0
+    orphan.write_bytes(original)
+    result = run("enroll", "retired")
+    assert result.returncode == 3 and "policy mismatch" in result.stderr, result
+    assert orphan.read_bytes() == original and neighbour.read_bytes() == untouched
+
+    # The low-level factory keeps the assignment lock for an explicit slot.
+    legacy = adm_policy.with_name("explicit.json")
+    legacy.write_bytes(original)
+    legacy.chmod(0o600)
+    new_vm(root, "explicit", 33, "test")
+    assert not legacy.exists() and neighbour.read_bytes() == untouched
+
     [adm_guest] = (root / "tmp").glob(".creating-adm-*")
     adm_groups = {}
     for line in (adm_guest / "etc/group").read_text().splitlines():
@@ -2142,4 +2190,4 @@ printf 'ext4 1234-5678\n'
     assert (root / "guest/etc/group").read_bytes() == base_group
     assert (root / "guest/etc/passwd").read_bytes() == base_passwd
     assert (guests[0] / "etc/group").read_bytes() == other_group
-print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions, group collision and destroy retry pass")
+print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions, group collision, destroy retry and same-name recreation pass")

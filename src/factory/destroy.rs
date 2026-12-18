@@ -1,8 +1,11 @@
 use crate::{
     audit,
     cli::{Failure, Result},
-    enrollment, inspect,
+    enrollment,
+    identity::accounts,
+    inspect,
     platform::{self, Host},
+    policy,
 };
 use serde_json::{Map, Value, json};
 use std::fs::{self, File};
@@ -210,6 +213,40 @@ fn remove(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
+fn policy_path(host: &Host, name: &str) -> Result<Option<PathBuf>> {
+    let dir = accounts::policy_dir(host);
+    let path = dir.join(format!("{name}.json"));
+    if !existing(&path)? {
+        return Ok(None);
+    }
+    policy::state_file(&dir, name)?;
+    Ok(Some(path))
+}
+
+// Older versions left the policy behind on destroy. Only a fresh disk with no
+// remaining registration or grants may retire it. Enrollment never resets it.
+pub(super) fn retire_orphan_policy(host: &Host, name: &str) -> Result<()> {
+    let Some(path) = policy_path(host, name)? else {
+        return Ok(());
+    };
+    if inspect::config(host)?.contains_key(name) {
+        return Ok(());
+    }
+    let _users = accounts::writer_lock(host)?;
+    if accounts::accounts(host)?
+        .iter()
+        .any(|(_, user)| user.vms[0] == name)
+        || existing(&host.gateway.join(format!("{name}.json")))?
+        || existing(&host.gateway.join(format!("{name}.setup")))?
+        || existing(&host.gateway.join(format!("{name}.json.setup")))?
+    {
+        return Err(Failure::refused(format!(
+            "{name}: review the remaining Gateway access before reusing this name"
+        )));
+    }
+    remove(&path, false)
+}
+
 pub fn run(host: &Host, name: &str) -> Result<u8> {
     let result = (|| {
         if name == "root" || !inspect::vm_name(name) {
@@ -259,9 +296,10 @@ pub fn run(host: &Host, name: &str) -> Result<u8> {
             .ok_or_else(|| Failure::failed("Invalid lifecycle configuration"))?;
         let registration = Registration::new(host, vms, name)?;
         eligible(host, vms, name, &registration)?;
+        let policy = policy_path(host, name)?;
         let units = systemd_units(name);
         stop(host, name, &format!("harness-gateway@{name}.service"))?;
-        crate::identity::accounts::revoke_vm(host, name)?;
+        accounts::revoke_vm(host, name)?;
         for suffix in ["json", "setup", "json.setup"] {
             remove(&host.gateway.join(format!("{name}.{suffix}")), false)?;
         }
@@ -303,6 +341,9 @@ pub fn run(host: &Host, name: &str) -> Result<u8> {
             }
         }
         remove(&vm, true)?;
+        if let Some(path) = policy {
+            remove(&path, false)?;
+        }
         vms.remove(name);
         platform::write_json(&host.config, &config)
     })();

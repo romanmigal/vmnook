@@ -86,7 +86,7 @@ sudo vmnook slot reconcile 0
 >
 > A workspace has been decommissioned and you want to free its slot and permanently remove its local disk.
 
-`destroy` permanently removes the guest disk, units and Gateway access. Backups and shared folders are kept. Verify any backup you need before removal. For an assigned VM, while it is idle:
+`destroy` permanently removes the guest disk, units, host policy and Gateway access. Backups and shared folders are kept. Verify any backup you need before removal. For an assigned VM, while it is idle:
 
 ```bash
 sudo vmnook stop demo &&
@@ -95,6 +95,10 @@ sudo vmnook destroy demo
 ```
 
 For a suspended VM, first retire its snapshot with `sudo vmnook stop demo --abandon-snapshot`. Skip slot release if the VM is unassigned. The CLI shows the disk path and asks for the VM name.
+
+Starting with v0.2.13, a new VM can reuse the name of a deleted VM with a different class. If an earlier release left a valid policy file behind, `create` checks for existing registration and Gateway access before retiring it. The new VM gets a fresh policy epoch.
+
+If a previous attempt already created a disk and stopped at `policy mismatch`, the upgrade keeps that disk. Check `sudo vmnook status demo`, `sudo vmnook policy status demo` and `sudo vmnook access list --vm demo`. Verify the class, outbound rules and grants. Only for a stopped VM with the intended settings and no snapshots, run `sudo vmnook policy bump demo` followed by `sudo vmnook enroll demo`. For an interrupted administrator setup, substitute `adm` for `demo` and then rerun `sudo vmnook admin setup`.
 
 ### Reconcile the boot entry
 

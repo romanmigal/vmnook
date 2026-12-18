@@ -521,7 +521,7 @@ sudo vmnook template capture demo --name workspace-base
 sudo vmnook create demo-next --template /srv/ssd/template/workspace-base/template.ext4.gz
 ```
 
-`destroy NAME` **permanently deletes the VM disk and its local state**, removes its units and revokes Gateway access. Backups and shared storage are retained. Stop the VM, retire any active snapshot and release any slot first. The command displays the disk path and asks you to type the VM name.
+`destroy NAME` **permanently deletes the VM disk and its local state**, removes its units and host policy, and revokes Gateway access. Backups and shared storage are retained. A new VM using the same name gets a fresh policy epoch. Stop the VM, retire any active snapshot and release any slot first. The command displays the disk path and asks you to type the VM name.
 
 ```sh
 sudo vmnook stop demo && sudo vmnook slot release demo && sudo vmnook destroy demo

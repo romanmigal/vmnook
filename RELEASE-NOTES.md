@@ -1,5 +1,11 @@
 # VMNook release notes
 
+## v0.2.13 · 2026-12-18
+
+- Fix `policy mismatch` when reusing the name of a deleted VM. This includes `sudo vmnook admin setup` after removing a previous `adm` with a different class.
+- `destroy` now removes the VM's host policy. Creating a fresh VM can also retire a valid policy left by an older release after checking for existing registration and Gateway access. Existing disks still require policy review if their settings have changed.
+- If an earlier setup already created a disk and failed during enrollment, follow the [recovery steps](docs/runbook.md#remove-a-vm) before retrying setup.
+
 ## v0.2.12 · 2026-12-18
 
 - Add an optional DeepSeek administration VM with `sh ./vmnook-install.sh --with-admin` or run `sudo vmnook admin setup` on an upgraded host. Administration stays off until you configure it.

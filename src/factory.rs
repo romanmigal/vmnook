@@ -243,6 +243,7 @@ pub fn provision(
         assignment = Some(platform::assignment_lock(&host.vms)?);
         available()?;
     }
+    destroy::retire_orphan_policy(host, name)?;
     platform::rename_new(&staging, &destination)?;
     File::open(&host.vms)?.sync_all()?;
     publish_unit(&net_path, network_unit.as_bytes())?;
