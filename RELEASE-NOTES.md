@@ -1,5 +1,15 @@
 # VMNook release notes
 
+## v0.2.12 · 2026-12-18
+
+- Add an optional DeepSeek administration VM with `sh ./vmnook-install.sh --with-admin` or run `sudo vmnook admin setup` on an upgraded host. Administration stays off until you configure it.
+- Use `vmadm` in a terminal or sign in to `adm` through the shared Gateway portal. Review, edit and approve each host script before it runs as root. Share only the output you choose. Without a terminal, `vmadm` only previews the proposal.
+- Run a separate `adm` on each host or pair hosts with one controller. Paired hosts must use matching versions and CLI commands. Verify both certificate fingerprints before granting access.
+- Check a previously submitted operation by ID after reconnecting. The host audit log now works with older versions of systemd that reject timestamps with a UTC offset.
+- Rerun the release installer to upgrade. Sign in again after the Gateway restarts. If you already manage an `adm` VM, review its account, group and shared storage before granting it an operator. Existing sessions and local skill edits are preserved during adoption.
+
+[Setup guide](docs/quick-setup-guide.md#5-optional-admin-access) · [Command reference](docs/vmnook-cli.md#administer-hosts) · [Operations and recovery](docs/runbook.md#administer-hosts-from-the-adm-vm)
+
 ## v0.2.11 · 2026-12-16
 
 - Run one Bash command as the VM user with `sudo vmnook sh demo 'df -h | head'`. Use `sudo vmnook run demo 'df -h | head'` to start or resume the VM first and suspend it afterwards if idle.

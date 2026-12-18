@@ -1,3 +1,4 @@
+mod admin;
 mod alerts;
 mod audit;
 mod backup;

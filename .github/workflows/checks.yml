@@ -37,7 +37,13 @@ jobs:
         run: python3 scripts/test-check-anonymity.py
 
       - name: Python syntax
-        run: python3 -m py_compile scripts/*.py tests/*.py tests/fixtures/legacy/*.py
+        run: python3 -m py_compile scripts/*.py src/admin/*.py tests/*.py tests/fixtures/legacy/*.py
+
+      - name: Test administration, isolated approvals and peer authentication
+        run: |
+          python3 -B tests/admin_guest.py
+          python3 -B tests/admin_host.py
+          node --check src/admin/admin.js
 
       - name: Check wake from an open Harness tab
         run: node tests/wake_client.cjs
@@ -82,6 +88,7 @@ jobs:
               python3 tests/clean_root.py /work/dist/vmnook tests/fixtures/legacy/vm-disk-backup.py
               python3 tests/guest_protocol.py /work/dist/vmnook
               python3 tests/factory_protocol.py /work/dist/vmnook
+              python3 tests/admin_gateway.py /work/dist/vmnook
               python3 tests/console_protocol.py /work/dist/vmnook
               python3 tests/alert_sink.py /work/dist/vmnook
               python3 tests/template_capture.py /work/dist/vmnook

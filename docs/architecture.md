@@ -1,8 +1,8 @@
 # VMNook architecture
 
-VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux host with KVM and systemd. Each VM has its own Linux user, writable disk and Harness sessions. Members open Harness in a browser. The operator manages VMs from the host with [the VMNook CLI](vmnook-cli.md).
+VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux host with KVM and systemd. Each VM has its own Linux user, writable disk and Harness sessions. Members open Harness in a browser. The operator manages VMs from the host with [the VMNook CLI](vmnook-cli.md), and can optionally confirm host commands proposed from an `adm` guest.
 
-![VMNook architecture and alert delivery to Synology Web Station](images/architecture.svg)
+![VMNook architecture, optional host administration and alert delivery to Synology Web Station](images/architecture.svg)
 
 ## Host and storage
 
@@ -14,6 +14,8 @@ VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux ho
 | `/srv/ssd/backups/` | Committed generations of stopped VM disks, configuration and systemd units. |
 | `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle/` | Enrollment, idle and runtime limits, controller SSH keys and policy state. |
 | `/etc/harness-gateway/` | Per-VM HTTPS configuration, TLS files and the Gateway account store. |
+| `/etc/vmnook/admin/` | Optional host admin role and alias, grant, pinned peer certificates, host private key and the installed client checksum. Root-only. |
+| `/var/lib/vmnook/admin/` | Short-lived admin operation receipts in `jobs.sqlite` for checking results without repeating commands. |
 
 These paths are used by the shipped tooling. The host checks that the data volume is mounted before starting managed entry services. Firecracker runs as root in a systemd sandbox with CPU, task, device and filesystem limits. Its memory limit requires the host's cgroup memory controller. For host setup and the Firecracker build required on GICv2 hardware, see the [installation guide](runbook.md#installation) and [GICv2 build notes](firecracker-gicv2-build.md).
 
@@ -42,6 +44,14 @@ Enrollment creates a separate Ed25519 key for [`vmnook sh`](vmnook-cli.md#run-a-
 Opening the Gateway page or submitting a chat command can wake a VM. The Gateway shows progress while the guest starts and returns a retry page if the start fails. The controller admits work and checks for idleness before saving state. It rechecks admission before suspending so a request arriving during the check can cancel the stop or wait for wake. A failed connection after handoff can leave the request outcome uncertain. The operator checks the session before clearing that state.
 
 The controller reserves runtime capacity from the beginning of a start or restore until Firecracker exits. The default limit is two active VMs. Use [`vmnook capacity`](runbook.md#set-the-running-vm-limit) to set it from 1 to 64. At capacity, a new start is refused. Priority is used by the operator's forced suspend command. A suspend snapshot saves memory and device state against the existing disk and checks compatibility on resume. A backup restores the disk and configuration for a cold boot.
+
+## Host administration (optional)
+
+Host administration adds an `adm` guest that proposes Linux commands and an operator who reviews and confirms each script on the target host. The role is assigned on the host; a VM named `adm` has no rights by itself. See [setup](quick-setup-guide.md#5-optional-admin-access) and the [runbook](runbook.md#administer-hosts-from-the-adm-vm).
+
+- **Independent topology.** Each host has role `controller` and its own `adm` VM. Harness in the guest uses the `/vmadm` skill to write a script proposal to a same-user Unix socket and wait for an answer. The host polls the guest through the managed guest shell. The local operator confirms in the separate `/admin` panel on the shared portal or with `vmadm` under sudo, and Bash runs as root on that host. No host-to-host connection is required.
+- **Shared topology.** One controller host holds the single `adm` VM. Additional hosts have role `node` with only the host executor and `vmadm` client. Controller and node exchange self-signed public certificates manually, verify SHA-256 fingerprints over an independent channel and pin them for mutual TLS 1.3 on TCP port `18444`. The controller carries proposals and answers between Harness and a node. After approval the command runs on that node; the node allows only the controller Gateway operator and controller `sudo` user recorded when pairing. An unavailable or unpaired node is refused without fallback to another host.
+- **Confirmation and result path.** The guest tool never executes host commands. A pending plan is bound to the host alias, operator identity, login session, exact script, current grant and a fingerprint of VM and slot inventory, and expires after 180 seconds. Approval runs the Bash script as root in `/` with a clean environment in a transient systemd unit, `vmnook-admin-<id>`, separate from the Gateway portal. The target host rechecks the grant, expiry and inventory before starting it. Output is captured up to 32 KiB and shown to the operator; only the exit code and an excerpt the operator chooses go back to Harness. An approved worker survives a portal or transport restart, and its receipt is checked by operation ID. Host SSH keys, the control socket and approval authority remain on the host; guest **Allow once** does not approve a host script.
 
 ## Model traffic and monitoring
 

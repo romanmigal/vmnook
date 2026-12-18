@@ -365,6 +365,9 @@ fn report_usage(schema: &Schema, argv: &[OsString], error: &clap::Error) {
 
 fn dispatch(matches: &ArgMatches) -> Result<u8> {
     let host = Host::default();
+    if let Some(args) = matches.subcommand_matches("admin") {
+        return crate::admin::dispatch(args);
+    }
     if matches.subcommand_name() == Some("uninstall") {
         return install::release::uninstall();
     }
@@ -656,6 +659,7 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
     let mut command = schema
         .command("vmnook")
         .version(env!("CARGO_PKG_VERSION"))
+        .subcommand(crate::admin::command())
         .subcommand(guest::command())
         .subcommand(
             Command::new("host")
@@ -756,7 +760,11 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
             return 0;
         }
         Err(error) => {
-            report_usage(&schema, &argv, &error);
+            if argv.get(1).is_some_and(|name| name == "admin") {
+                let _ = error.print();
+            } else {
+                report_usage(&schema, &argv, &error);
+            }
             return 2;
         }
     };

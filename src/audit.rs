@@ -70,7 +70,9 @@ pub fn query(host: &Host, name: &str, input: &str) -> Result<u8> {
     let since = OffsetDateTime::now_utc()
         .checked_sub(time::Duration::seconds(seconds))
         .ok_or_else(|| Failure::failed("date value out of range"))?;
-    let since_text = timestamp(since, true);
+    // Older journalctl releases reject RFC 3339 offsets. Fetch from the
+    // start of this second and apply the precise cutoff below.
+    let since_text = format!("@{}", since.unix_timestamp());
     let gateway = format!("harness-gateway@{name}.service");
     let mut records = Vec::new();
     for (flag, source) in [("--unit", gateway.as_str()), ("--identifier", "vmnook")] {

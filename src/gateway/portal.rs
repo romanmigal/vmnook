@@ -7,13 +7,14 @@ use crate::{
 };
 use axum::{
     Form, Router,
+    body::to_bytes,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::BufReader;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -31,6 +32,23 @@ const LOGIN: &str = concat!(
     "<p><label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p>",
     "<button>Sign in</button></form>",
 );
+pub(super) const ADMIN_VM: &str = "adm";
+const ADMIN_BODY_LIMIT: usize = 96 << 10;
+const ADMIN_IDENTITY_LIMIT: usize = 8 << 10;
+const FORM_CSP: &[u8] = b"default-src 'none'; form-action 'self'; frame-ancestors 'none'";
+
+#[derive(Clone, Copy)]
+enum AdminAsset {
+    Html,
+    Js,
+    Css,
+}
+
+struct AdminSession {
+    operator: String,
+    session: String,
+    target: Endpoint,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,7 +229,10 @@ async fn handle(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+    if headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .is_some_and(|value| value.as_bytes() == FORM_CSP)
+    {
         // A successful form submission redirects to the same hostname on a different port.
         headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&format!(
             "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action https://{}:*", portal.hostname
@@ -220,24 +241,41 @@ async fn handle(
     response
 }
 
+fn portal_target(portal: &Portal, name: &str) -> Option<Endpoint> {
+    Endpoint::read(&portal.directory, name).filter(|target| {
+        target.hostname == portal.hostname
+            && target.socket.ip() == portal.socket.ip()
+            && target.socket.port() != portal.socket.port()
+    })
+}
+
 async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| request.uri().authority().map(|value| value.as_str()));
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (Some(host), None) => host.to_str().ok(),
+        (None, _) => request.uri().authority().map(|value| value.as_str()),
+        _ => None,
+    };
     if host != portal.origin.strip_prefix("https://") {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
     if request.uri().query().is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match (request.method(), request.uri().path()) {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    match (&method, path.as_str()) {
         (&Method::GET, "/" | "/login") => {
             return server::form(StatusCode::OK, "Sign in to VMNook", LOGIN);
         }
         (&Method::POST, "/login") => (),
         (_, "/" | "/login") => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        (&Method::GET, "/admin") => return admin_asset(portal, request, AdminAsset::Html).await,
+        (&Method::GET, "/admin.js") => return admin_asset(portal, request, AdminAsset::Js).await,
+        (&Method::GET, "/admin.css") => return admin_asset(portal, request, AdminAsset::Css).await,
+        (&Method::POST, "/admin") => return admin_post(portal, request).await,
+        (_, "/admin") => return method_not_allowed("GET, POST"),
+        (_, "/admin.js" | "/admin.css") => return method_not_allowed("GET"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     }
     if request
@@ -274,15 +312,20 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
     let Ok(_slot) = portal.logins.try_acquire() else {
         return unavailable();
     };
-    let Some(target) = Endpoint::read(&portal.directory, &values.vm).filter(|target| {
-        target.hostname == portal.hostname
-            && target.socket.ip() == portal.socket.ip()
-            && target.socket.port() != portal.socket.port()
-    }) else {
+    let Some(target) = portal_target(portal, &values.vm) else {
         return denied();
     };
     match sign_in(target, &values).await {
-        Ok(reply) => {
+        Ok(mut reply) => {
+            if values.vm == ADMIN_VM
+                && crate::admin::web_operator().as_deref() == Some(values.username.as_str())
+            {
+                let Ok(location) = HeaderValue::from_str(&format!("{}/admin", portal.origin))
+                else {
+                    return unavailable();
+                };
+                reply.headers_mut().insert(header::LOCATION, location);
+            }
             crate::audit::emit_as(
                 "auth.portal_signed_in",
                 &values.vm,
@@ -298,7 +341,7 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
     }
 }
 
-async fn sign_in(target: Endpoint, values: &SignIn) -> std::result::Result<Response, StatusCode> {
+fn pinned_client(target: &Endpoint) -> std::result::Result<reqwest::Client, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let file = platform::open_owned(&target.certificate, 0o022, false).map_err(|_| unavailable)?;
     let leaf = rustls_pemfile::certs(&mut BufReader::new(file))
@@ -306,14 +349,19 @@ async fn sign_in(target: Endpoint, values: &SignIn) -> std::result::Result<Respo
         .transpose()
         .map_err(|_| unavailable)?
         .ok_or(unavailable)?;
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .no_proxy()
         .resolve(&target.hostname, target.socket)
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(setup::pinned_tls(leaf))
         .build()
-        .map_err(|_| unavailable)?;
+        .map_err(|_| unavailable)
+}
+
+async fn sign_in(target: Endpoint, values: &SignIn) -> std::result::Result<Response, StatusCode> {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let client = pinned_client(&target)?;
     let upstream = client
         .post(format!("{}/login", target.url))
         .header(header::HOST, target.url.strip_prefix("https://").unwrap())
@@ -359,4 +407,627 @@ async fn sign_in(target: Endpoint, values: &SignIn) -> std::result::Result<Respo
         .headers_mut()
         .insert(header::SET_COOKIE, cookie.clone());
     Ok(reply)
+}
+
+fn method_not_allowed(allow: &'static str) -> Response {
+    let mut reply = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    reply
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    reply
+}
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn render_admin_html(workspace_origin: &str) -> String {
+    let escaped = escape_html(workspace_origin.trim_end_matches('/'));
+    include_str!("../admin/index.html").replace("__WORKSPACE_ORIGIN__", &escaped)
+}
+
+fn admin_security(reply: &mut Response, workspace_origin: &str) {
+    let workspace_origin = workspace_origin.trim_end_matches('/');
+    reply.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&format!(
+            "default-src 'self'; frame-src {workspace_origin}; frame-ancestors 'none'"
+        ))
+        .expect("validated workspace origin"),
+    );
+    reply
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    reply.headers_mut().insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+}
+
+fn admin_json_error(status: StatusCode, message: &str) -> Response {
+    let body = serde_json::to_vec(&json!({"error": message})).unwrap_or_default();
+    let mut reply = (status, body).into_response();
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    reply
+}
+
+fn status_message(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::UNAUTHORIZED => "Unauthorized",
+        StatusCode::FORBIDDEN => "Forbidden",
+        StatusCode::NOT_FOUND => "Not found",
+        StatusCode::PAYLOAD_TOO_LARGE => "Request body too large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "Expected application/json",
+        _ => "Admin temporarily unavailable",
+    }
+}
+
+fn single_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut found = None;
+    for header in headers.get_all(header::COOKIE) {
+        let header = header.to_str().ok()?;
+        for part in header.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (key, value) = part.split_once('=')?;
+            let key = key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            if key != name {
+                continue;
+            }
+            if found.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+            {
+                return None;
+            }
+            found = Some(value.to_owned());
+        }
+    }
+    found
+}
+
+fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
+fn strict_origin(headers: &HeaderMap, expected: &str) -> bool {
+    one_header(headers, header::ORIGIN.as_str()) == Some(expected)
+}
+
+fn strict_json_type(headers: &HeaderMap) -> bool {
+    let Some(value) = one_header(headers, header::CONTENT_TYPE.as_str()) else {
+        return false;
+    };
+    let mut parts = value.split(';');
+    if !parts
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(parameter) => {
+            parameter.trim().eq_ignore_ascii_case("charset=utf-8") && parts.next().is_none()
+        }
+    }
+}
+
+fn fetch_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return Some(None);
+    }
+    Some(value.to_str().ok())
+}
+
+fn strict_fetch(headers: &HeaderMap) -> bool {
+    if let Some(site) = fetch_header(headers, "sec-fetch-site")
+        && !site.is_some_and(|site| site == "same-origin")
+    {
+        return false;
+    }
+    if let Some(mode) = fetch_header(headers, "sec-fetch-mode")
+        && !mode.is_some_and(|mode| matches!(mode, "cors" | "same-origin"))
+    {
+        return false;
+    }
+    if let Some(destination) = fetch_header(headers, "sec-fetch-dest")
+        && !destination.is_some_and(|destination| destination == "empty")
+    {
+        return false;
+    }
+    true
+}
+
+async fn admin_session(
+    portal: &Portal,
+    headers: &HeaderMap,
+) -> std::result::Result<AdminSession, StatusCode> {
+    let target = portal_target(portal, ADMIN_VM).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let cookie_name =
+        session_cookie_name(&target.url, ADMIN_VM).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let token = single_cookie(headers, &cookie_name).ok_or(StatusCode::UNAUTHORIZED)?;
+    let operator = crate::admin::web_operator().ok_or(StatusCode::NOT_FOUND)?;
+    verify_admin_identity(&target, &cookie_name, &token, &operator).await?;
+    Ok(AdminSession {
+        operator,
+        session: identity::sha256(token.as_bytes()),
+        target,
+    })
+}
+
+async fn verify_admin_identity(
+    target: &Endpoint,
+    cookie_name: &str,
+    token: &str,
+    operator: &str,
+) -> std::result::Result<(), StatusCode> {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let client = pinned_client(target).map_err(|_| unavailable)?;
+    let authority = target.url.strip_prefix("https://").ok_or(unavailable)?;
+    let mut upstream = client
+        .get(format!("{}/_vmnook/admin-identity", target.url))
+        .header(header::HOST, authority)
+        .header(header::COOKIE, format!("{cookie_name}={token}"))
+        .send()
+        .await
+        .map_err(|_| unavailable)?;
+    match upstream.status() {
+        StatusCode::OK => (),
+        StatusCode::UNAUTHORIZED => return Err(StatusCode::UNAUTHORIZED),
+        StatusCode::FORBIDDEN => return Err(StatusCode::FORBIDDEN),
+        _ => return Err(unavailable),
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = upstream.chunk().await.map_err(|_| unavailable)? {
+        if body.len().saturating_add(chunk.len()) > ADMIN_IDENTITY_LIMIT {
+            return Err(unavailable);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let identity: Value = serde_json::from_slice(&body).map_err(|_| unavailable)?;
+    if identity.get("vm").and_then(Value::as_str) != Some(ADMIN_VM)
+        || identity.get("operator").and_then(Value::as_str) != Some(operator)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+async fn admin_asset(portal: &Portal, request: Request, asset: AdminAsset) -> Response {
+    let session = match admin_session(portal, request.headers()).await {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    let workspace_origin = session.target.url.trim_end_matches('/');
+    if super::origin(workspace_origin).is_none() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let (content_type, body) = match asset {
+        AdminAsset::Html => (
+            "text/html; charset=utf-8",
+            render_admin_html(workspace_origin),
+        ),
+        AdminAsset::Js => (
+            "text/javascript; charset=utf-8",
+            include_str!("../admin/admin.js").to_owned(),
+        ),
+        AdminAsset::Css => (
+            "text/css; charset=utf-8",
+            include_str!("../admin/admin.css").to_owned(),
+        ),
+    };
+    let mut reply = (StatusCode::OK, body).into_response();
+    reply
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    admin_security(&mut reply, workspace_origin);
+    reply
+}
+
+async fn admin_post(portal: &Portal, request: Request) -> Response {
+    let headers = request.headers().clone();
+    if !strict_origin(&headers, &portal.origin) || !strict_fetch(&headers) {
+        return admin_json_error(StatusCode::FORBIDDEN, status_message(StatusCode::FORBIDDEN));
+    }
+    if !strict_json_type(&headers) || headers.contains_key(header::CONTENT_ENCODING) {
+        return admin_json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            status_message(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        );
+    }
+    // Revalidate the live login after receiving the complete request. A
+    // stalled upload must not keep an old session authorized.
+    let body = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        to_bytes(request.into_body(), ADMIN_BODY_LIMIT),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body.to_vec(),
+        Ok(Err(_)) => return admin_json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large"),
+        Err(_) => return admin_json_error(StatusCode::REQUEST_TIMEOUT, "Request timed out"),
+    };
+    let session = match admin_session(portal, &headers).await {
+        Ok(session) => session,
+        Err(status) => return admin_json_error(status, status_message(status)),
+    };
+    let workspace_origin = session.target.url.trim_end_matches('/').to_owned();
+    if super::origin(&workspace_origin).is_none() {
+        return admin_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            status_message(StatusCode::SERVICE_UNAVAILABLE),
+        );
+    }
+    let AdminSession {
+        operator, session, ..
+    } = session;
+    let result =
+        tokio::task::spawn_blocking(move || crate::admin::web(&operator, &session, &body)).await;
+    let mut reply = match result {
+        Ok(Ok(body)) => {
+            let mut reply = (StatusCode::OK, body).into_response();
+            reply.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            reply
+        }
+        Ok(Err(error)) => {
+            let status = if error.is_refused() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            admin_json_error(status, &error.message)
+        }
+        Err(_) => admin_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Admin request failed"),
+    };
+    admin_security(&mut reply, &workspace_origin);
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, Bytes};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_portal() -> (tempfile::TempDir, Portal) {
+        let directory = tempfile::tempdir().unwrap();
+        let config = json!({
+            "origin": "https://localhost:9443",
+            "listen": "127.0.0.1",
+            "certificate": "/nonexistent/host.crt",
+            "key": "/nonexistent/host.key",
+        });
+        let path = directory.path().join("adm.json");
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let portal = Portal {
+            directory: directory.path().to_owned(),
+            hostname: "localhost".into(),
+            socket: "127.0.0.1:8440".parse().unwrap(),
+            origin: "https://localhost:8440".into(),
+            logins: Semaphore::new(2),
+        };
+        (directory, portal)
+    }
+
+    fn admin_request(method: Method, path: &str) -> axum::http::request::Builder {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "localhost:8440")
+    }
+
+    async fn response_status(portal: &Portal, request: Request) -> (StatusCode, HeaderMap, Bytes) {
+        let response = route(portal, "127.0.0.1:1".parse().unwrap(), request).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn admin_assets_are_closed_to_unauthenticated_and_duplicate_cookies() {
+        let (_directory, portal) = test_portal();
+        let name = session_cookie_name("https://localhost:9443", ADMIN_VM).unwrap();
+        for path in ["/admin", "/admin.js", "/admin.css"] {
+            let (status, _, body) = response_status(
+                &portal,
+                admin_request(Method::GET, path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(body.is_empty());
+
+            let (status, _, _) = response_status(
+                &portal,
+                admin_request(Method::GET, path)
+                    .header(header::COOKIE, "other=value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+            let duplicate = format!("{name}=one; {name}=two");
+            let (status, _, _) = response_status(
+                &portal,
+                admin_request(Method::GET, path)
+                    .header(header::COOKIE, format!("{name}=one"))
+                    .header(header::COOKIE, format!("{name}=two"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+            let (status, _, _) = response_status(
+                &portal,
+                admin_request(Method::GET, path)
+                    .header(header::COOKIE, duplicate)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_post_rejects_ambiguous_and_cross_origin_requests() {
+        let (_directory, portal) = test_portal();
+        let origin = "https://localhost:8440";
+        let cases = [
+            (None, Some("application/json"), None, StatusCode::FORBIDDEN),
+            (
+                Some("null"),
+                Some("application/json"),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("https://localhost:9999"),
+                Some("application/json"),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("https://localhost:8440"),
+                Some("application/json"),
+                Some("cross-site"),
+                StatusCode::FORBIDDEN,
+            ),
+            (Some(origin), None, None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                Some(origin),
+                Some("text/plain"),
+                None,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                Some(origin),
+                Some("application/json; charset=utf-16"),
+                None,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+        ];
+        for (request_origin, content_type, fetch_site, expected) in cases {
+            let mut builder = admin_request(Method::POST, "/admin");
+            if let Some(value) = request_origin {
+                builder = builder.header(header::ORIGIN, value);
+            }
+            if let Some(value) = content_type {
+                builder = builder.header(header::CONTENT_TYPE, value);
+            }
+            if let Some(value) = fetch_site {
+                builder = builder.header("sec-fetch-site", value);
+            }
+            let (status, _, body) =
+                response_status(&portal, builder.body(Body::from("{}")).unwrap()).await;
+            assert_eq!(
+                status, expected,
+                "headers: {request_origin:?} {content_type:?} {fetch_site:?}"
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"].is_string(),
+                true
+            );
+        }
+
+        let (status, _, _) = response_status(
+            &portal,
+            admin_request(Method::POST, "/admin")
+                .header(header::ORIGIN, origin)
+                .header(header::ORIGIN, "https://other.invalid")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = response_status(
+            &portal,
+            admin_request(Method::POST, "/admin")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let (status, _, _) = response_status(
+            &portal,
+            admin_request(Method::POST, "/admin")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_post_is_closed_without_a_current_session() {
+        let (_directory, portal) = test_portal();
+        let builder = |cookie: Option<String>| {
+            let mut request = admin_request(Method::POST, "/admin")
+                .header(header::ORIGIN, "https://localhost:8440")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-dest", "empty");
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            request.body(Body::from("{}")).unwrap()
+        };
+        let (status, headers, body) = response_status(&portal, builder(None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            headers[header::CONTENT_TYPE].to_str().unwrap(),
+            "application/json"
+        );
+        assert_eq!(body.as_ref(), br#"{"error":"Unauthorized"}"#);
+
+        let name = session_cookie_name("https://localhost:9443", ADMIN_VM).unwrap();
+        let (status, _, _) =
+            response_status(&portal, builder(Some(format!("{name}=one; {name}=two")))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_routes_reject_wrong_host_query_and_methods() {
+        let (_directory, portal) = test_portal();
+        let (status, _, _) = response_status(
+            &portal,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/admin")
+                .header(header::HOST, "other.invalid:8440")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+
+        let (status, _, _) = response_status(
+            &portal,
+            admin_request(Method::GET, "/admin?x=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, headers, _) = response_status(
+            &portal,
+            admin_request(Method::PUT, "/admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers[header::ALLOW].to_str().unwrap(), "GET, POST");
+
+        let (status, headers, _) = response_status(
+            &portal,
+            admin_request(Method::DELETE, "/admin.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers[header::ALLOW].to_str().unwrap(), "GET");
+
+        let (status, _, _) = response_status(
+            &portal,
+            admin_request(Method::GET, "/admin/extra")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn admin_html_replaces_placeholder_without_a_trailing_slash() {
+        let html = render_admin_html("https://localhost:9443/");
+        assert!(!html.contains("__WORKSPACE_ORIGIN__"));
+        assert!(html.contains("https://localhost:9443"));
+        assert!(!html.contains("https://localhost:9443/"));
+        assert_eq!(escape_html("a&\"'<>"), "a&amp;&quot;&#x27;&lt;&gt;");
+    }
+
+    #[test]
+    fn admin_security_headers_use_the_exact_workspace_origin() {
+        let mut reply = StatusCode::OK.into_response();
+        admin_security(&mut reply, "https://localhost:9443/");
+        assert_eq!(
+            reply.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap(),
+            "default-src 'self'; frame-src https://localhost:9443; frame-ancestors 'none'"
+        );
+        assert_eq!(
+            reply.headers()[header::X_FRAME_OPTIONS].to_str().unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            reply.headers()["cross-origin-resource-policy"]
+                .to_str()
+                .unwrap(),
+            "same-origin"
+        );
+    }
+
+    #[test]
+    fn single_cookie_rejects_duplicates_and_malformed_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "other=1".parse().unwrap());
+        headers.append(header::COOKIE, "session=value".parse().unwrap());
+        assert_eq!(single_cookie(&headers, "session").as_deref(), Some("value"));
+        headers.append(header::COOKIE, "session=second".parse().unwrap());
+        assert_eq!(single_cookie(&headers, "session"), None);
+
+        let mut malformed = HeaderMap::new();
+        malformed.insert(header::COOKIE, "session".parse().unwrap());
+        assert_eq!(single_cookie(&malformed, "session"), None);
+    }
 }

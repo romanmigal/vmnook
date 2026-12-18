@@ -1,0 +1,9 @@
+#!/bin/sh
+# The installed controller owns the prompts and the exact code to be run.
+case "$1" in
+    -h|--help) exec /usr/local/bin/vmnook admin terminal --help ;;
+esac
+if [ "$(id -u)" -eq 0 ]; then
+    exec /usr/local/bin/vmnook admin terminal "$@"
+fi
+exec /usr/bin/sudo -- /usr/local/bin/vmnook admin terminal "$@"

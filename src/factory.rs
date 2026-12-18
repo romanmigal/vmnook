@@ -428,10 +428,27 @@ fn configure_guest(
         }
         fs::set_permissions(&devnull, Permissions::from_mode(0o666))?;
     }
-    checked(
-        tools.chroot,
-        &[guest, "/usr/sbin/useradd", "-m", "-s", "/bin/bash", name],
-    )?;
+    if name == "adm" {
+        checked(tools.chroot, &[guest, "/usr/sbin/groupadd", "vm-adm"])?;
+        checked(
+            tools.chroot,
+            &[
+                guest,
+                "/usr/sbin/useradd",
+                "-m",
+                "-s",
+                "/bin/bash",
+                "-g",
+                "vm-adm",
+                name,
+            ],
+        )?;
+    } else {
+        checked(
+            tools.chroot,
+            &[guest, "/usr/sbin/useradd", "-m", "-s", "/bin/bash", name],
+        )?;
+    }
     if let Some(password) = password {
         let mut child = Process::new(tools.chroot)
             .args([guest, "/usr/sbin/chpasswd"])

@@ -31,6 +31,10 @@ The CLI reads the host journal's `vmnook` tag and structured audit lines from `h
 
 A record is one JSON object with `schema`, UTC `timestamp`, `event`, `actor`, `environment`, `source`, `outcome`, `reason` and `detail`. The actor is a principal, `operator` or `system`. The environment is the VM or `host`. The source is the peer address when available. Details identify actions, modes and generation IDs. For Gateway start refusals caused by capacity, `limit` is the configured maximum and `holders` is the number of occupied runtime slots. Invalid-session events are rate-limited per source and principal. Full software updates and controller-key replacement have no dedicated event.
 
+### Host administration events
+
+`vmnook admin` records proposals, approvals, cancellations, dispatch failures and completions in the host journal. Run `sudo vmnook audit log --vm host --since 24h` and look for `admin.*` events. Each record identifies the actor (`web:OPERATOR` or `cli:SUDO_USER`). The `detail` object gives the target alias, operation ID and final exit code when available. The journal omits scripts and captured output. The host keeps private receipts in `/var/lib/vmnook/admin/jobs.sqlite` and prunes entries older than 24 hours on the next access.
+
 ## 5. Retention and storage
 
 Enable persistent journald and size it for the 90-day retention target. Journal size limits can rotate records earlier. The CLI queries the local journal, even when forwarding is configured.

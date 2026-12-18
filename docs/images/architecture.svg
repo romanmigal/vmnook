@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="652" viewBox="0 0 1120 652" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="860" viewBox="0 0 1120 860" role="img" aria-labelledby="title description">
   <title id="title">VMNook architecture</title>
-  <desc id="description">Amber marks VMNook code, including the example alert.php receiver. A per-VM HTTPS Gateway connects the member browser to DeepSeek Harness inside a Firecracker guest through the lifecycle controller. Guests use shared storage and optional model routes. The host internet proxy forwards HTTP and HTTPS to public websites allowed by an --only grant. The host checks VM health and backups and sends JSON alerts to Synology Web Station, which appends them to alerts.jsonl.</desc>
+  <desc id="description">Amber marks VMNook code, including the example alert.php receiver. A per-VM HTTPS Gateway connects the member browser to DeepSeek Harness inside a Firecracker guest through the lifecycle controller. Guests use shared storage and optional model routes. The host internet proxy forwards HTTP and HTTPS to public websites allowed by an --only grant. The host checks VM health and backups and sends JSON alerts to Synology Web Station, which appends them to alerts.jsonl. An optional admin VM proposes host commands; an independent controller confirms on the same host, while a shared controller reaches paired nodes over mutual TLS on TCP 18444 and commands run on the target host. Only the exit code and an operator-chosen excerpt return to Harness.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
@@ -23,9 +23,13 @@
     .dashed { stroke-dasharray: 6 4; }
     .edge-label { font-size: 14px; fill: #334155; }
     .alert-label { fill: #115e59; }
+    .admin-head { font-size: 13px; font-weight: 700; fill: #17233c; }
+    .admin-sub { font-size: 11px; fill: #475569; }
+    .box-title { font-size: 13px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
+    .box-detail { font-size: 11px; text-anchor: middle; dominant-baseline: middle; fill: #334155; }
   </style>
 
-  <rect width="1120" height="652" rx="14" fill="#f8fafc"/>
+  <rect width="1120" height="860" rx="14" fill="#f8fafc"/>
   <rect x="24" y="111" width="1072" height="378" rx="12" fill="#eef4fb" stroke="#b4c6de"/>
   <text class="zone-title" x="36" y="135">VMNook host</text>
   <rect x="24" y="512" width="198" height="128" rx="12" fill="#eaf7f4" stroke="#8ac4bc"/>
@@ -175,4 +179,65 @@
   <!-- Legend -->
   <rect class="project-box" x="868" y="615" width="25" height="20" rx="4"/>
   <text class="zone-title" x="903" y="630">VMNook code and scripts</text>
+
+  <!-- Optional host administration -->
+  <rect x="24" y="660" width="1072" height="184" rx="12" fill="#eef4fb" stroke="#b4c6de"/>
+  <text class="zone-title" x="36" y="684">Optional host administration (adm)</text>
+  <line x1="558" y1="696" x2="558" y2="828" stroke="#b4c6de" stroke-width="1.2"/>
+
+  <text class="admin-head" x="44" y="707">Independent: each host has its own adm</text>
+  <text class="admin-sub" x="44" y="722">The admin VM proposes a script; the operator confirms it on the same host.</text>
+  <g class="edge">
+    <path d="M 184 757 H 204"/>
+    <path d="M 352 757 H 374"/>
+  </g>
+  <g class="edge">
+    <path class="dashed" d="M 455 780 V 800 H 112 V 784"/>
+  </g>
+  <g class="project-box">
+    <rect x="44" y="734" width="136" height="46" rx="8"/>
+    <rect x="212" y="734" width="136" height="46" rx="8"/>
+  </g>
+  <g class="node-box">
+    <rect x="380" y="734" width="150" height="46" rx="8"/>
+  </g>
+  <g class="box-title">
+    <text x="112" y="751">adm VM</text>
+    <text x="280" y="751">Host confirmation</text>
+    <text x="455" y="751">Target host Bash</text>
+  </g>
+  <g class="box-detail">
+    <text x="112" y="768">Harness + /vmadm</text>
+    <text x="280" y="768">portal panel / vmadm</text>
+    <text x="455" y="768">as root after approval</text>
+    <text x="280" y="820">Exit code and operator-chosen excerpt return to Harness</text>
+  </g>
+
+  <text class="admin-head" x="578" y="707">Shared: one adm, paired nodes</text>
+  <text class="admin-sub" x="578" y="722">Mutual TLS on TCP 18444 with pinned certificates; node checks allowlist.</text>
+  <g class="edge">
+    <path d="M 702 757 H 722"/>
+    <path d="M 862 757 H 882"/>
+  </g>
+  <g class="edge">
+    <path class="dashed" d="M 973 780 V 800 H 638 V 784"/>
+  </g>
+  <g class="project-box">
+    <rect x="578" y="734" width="120" height="46" rx="8"/>
+    <rect x="728" y="734" width="130" height="46" rx="8"/>
+  </g>
+  <g class="node-box">
+    <rect x="888" y="734" width="170" height="46" rx="8"/>
+  </g>
+  <g class="box-title">
+    <text x="638" y="751">Controller adm VM</text>
+    <text x="793" y="751">Controller approval</text>
+    <text x="973" y="751">Paired node Bash</text>
+  </g>
+  <g class="box-detail">
+    <text x="638" y="768">Harness + /vmadm</text>
+    <text x="793" y="768">portal panel / vmadm</text>
+    <text x="973" y="768">runs only on named node</text>
+    <text x="793" y="820">Node result and chosen excerpt return through the controller</text>
+  </g>
 </svg>

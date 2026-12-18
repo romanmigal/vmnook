@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VMNook · Host administration</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script defer src="/admin.js"></script>
+</head>
+<body>
+  <main>
+    <iframe title="DeepSeek Harness" src="__WORKSPACE_ORIGIN__" sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"></iframe>
+    <aside aria-label="Host operations">
+      <header><strong>VMNook</strong><span>Host administration</span></header>
+      <label for="host">Target host</label>
+      <select id="host" disabled></select>
+      <p role="status" id="notice">Checking your access…</p>
+      <button id="check" hidden>Review next command</button>
+      <section id="review" hidden>
+        <h1>Review script</h1>
+        <p id="scope"></p>
+        <textarea id="command" spellcheck="false" autocapitalize="off" autocomplete="off" dir="ltr" readonly aria-label="Script to review"></textarea>
+        <details id="credentials">
+          <summary>Command needs a password</summary>
+          <label for="secret">Only for the approved program on this host</label>
+          <input id="secret" type="password" autocomplete="new-password">
+        </details>
+        <div class="actions">
+          <button id="run" class="primary">Run once</button>
+          <button id="edit">Edit</button>
+          <button id="cancel">Cancel</button>
+        </div>
+      </section>
+      <section id="result" hidden>
+        <h1 id="outcome">Command result</h1>
+        <pre id="output" tabindex="0"></pre>
+        <label for="share">Optional excerpt for DeepSeek</label>
+        <textarea id="share" spellcheck="false" placeholder="Leave blank to share only the exit code."></textarea>
+        <div class="actions">
+          <button id="send" class="primary">Send exit code</button>
+          <button id="end">Finish</button>
+        </div>
+      </section>
+      <button id="recover" hidden>Check operation</button>
+      <button id="dismiss" hidden>Close receipt</button>
+      <small id="receipt"></small>
+      <footer><a href="__WORKSPACE_ORIGIN__" target="_blank" rel="noopener noreferrer">Open Harness separately ↗</a></footer>
+    </aside>
+  </main>
+</body>
+</html>

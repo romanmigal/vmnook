@@ -53,6 +53,12 @@ The installer uses sudo, installs host packages with apt and checks KVM and avai
 
 The template build runs npm lifecycle scripts as an unprivileged user with access to the build host's network. If the host can reach private services, restrict build traffic to approved package sources.
 
+To configure the optional administrator during installation, pass `--with-admin`. The installer finishes the base installation first and then starts the same interactive setup as `sudo vmnook admin setup`. If setup is interrupted or fails, the base host remains usable; rerun `sudo vmnook admin setup` to continue. Without the flag, the installer prints that command at the end.
+
+```sh
+curl -fsSL https://github.com/romanmigal/vmnook/releases/latest/download/install.sh -o vmnook-install.sh && sh ./vmnook-install.sh --with-admin
+```
+
 The installer reuses a saved storage configuration or an ext4 filesystem already mounted at `/srv/ssd` without prompting. Restore an expected SSD mount before retrying if the drive is absent.
 
 On a first install with no saved storage configuration or existing mount at `/srv/ssd`, the installer prompts for a storage choice:
@@ -125,6 +131,8 @@ sudo vmnook model set prompt-demo --provider opencode-go \
 ```
 
 The command configures Harness for the next boot. `--allow-ip` lets the VM connect to the approved addresses on TCP port 443. Enter the chosen provider's API key at the CLI prompt. [Host-managed credentials and budgets](runbook.md#host-model-proxy)
+
+For an optional host administration VM, use the `--with-admin` installer flag in [step 1](#1-install) or run `sudo vmnook admin setup` after the base installation. See [step 5](#5-optional-admin-access).
 
 ### 3.3. Choose a Gateway address and port
 
@@ -204,6 +212,60 @@ New VMs default to sleep after one minute of confirmed idle time. Leave the Harn
 
 See the [runbook](runbook.md) for backups, recovery and shared folders.
 
+## 5. Optional admin access
+
+Host administration lets an operator review and run Linux commands on one or more hosts. A guest named `adm` runs DeepSeek Harness with the `/vmadm` skill, which only proposes scripts. The host operator reviews each script and confirms it on the target host.
+
+### 5.1. Choose the topology
+
+Run `sudo vmnook admin setup` on the host (or use the installer flag above). The setup asks how this host should work.
+
+| Choice | What runs on this host | When to use |
+| --- | --- | --- |
+| `1 Create or adopt adm here` | Controller role: `adm` VM, `/vmadm` skill, Gateway, `vmadm` client and host executor. | Use on each server for independent administration, or on the first server of a shared `adm`. Independent servers do not need to be paired. |
+| `2 Connect to an existing controller` | Node role: host executor and `vmadm` client only. Harness and the model run on the controller's `adm` VM. | Use on additional servers managed from one `adm`. Nodes are paired with one controller. |
+
+The host alias defaults to the hostname. The administrator role is configured only on the host; naming a VM `adm` does not grant any host rights. If an `adm` VM already exists, for example a member VM from an older setup, setup shows its class, phase and slot, warns that member VMs may have shared storage, lists its accounts and asks before reusing it. Existing sessions and files are retained. The guest account must be outside the Linux system group `adm`. Review the listed guest groups and NFS mounts. Setup asks before backing up and replacing custom skill files.
+
+### 5.2. Create a controller
+
+On an empty host, setup checks for a free network slot, at least 6 GiB free on `/srv/ssd` and at least 1280 MiB available memory. It uses the existing host model proxy or offers to enable one; provider selection and the API key are entered on the host. Enabling the proxy affects future member and test VMs too. Then setup:
+
+1. Creates the `adm` VM from the standard template with class `test`, default 1 GiB RAM and suspend after 60 seconds of confirmed idle time. The guest user `adm` gets its own group `vm-adm`.
+2. Assigns a free slot, attaches `adm` to the model proxy and sets up an HTTPS Gateway with the single account `adm` on a free port. Use the shared sign-in port `8440` to open it; setup does not use that port for the Gateway.
+3. Installs the `/vmadm` skill and `/usr/local/bin/vmadm` and asks for confirmation to grant the Gateway operator approval of root commands through the shared portal.
+4. Prints the Gateway URL, the operator name and the example `vmadm` command. It offers an optional billable test request to the model.
+
+If the setup is interrupted, the base installation remains working and rerunning `sudo vmnook admin setup` continues from the current state.
+
+### 5.3. Connect the first command
+
+On the controller, open the shared sign-in page on port `8440`, enter VM name `adm` and the operator credentials. VMNook redirects the operator to the separate `/admin` panel, which embeds Harness and shows the **Host operations** sidebar. Ask `/vmadm` in Harness, for example:
+
+```text
+Show free disk space on the host and list the VMs.
+```
+
+In the sidebar, choose **Review next command**, read the script and its target host, then choose **Run once**. After the script finishes, select the output excerpt to share with DeepSeek or send only the exit code. The runbook covers [approval, output sharing and failures](runbook.md#administer-hosts-from-the-adm-vm).
+
+From a host terminal with sudo, the same request works locally:
+
+```sh
+sudo vmadm 'Show free disk space and list the VMs'
+```
+
+Without a terminal (for example from a script or piped input), `vmadm` prints the proposed script and does not run it.
+
+### 5.4. Connect a second host to a shared `adm`
+
+1. On the second host, run `sudo vmnook admin setup` and choose `2 Connect to an existing controller`. If prompted, choose the LAN or VPN IPv4 address the controller can reach. It installs `vmadm` and prints the local public identity and its SHA-256 fingerprint.
+2. On the controller, run `sudo vmnook admin pair`. If prompted, choose the LAN or VPN IPv4 address the other host can reach. It prints the controller public identity and fingerprint and asks for the other host's identity.
+3. Paste the second host's identity into the controller prompt and the controller identity into the second host prompt.
+4. Compare both printed SHA-256 fingerprints on the hosts' local consoles over an independent channel. On the node, set the trusted controller Gateway operator (default `adm`) and trusted controller Linux sudo user (default `root`). Confirm the verification on both hosts.
+5. Allow TCP port `18444` only between the two paired hosts in the firewalls. Both hosts verify the other side's pinned certificate over mutual TLS. Confirm connectivity from both sides with `sudo vmnook admin status` and a read-only request from the controller and from the node.
+
+On the controller, `vmadm` targets the local host unless you name a paired node with `--host NAME`, for example `sudo vmadm --host worker-1 'Show free disk space'`. On the node, `vmadm` sends the request through the controller's `adm` and runs confirmed commands on the node itself. See the [runbook](runbook.md#connect-another-host) for disconnecting, revocation, updates and troubleshooting.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -219,6 +281,6 @@ See the [runbook](runbook.md) for backups, recovery and shared folders.
 vmnook uninstall
 ```
 
-Uninstall runs locally and asks for confirmation. It uses VMNook's safe suspend procedure for running guests. If a guest is busy, finish its work and retry. Uninstall waits for the disk backups started by suspend. The command removes the release binaries and stops and removes VMNook-owned unit files. It retains VM disks, snapshots, templates and kernels, backups, shared files, host settings and keys. It keeps the `storage` account so shared files retain their owner, along with apt packages and pre-existing fstab entries. It prints the saved storage location. Run the same release installer to restore the command, the systemd units and the saved storage mount.
+Uninstall runs locally and asks for confirmation. If host administration is configured, uninstall disables it first and retains the `adm` VM and its data. It uses VMNook's safe suspend procedure for running guests. If a guest is busy, finish its work and retry. Uninstall waits for the disk backups started by suspend. The command removes the release binaries and stops and removes VMNook-owned unit files. It retains VM disks, snapshots, templates and kernels, backups, shared files, host settings and keys. It keeps the `storage` account so shared files retain their owner, along with apt packages and pre-existing fstab entries. It prints the saved storage location. Run the same release installer to restore the command, the systemd units and the saved storage mount.
 
 If the managed model proxy was configured, uninstall also lists its saved settings and keys at `/etc/vmnook-model-proxy-managed`.

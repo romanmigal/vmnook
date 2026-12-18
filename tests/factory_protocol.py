@@ -101,7 +101,9 @@ with tempfile.TemporaryDirectory() as temporary:
     put(root, "guest/etc/hosts", b"127.0.0.1 localhost\n")
     put(root, "guest/etc/resolv.conf", b"nameserver 1.1.1.1\n")
     put(root, "guest/etc/fstab", b"")
-    put(root, "guest/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
+    put(root, "guest/etc/passwd",
+        b"root:x:0:0:root:/root:/bin/sh\nfixture:x:1001:1001:Fixture account:/home/fixture:/bin/sh\n")
+    put(root, "guest/etc/group", b"root:x:0:\nadm:x:4:fixture\nfixture:x:1001:\n")
     put(root, "guest/opt/harness/bin/dsh", b"", 0o755)
     packages = "guest/opt/harness/lib/node_modules/@deepseek-ai"
     put(root, f"{packages}/dsh/package.json", b'{"version":"0.2.2-rc.5"}')
@@ -414,10 +416,47 @@ IFS= read -r line
 printf 'detached:$y$fixture:1:0:99999:7:::\\n' > "$2/etc/shadow"
 """,
         "usr/sbin/chroot": """case "$2" in
+/usr/sbin/groupadd)
+    guest=$1
+    shift 2
+    group=
+    while test "$#" -gt 0; do
+        case "$1" in
+        -*) exit 2 ;;
+        *) group=$1; shift ;;
+        esac
+    done
+    test -n "$group" || exit 2
+    if /bin/busybox grep -q "^$group:" "$guest/etc/group"; then
+        printf 'groupadd: group %s already exists\\n' "$group" >&2
+        exit 9
+    fi
+    gid=$(/bin/busybox awk -F: 'BEGIN { m = 1000 } $3 >= m { m = $3 + 1 } END { print m }' "$guest/etc/group")
+    printf '%s:x:%s:\\n' "$group" "$gid" >> "$guest/etc/group" ;;
 /usr/sbin/useradd)
-    printf '%s:x:1000:1000::/home/%s:/bin/bash\\n' "$6" "$6" >> "$1/etc/passwd"
-    /bin/busybox mkdir -p "$1/home/$6"
-    /bin/busybox chown 1000:1000 "$1/home/$6" ;;
+    guest=$1
+    shift 2
+    group=
+    while test "$#" -gt 0; do
+        case "$1" in
+        -g) group=$2; shift 2 ;;
+        -m) shift ;;
+        -s) shift 2 ;;
+        *) user=$1; shift ;;
+        esac
+    done
+    if test -z "$group"; then
+        if /bin/busybox grep -q "^$user:" "$guest/etc/group"; then
+            printf 'useradd: group %s exists - if you want to add this user to that group, use -g.\\n' "$user" >&2
+            exit 1
+        fi
+        group=$user
+        printf '%s:x:1000:\\n' "$group" >> "$guest/etc/group"
+    fi
+    gid=$(/bin/busybox awk -F: -v group="$group" '$1 == group { print $3; found = 1 } END { exit !found }' "$guest/etc/group") || exit 9
+    printf '%s:x:1000:%s::/home/%s:/bin/bash\\n' "$user" "$gid" "$user" >> "$guest/etc/passwd"
+    /bin/busybox mkdir -p "$guest/home/$user"
+    /bin/busybox chown "1000:$gid" "$guest/home/$user" ;;
 /usr/sbin/chpasswd) IFS= read -r line && /bin/test "${line#*:}" = fixture-password ;;
 /usr/bin/passwd) /bin/test "$3" = -l ;;
 /usr/bin/ssh-keygen) printf 'ssh-keygen for %s\\n' "$1" >> /tmp/factory-actions ;;
@@ -2077,4 +2116,30 @@ printf 'ext4 1234-5678\n'
         assert (status["host_enrolled"], status["phase"], status["power_state"], status["network_slot"]) == (
             True, "stopped", "inactive", None
         ), status
-print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions and destroy retry pass")
+
+    base_group = (root / "guest/etc/group").read_bytes()
+    base_passwd = (root / "guest/etc/passwd").read_bytes()
+    other_group = (guests[0] / "etc/group").read_bytes()
+    new_vm(root, "adm", 33, "test")
+    [adm_guest] = (root / "tmp").glob(".creating-adm-*")
+    adm_groups = {}
+    for line in (adm_guest / "etc/group").read_text().splitlines():
+        name, _, gid, members = line.split(":", 3)
+        adm_groups[name] = (gid, members.split(",") if members else [])
+    assert adm_groups["adm"] == ("4", ["fixture"]), adm_groups
+    assert adm_groups["fixture"] == ("1001", []), adm_groups
+    assert "vm-adm" in adm_groups, adm_groups
+    vm_adm_gid, vm_adm_members = adm_groups["vm-adm"]
+    assert int(vm_adm_gid) > 0 and vm_adm_gid != "4" and vm_adm_members == [], adm_groups
+    adm_accounts = {}
+    for line in (adm_guest / "etc/passwd").read_text().splitlines():
+        fields = line.split(":")
+        adm_accounts[fields[0]] = fields
+    assert adm_accounts["adm"][3] == vm_adm_gid, adm_accounts
+    assert [group for group, (_, members) in adm_groups.items() if "adm" in members] == []
+    assert adm_accounts["fixture"] == ["fixture", "x", "1001", "1001", "Fixture account",
+                                       "/home/fixture", "/bin/sh"], adm_accounts
+    assert (root / "guest/etc/group").read_bytes() == base_group
+    assert (root / "guest/etc/passwd").read_bytes() == base_passwd
+    assert (guests[0] / "etc/group").read_bytes() == other_group
+print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions, group collision and destroy retry pass")

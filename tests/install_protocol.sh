@@ -3,7 +3,7 @@
 set -eu
 
 apt-get update -qq
-apt-get install -y --no-install-recommends curl python3 >/dev/null
+apt-get install -y --no-install-recommends curl python3 sudo >/dev/null
 mkdir -p /run/systemd/system /etc/systemd/system /fixtures/releases/v0.1.0 /fixtures/template \
     /fixtures/bundle/firecracker-notices /usr/local/bin
 sed -e 's/@VMNOOK_TAG@/v0.1.0/' \
@@ -97,6 +97,24 @@ case "$*" in
         cp /etc/systemd/system/vm-lifecycle.service /etc/systemd/system/vmnook-gateway-portal.service ;;
     'host install-vmnook-entry') exit 1 ;;
     'suspend demo') test ! -f /fixtures/busy; rm /fixtures/running; touch /fixtures/stop-backup ;;
+    'admin setup')
+        if ! flock -n /etc/vmnook/package/lock -c true; then
+            printf 'locked\n' >> /fixtures/admin.log
+            exit 1
+        fi
+        if ! test -t 0 || ! test -t 1 || ! test -t 2; then
+            printf 'tty\n' >> /fixtures/admin.log
+            exit 1
+        fi
+        printf 'setup\n' >> /fixtures/admin.log
+        if [ -f /fixtures/fail-admin-setup ]; then exit 1; fi
+        install -d -m 0700 /etc/vmnook/admin
+        printf '{"fixture":true}\n' > /etc/vmnook/admin/config.json
+        printf 'keep\n' > /etc/vmnook/admin/data ;;
+    'admin disable --uninstall')
+        test -f /etc/vmnook/admin/config.json || exit 1
+        test -x /usr/local/bin/vmnook || exit 1
+        printf 'disable\n' >> /fixtures/admin.log ;;
     uninstall) exec sh /usr/local/lib/vmnook/install.sh --uninstall ;;
 esac
 EOF
@@ -128,6 +146,8 @@ mv "$bundle.good" "$bundle"
 head -c 1000 "$bundle" > "/srv/ssd/.vmnook-downloads/release-v0.1.0-$(uname -m).tar.part"
 run '' "$install"
 grep -Fiq 'Resuming transfer' /fixtures/output
+grep -Fq 'sudo vmnook admin setup' /fixtures/output
+test ! -e /fixtures/admin.log
 test -x /usr/local/bin/vmnook
 cmp /source/LICENSE /usr/local/lib/vmnook/LICENSE
 cmp /source/scripts/vmnook-alerts.json.example /usr/local/lib/vmnook/vmnook-alerts.json.example
@@ -223,6 +243,7 @@ test "$(stat -c %i /var/lib/vmnook/data/vms/demo/rootfs.ext4)" = "$inode"
 cmp /etc/fstab /fixtures/fstab
 cmp /etc/exports /fixtures/exports.foreign
 test ! -e /etc/exports.d/vmnook-release.exports
+test ! -e /fixtures/admin.log
 
 mount=/var/lib/vmnook/data
 generation=snapshot-0123456789abcdef0123456789abcdef
@@ -297,6 +318,38 @@ cmp /fixtures/owner-alerts.json /etc/vmnook-alerts.json
 cmp /source/scripts/vmnook-model-proxy.json.example /usr/local/lib/vmnook/vmnook-model-proxy.json.example
 cmp /fixtures/owner-model-proxy.json /etc/vmnook-model-proxy.json
 run 'y\n' 'vmnook uninstall'
+test ! -e /fixtures/admin.log
+
+/usr/sbin/useradd -m -s /bin/sh installer-fixture
+printf 'installer-fixture ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/installer-fixture
+chmod 440 /etc/sudoers.d/installer-fixture
+cp -a /fixtures/releases/v0.2.0 /fixtures/admin-bundle
+mv /fixtures/releases/v0.2.0 /fixtures/releases/hidden-v0.2.0
+run '' "runuser -u installer-fixture -- sh -c 'sh /fixtures/install-next.sh --bundle-dir /fixtures/admin-bundle --with-admin'"
+mv /fixtures/releases/hidden-v0.2.0 /fixtures/releases/v0.2.0
+test -x /usr/local/bin/vmnook
+grep -Fxq 'setup' /fixtures/admin.log
+test "$(cat /etc/vmnook/admin/config.json)" = '{"fixture":true}'
+test "$(cat /etc/vmnook/admin/data)" = keep
+
+: > /fixtures/admin.log
+touch /fixtures/fail-admin-setup
+if run '' 'sh /fixtures/install-next.sh --with-admin --bundle-dir /fixtures/releases/v0.2.0'; then exit 1; fi
+grep -Fq 'admin setup failed' /fixtures/output
+grep -Fq 'sudo vmnook admin setup' /fixtures/output
+grep -Fxq 'setup' /fixtures/admin.log
+test -x /usr/local/bin/vmnook
+rm /fixtures/fail-admin-setup
+run '' 'vmnook admin setup'
+grep -Fxq 'setup' /fixtures/admin.log
+
+: > /fixtures/admin.log
+run 'y\n' 'vmnook uninstall'
+grep -Fxq 'disable' /fixtures/admin.log
+test "$(cat /etc/vmnook/admin/config.json)" = '{"fixture":true}'
+test "$(cat /etc/vmnook/admin/data)" = keep
+test ! -e /usr/local/bin/vmnook
+test ! -e /usr/local/lib/vmnook
 
 mv /etc/vmnook/package /fixtures/bind-state
 truncate -s 256M /fixtures/ssd

@@ -21,6 +21,8 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
   - [Ask the configured model](#ask-the-configured-model)
   - [Owner SSH access](#owner-ssh-access)
   - [Local console](#local-console)
+- [Administer hosts](#administer-hosts)
+  - [Terminal client vmadm](#terminal-client-vmadm)
 - [Model setup](#model-setup)
 - [Backups](#backups)
 - [Templates and removal](#templates-and-removal)
@@ -41,6 +43,12 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`access list`](#access)
 - [`access reset-password`](#access)
 - [`access revoke`](#access)
+- [`admin disable`](#administer-hosts)
+- [`admin pair`](#administer-hosts)
+- [`admin result`](#administer-hosts)
+- [`admin setup`](#administer-hosts)
+- [`admin status`](#administer-hosts)
+- [`admin unpair`](#administer-hosts)
 - [`acknowledge`](#start-stop-and-suspend)
 - [`ask`](#ask-the-configured-model)
 - [`audit log`](#inspect-vms)
@@ -132,6 +140,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`template capture`](#templates-and-removal)
 - [`uninstall`](#uninstall)
 - [`versions`](#inspect-vms)
+- [`vmadm`](#terminal-client-vmadm)
 
 ## Inspect VMs
 
@@ -401,6 +410,49 @@ To set the password on an existing VM that is already stopped:
 sudo vmnook guest-password set demo
 ```
 
+## Administer hosts
+
+`vmnook admin` configures the optional host administration feature. It requires root or `sudo` on the host. The role is stored in `/etc/vmnook/admin/config.json` on the host and is separate from VM names; naming a VM `adm` does not grant rights.
+
+| Command | What it does |
+| --- | --- |
+| `admin setup` | Interactive setup. Choice `1` creates or adopts an `adm` controller on this host, with its VM, model route, Gateway and `/vmadm` skill. Choice `2` installs only the host executor and `vmadm` client on a node and pairs it with a controller. Rerunning setup refreshes the installed client and, on a controller, the guest skill and command reference. |
+| `admin status` | Shows the local role, host alias, operator and paired hosts. |
+| `admin pair` | Exchanges public identities with another host and adds it as a peer. Prints the local public identity and SHA-256 fingerprint, asks for the peer identity, shows the peer fingerprint and asks for confirmation. A node can have one controller; unpair it first to replace the controller. |
+| `admin unpair NAME` | Revokes local trust, requests reciprocal revocation, rotates the local grant and stops the peer listener when no peers remain. |
+| `admin disable` | Confirms, then revokes local administrative access: clears peers, rotates the grant, stops the peer listener and moves a managed `vmadm` to `/etc/vmnook/admin/`. The `adm` VM, its disk and data are retained. |
+| `admin result [--host NAME] ID` | Checks one existing operation without repeating it. Prints its state, exit code and retained output. Exits with the stored command code, or `3` when no result code exists. Without `--host`, checks the local host. It reads operations created by the same CLI identity and current grant; for a browser-approved operation use **Check operation** in the panel. |
+
+When pairing, each host generates a self-signed P-256 certificate under `/etc/vmnook/admin/`. Paired hosts trust only the certificate copied from the other side, verify the SHA-256 fingerprint over an independent channel and use mutual TLS 1.3 on TCP port `18444`. Allow that port only between the paired hosts. `vmnook-admin-peers.service` runs only while the host has at least one peer.
+
+```sh
+sudo vmnook admin setup
+sudo vmnook admin status
+sudo vmnook admin pair
+sudo vmnook admin unpair worker-1
+sudo vmnook admin result --host worker-1 0123456789abcdef0123456789abcdef
+sudo vmnook admin disable
+```
+
+### Terminal client vmadm
+
+`vmadm [--host HOST] [--password] 'task'` asks Harness in `adm` to propose commands for a host and lets the operator confirm each script locally. It requires root or `sudo`; the installed wrapper calls `vmnook admin terminal` through sudo.
+
+- **Target host.** Without `--host`, the target is the local host. On a controller, `--host NAME` selects a host paired with it. On a node, `vmadm` sends the request through the controller's `adm` VM and runs confirmed commands on the node itself. An unknown or unpaired host is refused; there is no fallback to another host.
+- **Proposal and confirmation.** Harness uses the `/vmadm` skill and `request.py`, which only proposes a script and waits for an answer. With a terminal, the host shows the target alias, `root`, working directory `/`, the operation ID and the full script. Press Enter to run the displayed script once. Edit the script directly to review the final text again; each edit creates a new operation and cancels the previous one. Ctrl+C or an empty line cancels and tells the model the operator declined. Enter typed while the model is generating is discarded and cannot approve a script. A preview expires after 180 seconds, and the host rechecks the grant and VM inventory before execution.
+- **Protected input.** With `--password`, the host asks for a password without echo after you confirm the script; Enter skips it. The value goes only to the approved program through a private TTY when it prompts without echo, never through the command or systemd arguments. Matching output is replaced with `[redacted]`. Never put passwords or keys in the task text.
+- **Output.** When the command finishes, `vmadm` prints its output and exit code. Output is not sent to the model automatically. At the prompt, press Enter to send only the exit status, choose `e` to edit and send an excerpt of up to 32 KiB, or choose `s` to stop without sending output.
+- **No terminal.** If stdin or stdout is not a TTY, `vmadm` prints the proposed script, tells the model that nothing ran and exits `0`. Nothing is approved or executed.
+- **Failures.** `vmadm` returns the approved command's exit status, `130` when the operator cancels or stops, and non-zero on errors. If no result arrives within about an hour, it reports an unknown outcome and returns `1`. Check that operation with `sudo vmnook admin result` instead of repeating the command. A dropped connection or restart of the portal also leaves an operation to check by its ID; browser-approved operations are checked in the panel.
+
+The guest waits five minutes for approval. Once claimed, it waits up to 65 minutes for a result. The host job has a one-hour time limit. Only one proposal can be pending on a channel. Use printable text, spaces and newlines only. A script is limited to 16 KiB, output to 32 KiB, and a protected password to 1024 bytes.
+
+```sh
+sudo vmadm 'Show free disk space and list the VMs'
+sudo vmadm --host worker-1 'Show failed systemd units'
+sudo vmadm --password 'Set the guest Linux login password for demo'
+```
+
 ## Model setup
 
 | Command | What it does |
@@ -477,7 +529,7 @@ sudo vmnook stop demo && sudo vmnook slot release demo && sudo vmnook destroy de
 
 ### Uninstall
 
-`uninstall` runs the release installer's removal path and is available only for installations made by that installer. After confirmation it suspends running guests, waits for queued backups, removes the entry units, timers, CLI links and any data mount unit it owns, and keeps guest disks, backups, shared storage, `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle` and `/etc/harness-gateway`. To remove one VM instead, use `destroy NAME`.
+`uninstall` runs the release installer's removal path and is available only for installations made by that installer. After confirmation it disables configured host administration while keeping the `adm` VM and its data, suspends running guests, waits for queued backups, removes the entry units, timers, CLI links and any data mount unit it owns, and keeps guest disks, backups, shared storage, `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle` and `/etc/harness-gateway`. To remove one VM instead, use `destroy NAME`.
 
 ```sh
 sudo vmnook uninstall

@@ -1072,6 +1072,28 @@ async fn route(
     }
     let user = gateway.authenticate(client)?;
     *principal = Some(user.clone());
+    if path == "/_vmnook/admin-identity" {
+        let managed = matches!(gateway.auth, Auth::Accounts(_));
+        if !admin_identity_route(
+            &gateway.name,
+            managed,
+            client.method.as_str(),
+            upgrade,
+            &query,
+        ) {
+            return Err(Error::Http(StatusCode::NOT_FOUND, ""));
+        }
+        if !admin_identity_operator(crate::admin::web_operator().as_deref(), &user) {
+            return Err(Error::Http(StatusCode::FORBIDDEN, ""));
+        }
+        let body = serde_json::to_vec(&json!({"vm": gateway.name, "operator": user}))
+            .map_err(|_| Error::Backend)?;
+        return Ok(response(
+            StatusCode::OK,
+            HeaderValue::from_static(JSON),
+            body,
+        ));
+    }
     let generation = web::assignment(&gateway.host, &gateway.name).map_err(|_| {
         Error::Http(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1862,9 +1884,87 @@ fn stream_allowed(frame: &Value, id: &str, terminal_streams: Option<&mut HashSet
     }
 }
 
+fn admin_identity_route(
+    name: &str,
+    managed: bool,
+    method: &str,
+    upgrade: bool,
+    query: &str,
+) -> bool {
+    name == super::portal::ADMIN_VM
+        && managed
+        && method == Method::GET.as_str()
+        && !upgrade
+        && query.is_empty()
+}
+
+fn admin_identity_operator(configured: Option<&str>, user: &str) -> bool {
+    configured == Some(user)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_identity_requires_the_managed_admin_gateway_and_operator() {
+        assert!(admin_identity_route("adm", true, "GET", false, ""));
+        assert!(!admin_identity_route("other", true, "GET", false, ""));
+        assert!(!admin_identity_route("adm", false, "GET", false, ""));
+        assert!(!admin_identity_route("adm", true, "POST", false, ""));
+        assert!(!admin_identity_route("adm", true, "GET", true, ""));
+        assert!(!admin_identity_route("adm", true, "GET", false, "x=1"));
+        assert!(admin_identity_operator(Some("operator"), "operator"));
+        assert!(!admin_identity_operator(Some("operator"), "someone"));
+        assert!(!admin_identity_operator(None, "operator"));
+    }
+
+    #[tokio::test]
+    async fn admin_identity_is_closed_on_ordinary_gateways_and_legacy_auth() {
+        let credential = "Basic dGVzdDp0ZXN0";
+        for name in ["other", "adm"] {
+            let key = hmac::Key::new(hmac::HMAC_SHA256, &[0; 32]);
+            let tag = hmac::sign(&key, credential.as_bytes());
+            let gateway = Arc::new(Gateway {
+                name: name.to_owned(),
+                host: Host::default(),
+                origin: "https://localhost:9443".into(),
+                auth: Auth::Legacy {
+                    key: hmac::Key::new(hmac::HMAC_SHA256, &[0; 32]),
+                    tag,
+                    store: PathBuf::from("/nonexistent/vmnook-gateway-users.yaml"),
+                },
+                terminal_user: None,
+                approval_user: None,
+                config_path: PathBuf::from("/nonexistent/gateway.json"),
+                socket: PathBuf::from("/nonexistent/guest.sock"),
+                upstream: tokio::sync::Mutex::new(UpstreamCache::default()),
+                event_clients: Mutex::new(HashMap::new()),
+                startup: Mutex::new(None),
+                startup_done: Notify::new(),
+                trial_files: None,
+                login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+                upload_slots: tokio::sync::Semaphore::new(1),
+                invalid_audit: Mutex::new(HashMap::new()),
+            });
+            let client = Client {
+                credential: credential.to_owned(),
+                remote: "127.0.0.1".parse().unwrap(),
+                method: Method::GET,
+            };
+            let request = Request::builder()
+                .uri("/_vmnook/admin-identity")
+                .header(header::HOST, "localhost:9443")
+                .body(Body::empty())
+                .unwrap();
+            let mut principal = None;
+            let result = route(&gateway, &client, request, &mut principal).await;
+            assert!(
+                matches!(result, Err(Error::Http(StatusCode::NOT_FOUND, ""))),
+                "admin identity must stay closed for {name}"
+            );
+        }
+    }
 
     #[test]
     #[allow(deprecated)]

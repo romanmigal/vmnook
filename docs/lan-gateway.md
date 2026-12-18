@@ -18,6 +18,33 @@ ExecStart=/usr/local/bin/vmnook host harness-portal --config-dir /etc/harness-ga
 
 Run `sudo systemctl restart vmnook-gateway-portal.service` and open the sign-in page on the new port.
 
+## Host administration panel
+
+With the optional [admin setup](quick-setup-guide.md#5-optional-admin-access), the shared portal also serves a separate administration panel at `/admin` on the controller host. Sign in on port `8440` with VM name `adm` and the configured operator account. The portal redirects that account to `/admin` instead of the Harness workspace. Ordinary Gateway accounts and Gateways for other VMs are unchanged.
+
+The panel embeds Harness and adds a **Host operations** sidebar served by the portal. The portal checks the `adm` Gateway session and that the signed-in user is the configured admin operator before serving the panel or accepting its requests. The confirmation form comes from the host, not from guest page content.
+
+1. In the embedded Harness chat, ask with `/vmadm`, for example `Why is the demo VM not open?`.
+2. In the sidebar, select the target host and choose **Review next command**. The panel waits briefly for a pending proposal from the guest. It shows the target host, `root`, working directory `/`, the operation ID and the full script.
+3. If the proposal names a host that differs from the selected host, the panel refuses it. Select that host explicitly or reject the request in Harness.
+4. Choose **Edit** to change the script and then **Review edits** to review the final version again. **Run once** appears only for the reviewed text. **Cancel** declines the request and tells the model to stop.
+5. If the command needs a password, open **Command needs a password** and enter it in the password field. The host passes it only to the approved program through a private TTY when it prompts without echo and redacts it from output. Do not ask the model to put secrets in the script.
+6. After approval, the panel checks the operation status. The target host rechecks the operator grant, the 180-second preview expiry and its VM inventory before it starts the command. The script runs as root on the target host, not in the `adm` guest.
+7. When output appears, it is private until you share it. Leave **Optional excerpt for DeepSeek** blank to send only the exit code, or type or select an excerpt of up to 32 KiB and choose **Send excerpt and exit code**. **Finish** ends the request without sharing output.
+
+The dashboard lists the controller host and its paired nodes. A command approved for a node runs on that node. If the selected node is unavailable or the connection was revoked, the panel and host fail without running the command on another host.
+
+If the connection drops or the page reloads, the panel keeps the operation ID and offers **Check operation**. It checks the existing operation instead of running the script again. Do not ask the model to repeat a command with an unknown outcome. A script is limited to 16 KiB, a password to 1024 bytes and captured output to 32 KiB.
+
+### Host approval and guest Allow once
+
+These are separate confirmations:
+
+- **Host approval** on the admin panel or `vmadm` confirms one exact Bash script on a host as root. It is bound to the operator, login session, target host, script, current grant and VM inventory, expires after 180 seconds and can be used once. The host checks the operator's permission on every target; a node accepts only the controller identities recorded when it was paired.
+- **Allow once** and **Reject** in Harness approve a tool call inside the guest as the unprivileged guest user. They do not approve a host script. A previous chat message, pressing Enter, guest approval or command output never confirms a host command.
+
+Only the configured controller operator signed in to the `adm` Gateway, or a host user with root/`sudo` running `vmadm` locally, can confirm host commands. On a node, pairing records which controller Gateway operator and which controller Linux `sudo` user may confirm commands there. A node command confirmed locally by its own `sudo` user also requires that user's host privileges.
+
 ## Personal accounts
 
 Install the host services using the [quick setup guide](quick-setup-guide.md). With the VM stopped, enrolled and assigned a slot, choose a free HTTPS port. Run setup with an initial account and enter its password at the prompt.

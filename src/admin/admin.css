@@ -1,0 +1,37 @@
+* {box-sizing:border-box}
+:root {font:15px/1.5 system-ui,sans-serif; color:#193142; background:#f6f9fa}
+body {margin:0}
+main {display:grid; grid-template-columns: minmax(0,1fr) clamp(340px,31vw,560px); height:100dvh}
+iframe {border:0; width:100%; height:100%; background:white}
+aside {padding:22px; overflow:auto; border-left:1px solid #d5e0e5}
+header {display:flex; flex-wrap:wrap; align-items:baseline; gap:10px; padding-bottom:18px; border-bottom:1px solid #d5e0e5}
+header strong {font-size:20px; letter-spacing:-.7px}
+header span,small,footer,summary {font-size:13px; color:#4c6575}
+label {display:block; font-size:14px; font-weight:550; margin:18px 0 6px}
+h1 {font-size:17px}
+p {margin:14px 0; overflow-wrap:anywhere}
+#notice[data-error] {color:#932b28}
+#scope {font:14px monospace; color:#932b28; font-weight:600}
+input, textarea, select, pre, button {font:inherit; border:1px solid #bacbd4; border-radius:7px; color:inherit; background:white; padding:9px 12px}
+input, textarea, select, pre {display:block; width:100%}
+pre,textarea {resize:vertical; font:14px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:isolate; min-height:100px}
+#command {min-height:180px}
+pre,#command[readonly] {background:#132735; color:#edf7f8; max-height:52vh; overflow:auto}
+#command:not([readonly]) {max-height:80vh}
+.actions {display:flex; flex-wrap:wrap; gap:8px; margin:16px 0}
+details {margin-top:14px}
+button,summary {cursor:pointer}
+button {font-weight:550; font-size:14px}
+button.primary {background:#0b695f; color:white; border-color:#0b695f}
+button:hover {border-color:#0b695f; box-shadow:0 1px 4px #172f4526}
+button:disabled,select:disabled {opacity:.65; cursor:default}
+:focus-visible {outline:3px solid #129da8; outline-offset:3px}
+small {display:block; overflow-wrap:anywhere; margin:16px 0}
+footer {padding-top:18px}
+a {color:#165e72}
+[hidden] {display:none!important}
+@media (max-width:780px) {
+ main {display:flex;flex-direction:column;height:auto}
+ iframe {height:60dvh}
+ aside {border:0;border-top:1px solid #d5e0e5;padding:16px}
+}

@@ -15,24 +15,40 @@ install_path=$(realpath -- "$0")
 mode=install
 path_fallback=no
 bundle_dir=
+with_admin=no
+usage='Usage: sh install.sh [--bundle-dir DIR] [--with-admin]'
+fail() { printf 'VMNook: %s\n' "$*" >&2; exit 1; }
 case ":$PATH:" in *:/usr/local/bin:*) ;; *) path_fallback=yes ;; esac
-case "${1-}" in
-    --uninstall) mode=uninstall; shift ;;
-    --sudo-install) path_fallback=$2; shift 2 ;;
-esac
+if [ "${1-}" = --uninstall ]; then
+    mode=uninstall
+    shift
+elif [ "${1-}" = --sudo-install ]; then
+    [ "$#" -ge 2 ] || fail "$usage"
+    path_fallback=$2
+    shift 2
+fi
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 umask 077
 
-fail() { printf 'VMNook: %s\n' "$*" >&2; exit 1; }
-
-case "$mode:$#:${1-}" in
-    *:0:) ;;
-    install:2:--bundle-dir)
-        [ -n "$2" ] && bundle_dir=$(realpath -e -- "$2") && [ -d "$bundle_dir" ] ||
-            fail 'Pass a directory containing the release archive and manifest.' ;;
-    *) printf '%s\n' 'Usage: sh install.sh [--bundle-dir DIR]' >&2; exit 2 ;;
-esac
+if [ "$mode" = uninstall ]; then
+    [ "$#" -eq 0 ] || { printf '%s\n' 'Usage: vmnook uninstall' >&2; exit 2; }
+else
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --bundle-dir)
+                [ "$#" -ge 2 ] && [ -z "$bundle_dir" ] || { printf '%s\n' "$usage" >&2; exit 2; }
+                shift
+                [ -n "$1" ] && bundle_dir=$(realpath -e -- "$1") && [ -d "$bundle_dir" ] ||
+                    fail 'Pass a directory containing the release archive and manifest.'
+                shift ;;
+            --with-admin)
+                with_admin=yes
+                shift ;;
+            *) printf '%s\n' "$usage" >&2; exit 2 ;;
+        esac
+    done
+fi
 
 ask() {
     printf '%s' "$1" >&3
@@ -337,6 +353,12 @@ uninstall() {
         rm -- "$mount_unit"
     fi
     systemctl daemon-reload
+    if [ -f /etc/vmnook/admin/config.json ]; then
+        if [ -x "$bin" ]; then
+            "$bin" admin disable --uninstall ||
+                fail 'Could not disable VMNook admin. Resolve it and retry uninstall.'
+        fi
+    fi
     for command in "$fallback" "$bin"; do
         if [ "$(readlink -- "$command" || :)" = "$lib/vmnook" ]; then
             rm -- "$command"
@@ -406,7 +428,9 @@ PY
 
 if [ "$(id -u)" -ne 0 ]; then
     [ "$mode" = install ] || fail 'Run vmnook uninstall.'
+    set --
     if [ -n "$bundle_dir" ]; then set -- --bundle-dir "$bundle_dir"; fi
+    if [ "$with_admin" = yes ]; then set -- "$@" --with-admin; fi
     exec /usr/bin/sudo -- /bin/sh "$install_path" --sudo-install "$path_fallback" "$@"
 fi
 { exec 3<>/dev/tty; } 2>/dev/null || fail 'Run in an interactive terminal (use ssh -t for a remote command).'
@@ -773,4 +797,14 @@ for file in "$state"/units/*.service "$state"/units/*.timer "$state"/units/*.ena
     if regular "$file"; then rm -- "$file"; fi
 done
 rm -- "$part" "$manifest"
+exec 9>&-
 printf '\nVMNook is ready. Create your first VM:\n\n  vmnook create\n\n'
+if [ "$with_admin" = yes ]; then
+    if ! "$bin" admin setup <&3 >&3 2>&3; then
+        printf '%s\n' 'VMNook: admin setup failed. The base installation is ready; retry with:' \
+            '' '  sudo vmnook admin setup' '' >&2
+        exit 1
+    fi
+else
+    printf 'To configure the VMNook admin interface, run:\n\n  sudo vmnook admin setup\n\n'
+fi
