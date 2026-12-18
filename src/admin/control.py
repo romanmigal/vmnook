@@ -6,10 +6,13 @@ import os
 import pty
 import re
 import secrets
+import select
 import selectors
 import signal
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import syslog
 import tempfile
@@ -24,9 +27,11 @@ STATE = Path("/var/lib/vmnook/admin")
 ADMIN_DISK = Path("/srv/ssd/vms/adm/rootfs.ext4")
 ACCOUNTS = Path("/etc/harness-gateway/users.yaml")
 BIN = os.environ.get("VMNOOK_BINARY", "/usr/local/bin/vmnook")
-GUEST = 'python3 "$HOME/.dsh/skills/vmadm/request.py"'
 LIMIT = 16 * 1024
 MAX_OUTPUT = 32 * 1024
+CONFIRM_SECONDS = 180
+HIDDEN_LIMIT = 1024
+PUBLIC_LIMIT = 256
 ID = re.compile(r"[0-9a-f]{32}")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
 
@@ -62,6 +67,10 @@ def config():
     cfg = json.loads(CONFIG.read_bytes())
     require(cfg["role"] in ("controller", "node"), "Administrative access disabled")
     return cfg
+
+
+def hosts(cfg):
+    return [checked(name, NAME) for name in (cfg["name"], *sorted(cfg["peers"]))]
 
 
 def call(args, data=None, timeout=60):
@@ -106,67 +115,24 @@ def printable(text):
     return "".join(c if c in "\n\t" or c.isprintable() else "?" for c in text)
 
 
-def script(value):
+def checked_text(value, what):
     require(
         isinstance(value, str) and value.strip() and len(value.encode()) <= LIMIT,
-        "Expected a non-empty script up to 16 KiB",
+        f"Expected a non-empty {what} up to 16 KiB",
     )
     require(
         all(c == "\n" or c.isprintable() for c in value),
-        "Remove control characters, tabs or invisible formatting from the script",
+        f"Remove control characters, tabs or invisible formatting from the {what}",
     )
     return value
 
 
-def guest(channel, action, data):
-    checked(channel, re.compile("web|cli-[a-f0-9]{32}"))
-    if action == "ask":
-        require(channel != "web", "Invalid terminal request")
-        task = data["prompt"]
-        require(isinstance(task, str) and 0 < len(task.encode()) <= LIMIT, "Invalid prompt")
-        prompt = (
-            f"/vmadm Use the installed vmadm skill. This terminal's channel is {channel}. "
-            "For every host command call python3 ~/.dsh/skills/vmadm/request.py propose "
-            f"--channel {channel} with the script on stdin. The operator selected host "
-            f"{checked(data['target'], NAME)}. Do not run host commands inside the VM. "
-            "Wait for the result. Stop if declined. Task:\n" + task
-        )
-        return {
-            "text": printable(
-                call(["ask", "--start", "adm", "--", prompt], timeout=4500).decode(
-                    errors="replace"
-                )[:32768]
-            )
-        }
-    # A browser can resume an idle guest. During CLI startup the concurrent
-    # ask owns the wake, so the poller waits for that wake instead.
-    wake = channel == "web" or action != "peek"
-    args = ["sh", "--start", "adm"] if wake else ["sh", "adm"]
-    if action == "peek":
-        raw = call([*args, f"{GUEST} peek {channel}"], timeout=65 if wake else 15)
-        require(len(raw) < 110000, "Guest response too large")
-        proposal = json.loads(raw)
-        if proposal == {}:
-            return {}
-        return {
-            "id": checked(proposal["id"]),
-            "command": script(proposal["command"]),
-            "host": checked(proposal["host"], NAME) if proposal.get("host") else "",
-        }
-    if action == "hold":
-        call([*args, f"{GUEST} hold {channel} {checked(data['id'])}"], timeout=65)
-        return {"ok": True}
-    require(action == "answer", "Unknown guest action")
-    output = data.get("output", "")
-    require(isinstance(output, str) and len(output.encode()) <= MAX_OUTPUT, "Output too long")
-    payload = json.dumps({"code": int(data["code"]), "output": output}, ensure_ascii=False).encode()
-    call([*args, f"{GUEST} answer {channel} {checked(data['id'])}"], data=payload, timeout=65)
-    return {"ok": True}
+def script(value):
+    return checked_text(value, "script")
 
 
 def inventory():
-    # Keep volatile work counters out of the comparison. A VM replacement,
-    # slot reassignment or power transition should invalidate a pending plan.
+    # Keep volatile work counters out of the comparison.
     vms = json.loads(call(["list", "--json"], timeout=12))
     rows = []
     for vm in vms:
@@ -177,7 +143,25 @@ def inventory():
             (name, vm["network_slot"], vm["phase"], disk.stat().st_ino if disk.exists() else None)
         )
     slots = json.loads(call(["slot", "status", "--all", "--json"], timeout=12))
+    return rows, slots
+
+
+def fingerprint(rows, slots):
     return hashlib.sha256(json.dumps([sorted(rows), slots], sort_keys=True).encode()).hexdigest()
+
+
+def inventory_matches(cfg, expected, rows, slots):
+    if fingerprint(rows, slots) == expected:
+        return True
+    # Model generation wakes the controller's adm. It can suspend again
+    # while the operator reviews the command. Accept only that direction.
+    if cfg["role"] == "controller":
+        for i, (name, slot, phase, inode) in enumerate(rows):
+            if name == "adm" and phase == "suspended" and inode == cfg["disk"]:
+                before_sleep = rows.copy()
+                before_sleep[i] = (name, slot, "running", inode)
+                return fingerprint(before_sleep, slots) == expected
+    return False
 
 
 def audit(actor, host, uid, event, code=None):
@@ -259,7 +243,7 @@ def job_request(db, cfg, actor, session, action, data):
     if action == "plan":
         command = script(data["command"])
         uid = secrets.token_hex(16)
-        snapshot = inventory()
+        snapshot = fingerprint(*inventory())
         with db:
             db.execute(
                 "UPDATE jobs SET state='replaced', script=NULL WHERE session=? AND state='review'",
@@ -287,8 +271,16 @@ def job_request(db, cfg, actor, session, action, data):
         (uid, actor, name, generation),
     ).fetchone()
     require(row is not None, "No matching operation on this host")
-    if action == "status":
-        return {"job": uid, "state": row["state"], "code": row["code"], "output": row["output"]}
+    if action in ("status", "reply"):
+        owner = row["session"] == session and row["proposal"] == data.get("id")
+        live = owner and row["state"] == "running" and actor.startswith("cli:")
+        if action == "reply":
+            require(live, "No confirmation for this session")
+            return contact(row, {"token": checked(data["token"]), "line": data["line"]})
+        result = {"job": uid, "state": row["state"], "code": row["code"], "output": row["output"]}
+        if live:
+            result.update(contact(row))
+        return result
     require(
         row["session"] == session and row["state"] == "review",
         "Wrong login or already used confirmation",
@@ -303,28 +295,33 @@ def job_request(db, cfg, actor, session, action, data):
         audit(actor, name, uid, "cancelled")
         return {"ok": True}
     require(
-        action == "approve" and row["script"] == data["command"] and row["proposal"] == data["id"],
+        action in ("edit", "approve")
+        and row["script"] == data["command"]
+        and row["proposal"] == data["id"],
         "Review the exact script first",
     )
     require(0 <= now - row["created"] < 180, "Confirmation expired. Request a new preview.")
-    secret = data.get("secret", "")
-    require(
-        isinstance(secret, str)
-        and len(secret.encode()) <= 1024
-        and all(c.isprintable() for c in secret),
-        "Invalid protected input",
-    )
+    if action == "edit":
+        # Preserve the original grant, inventory and expiry through the edit.
+        with db:
+            changed = db.execute(
+                "UPDATE jobs SET script=? WHERE id=? AND state='review' AND script=?",
+                (script(data["replacement"]), uid, row["script"]),
+            )
+            require(changed.rowcount == 1, "Review changed. Request a new preview.")
+        return {"ok": True}
+    require("secret" not in data, "Update vmadm to answer password prompts during execution.")
     with db:
         changed = db.execute(
-            """UPDATE jobs SET state='approved' WHERE id=? AND state='review'
+            """UPDATE jobs SET state='approved' WHERE id=? AND state='review' AND script=?
                AND NOT EXISTS (SELECT 1 FROM jobs WHERE proposal=?
                                AND state IN ('approved','running','done','unknown'))""",
-            (uid, row["proposal"]),
+            (uid, data["command"], row["proposal"]),
         )
         require(changed.rowcount == 1, "Confirmation already used")
     audit(actor, name, uid, "approved")
     try:
-        dispatch(db, uid, secret)
+        dispatch(db, uid)
     except (OSError, ValueError) as exc:
         with db:
             changed = db.execute(
@@ -338,10 +335,10 @@ def job_request(db, cfg, actor, session, action, data):
     return {"job": uid, "state": "approved"}
 
 
-def dispatch(db, uid, secret):
+def dispatch(db, uid):
     # Independent transient unit survives a Gateway or transport restart.
     # No command, guest content or protected input in the systemd arguments.
-    payload = json.dumps({"job": uid, "secret": secret}).encode()
+    payload = json.dumps({"job": uid}).encode()
     runner = subprocess.Popen(
         [
             "/usr/bin/systemd-run",
@@ -364,8 +361,7 @@ def dispatch(db, uid, secret):
     )
     runner.stdin.write(payload)
     runner.stdin.close()
-    # Wait until the unit has claimed the request before the transient web
-    # handler exits. Otherwise systemd can reap systemd-run before it submits.
+    # Confirm that the unit has claimed the request before returning to the CLI.
     deadline = time.monotonic() + 10
     while db.execute("SELECT state FROM jobs WHERE id=?", (uid,)).fetchone()[0] == "approved":
         require(
@@ -375,9 +371,152 @@ def dispatch(db, uid, secret):
         time.sleep(0.1)
 
 
-def execute(command, secret):
-    # The login terminal is never inherited. Use a private tty only for
-    # programs such as gateway setup which read their password from /dev/tty.
+def prompt_kind(output):
+    # Inspect the buffered PTY tail across reads. A colon on its own is
+    # never enough to ask the operator for input.
+    tail = output.rstrip(b" \t").lower()
+    if tail.endswith((b"type the vm name to confirm:", b"[y/n]", b"[yes/no]", b"(y/n)", b"(yes/no)")):
+        return "prompt"
+    if re.search(rb"(?:^|[\r\n])(?:enter )?(?:password|passphrase|api key)\Z", tail) or re.search(
+        rb"\b(?:password|passphrase|api key|(?:console password|api key) for [a-z0-9._-]+"
+        rb"|password for [a-z0-9-]+ inside the new vm):\Z",
+        tail,
+    ):
+        return "private_prompt"
+    return None
+
+
+def address(row):
+    # Linux abstract sockets disappear when the worker exits. The operation
+    # ID alone must not identify an input channel.
+    key = (row["session"] + "/" + row["id"]).encode()
+    return b"\0vmadm-" + hashlib.sha256(key).hexdigest().encode()
+
+
+def trusted(sock):
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1] == os.geteuid()
+
+
+def read_frame(conn, limit):
+    # One JSON line per direction. A large prompt can span several socket reads.
+    with conn.makefile("rb") as stream:
+        frame = stream.readline(limit + 1)
+    require(not frame or (len(frame) <= limit and frame.endswith(b"\n")), "Invalid confirmation frame")
+    return frame
+
+
+def contact(row, reply=None):
+    """Only the live reviewer can fetch or answer the current prompt."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(3)
+        try:
+            conn.connect(address(row))
+            require(trusted(conn), "Wrong confirmation socket owner")
+            conn.sendall(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
+            raw = read_frame(conn, 256 * 1024)
+        except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+            if reply is None:
+                return {}  # Most jobs never open an input channel.
+            raise ValueError("Confirmation expired. Check the operation ID.") from None
+        if not raw:
+            require(reply is None, "Confirmation ended. Check the operation ID.")
+            return {}
+        result = json.loads(raw)
+        require(result.get("ok"), "Confirmation expired or rejected")
+        return result
+
+
+def confirm(row, fd, output, deadline, kind, redactions):
+    # Nothing typed by the operator is queued in the database. A fresh token
+    # prevents a late or duplicate answer from reaching a subsequent prompt.
+    token = secrets.token_hex(16)
+    hidden = kind == "private_prompt"
+    if hidden:
+        require(not termios.tcgetattr(fd)[3] & termios.ECHO, "Refusing a password prompt with echo enabled.")
+    prompt = json.dumps({"ok": True, "token": token, kind: output}, ensure_ascii=False).encode()
+    deadline = min(deadline, time.monotonic() + CONFIRM_SECONDS)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(address(row))
+        server.listen(4)
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([server, fd], [], [], max(0, deadline - time.monotonic()))
+            if fd in ready:
+                return None  # More output or EOF, no longer waiting here.
+            if not ready:
+                break
+            conn, _ = server.accept()
+            with conn:
+                if not trusted(conn):
+                    continue
+                conn.settimeout(1)
+                try:
+                    reply = json.loads(read_frame(conn, 4096))
+                    if reply is None:
+                        conn.sendall(prompt + b"\n")
+                        continue
+                    if not isinstance(reply, dict) or reply.get("token") != token:
+                        conn.sendall(b'{"ok":false}\n')
+                        continue
+                except (OSError, ValueError):
+                    continue
+                cfg = config()
+                require(
+                    cfg["name"] == row["host"] and grant(cfg, row["actor"]) == row["grant_id"],
+                    "Confirmation access revoked",
+                )
+                line = reply["line"]
+                if line is not None:
+                    limit = HIDDEN_LIMIT if hidden else PUBLIC_LIMIT
+                    require(
+                        isinstance(line, str) and line.isprintable() and len(line.encode()) <= limit,
+                        "Invalid terminal input",
+                    )
+                    require(time.monotonic() < deadline, "Confirmation timed out")
+                    if select.select([fd], [], [], 0)[0]:
+                        return None
+                    attrs = termios.tcgetattr(fd)
+                    if hidden:
+                        require(not attrs[3] & termios.ECHO, "Password prompt no longer private.")
+                        if line:
+                            redactions.add(line.encode())
+                    elif attrs[3] & termios.ECHO:
+                        # The operator's own terminal already echoed this answer.
+                        attrs[3] &= ~termios.ECHO
+                        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+                    data = line.encode() + b"\n"
+                    require(os.write(fd, data) == len(data), "Incomplete terminal input.")
+                try:
+                    conn.sendall(b'{"ok":true}\n')
+                except OSError:
+                    pass  # The answer reached the command. Do not retry or interrupt it.
+                return line is not None
+    raise ValueError("Confirmation timed out")
+
+
+def captured(out, redactions, *, prompt=False):
+    # Look past the raw output limit to catch secrets straddling it. Never
+    # expose those extra bytes, even if earlier redactions shorten the text.
+    data = out
+    if redactions:
+        pattern = b"|".join(re.escape(s) for s in sorted(redactions, key=len, reverse=True))
+        data = bytearray()
+        start = 0
+        for match in re.finditer(pattern, out):
+            if match.start() >= MAX_OUTPUT:
+                break
+            data.extend(out[start:match.start()])
+            data.extend(b"[redacted]")
+            start = match.end()
+        data.extend(out[start:MAX_OUTPUT])
+    truncated = max(len(out), len(data)) > MAX_OUTPUT
+    require(not (prompt and truncated), "Prompt exceeds the output limit.")
+    text = data[:MAX_OUTPUT].decode(errors="replace").replace("\r\n", "\n")
+    return printable(text) + ("\n[truncated]" if truncated else "")
+
+
+def execute(command, row=None):
+    # Give the command its own PTY, never the operator's login terminal.
     def child():
         os.chdir("/")
         os.execve(
@@ -389,10 +528,13 @@ def execute(command, secret):
                 "USER": "root",
                 "LANG": "C.UTF-8",
                 "TERM": "dumb",
+                "PAGER": "cat",
+                "SYSTEMD_PAGER": "cat",
             },
         )
 
-    if secret:
+    tty = row is not None
+    if tty:
         pid, fd = pty.fork()
         if pid == 0:
             try:
@@ -413,8 +555,10 @@ def execute(command, secret):
                 os._exit(126)
         os.close(write)
     out = bytearray()
-    sent = 0
-    deadline = time.monotonic() + (300 if secret else 3500)
+    tail = b""
+    redactions = set()
+
+    deadline = time.monotonic() + 3500
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(fd, selectors.EVENT_READ)
@@ -422,29 +566,37 @@ def execute(command, secret):
                 try:
                     chunk = os.read(fd, 8192)
                 except OSError as exc:
-                    if not secret or exc.errno != 5:
+                    if not tty or exc.errno != 5:
                         raise
                     break
                 if not chunk:
                     break
-                out.extend(chunk[: max(0, MAX_OUTPUT + 1 - len(out))])
-                if secret and sent < 2 and chunk.rstrip().endswith(b":"):
-                    if not termios.tcgetattr(fd)[3] & termios.ECHO:
-                        os.write(fd, secret.encode() + b"\n")
-                        sent += 1
+                out.extend(chunk[: max(0, MAX_OUTPUT + HIDDEN_LIMIT - len(out))])
+                tail = (tail + chunk)[-256:]
+                if tty and (kind := prompt_kind(tail)):
+                    text = captured(out, redactions, prompt=True)
+                    answered = confirm(row, fd, text, deadline, kind, redactions)
+                    if answered is False:
+                        os.killpg(pid, signal.SIGKILL)
+                        return 130, text + "\nCancelled."
+                    if answered:
+                        if kind == "prompt":
+                            out.extend(b"\n")
+                        tail = b""
             else:
                 os.killpg(pid, signal.SIGKILL)
                 out.extend(b"\nTimed out. Check host state.")
+    except BaseException:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise
     finally:
         os.close(fd)
         _, status = os.waitpid(pid, 0)
-    text = out.decode(errors="replace").replace("\r\n", "\n")
-    if secret:
-        text = text.replace(secret, "[redacted]")
-    if len(out) > MAX_OUTPUT:
-        text += "\n[truncated]"
     code = os.waitstatus_to_exitcode(status)
-    return code if code >= 0 else 128 - code, printable(text)
+    return code if code >= 0 else 128 - code, captured(out, redactions)
 
 
 def worker(data):
@@ -467,7 +619,7 @@ def run_job(db, data):
         )
     actor, name = row["actor"], row["host"]
     try:
-        require(row["fingerprint"] == inventory(), "VM inventory changed. Review a new plan.")
+        current = inventory()
         cfg = config()
         require(
             cfg["name"] == name
@@ -475,7 +627,11 @@ def run_job(db, data):
             and 0 <= time.time() - row["created"] < 180,
             "Grant expired or revoked",
         )
-        code, output = execute(row["script"], data["secret"])
+        require(
+            inventory_matches(cfg, row["fingerprint"], *current),
+            "VM inventory changed. Review a new plan.",
+        )
+        code, output = execute(row["script"], row if actor.startswith("cli:") else None)
     except Exception as exc:
         code, output = (
             1,

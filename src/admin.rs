@@ -19,6 +19,12 @@ pub fn command() -> Command {
         .subcommand_required(true)
         .subcommand(Command::new("setup").about("Create, adopt or connect to an admin VM"))
         .subcommand(Command::new("status").about("Show the local role, peers and active grants"))
+        .subcommand(Command::new("plan-create")
+            .about("Print create, slot and Gateway commands on the selected host without running them")
+            .arg(Arg::new("name").required(true))
+            .arg(Arg::new("host").long("host").required(true).help("Require this local admin alias"))
+            .arg(Arg::new("class").long("class").value_parser(["member", "test", "service"]).default_value("member"))
+            .arg(Arg::new("user").long("user").help("Gateway login (default: VM name)")))
         .subcommand(Command::new("pair").about("Link another host by exchanging public identities"))
         .subcommand(Command::new("unpair").about("Revoke a host connection").arg(Arg::new("host").required(true)))
         .subcommand(Command::new("disable").about("Revoke administrative access and retain the VM")
@@ -27,12 +33,11 @@ pub fn command() -> Command {
             .arg(Arg::new("id").required(true))
             .arg(Arg::new("host").long("host")))
         .subcommand(Command::new("terminal").hide(true)
-            .override_usage("vmadm [--host HOST] [--password] 'request'")
-            .arg(Arg::new("password").long("password").action(ArgAction::SetTrue).help("Prompt privately for a password after approval"))
-            .about("Ask DeepSeek to propose commands. Review each script before running it as root. Without a terminal, only show a proposal.")
-            .arg(Arg::new("host").long("host").help("Target host (default: this host)"))
+            .override_usage("vmadm [--host HOST] 'request'")
+            .about("Get one editable command or a hint. Press Enter to run as root. Enter passwords only at hidden prompts. Without a terminal, only preview.")
+            .arg(Arg::new("host").long("host").help("Pin the target host. With multiple hosts, specify one here or in the request."))
             .arg(Arg::new("request").required(true)))
-        .subcommands(["serve","web","worker"].map(|name| Command::new(name).hide(true)))
+        .subcommands(["serve","web","worker","shell"].map(|name| Command::new(name).hide(true)))
 }
 
 pub fn dispatch(args: &ArgMatches) -> Result<u8> {
@@ -44,16 +49,21 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
     put("__main__.py", include_bytes!("admin/main.py"))?;
     put("control.py", include_bytes!("admin/control.py"))?;
     put("peers.py", include_bytes!("admin/peers.py"))?;
+    if matches!(verb, "shell" | "serve") {
+        put("host_shell.py", include_bytes!("admin/host_shell.py"))?;
+    }
+    if matches!(verb, "terminal" | "serve") {
+        put("request.py", include_bytes!("admin/request.py"))?;
+    }
     if matches!(
         verb,
-        "setup" | "pair" | "disable" | "unpair" | "status" | "serve"
+        "setup" | "pair" | "disable" | "unpair" | "status" | "serve" | "plan-create"
     ) {
         put("setup.py", include_bytes!("admin/setup.py"))?;
     }
     if verb == "setup" {
         put("vmadm", include_bytes!("../scripts/vmadm"))?;
         put("SKILL.md", include_bytes!("admin/SKILL.md"))?;
-        put("request.py", include_bytes!("admin/request.py"))?;
         put(
             "vmnook-commands.md",
             include_bytes!("../docs/vmnook-cli.md"),
@@ -93,13 +103,19 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
                 crate::install::release::default_template(&platform::Host::default())?,
             );
         }
+        "plan-create" => {
+            let name = options.get_one::<String>("name").unwrap();
+            process.args([
+                name,
+                options.get_one::<String>("host").unwrap(),
+                options.get_one::<String>("class").unwrap(),
+                options.get_one::<String>("user").unwrap_or(name),
+            ]);
+        }
         "disable" if options.get_flag("uninstall") => {
             process.arg("--uninstall");
         }
         "terminal" | "result" => {
-            if verb == "terminal" && options.get_flag("password") {
-                process.env("VMADM_PASSWORD_PROMPT", "1");
-            }
             process.arg(options.get_one::<String>("host").map_or("", String::as_str));
             process.arg(
                 options
@@ -131,6 +147,30 @@ pub(crate) fn web_operator() -> Option<String> {
         && config["operator"] == name
         && config["account"] == crate::identity::sha256(user.password_hash.as_bytes()))
     .then_some(name)
+}
+
+pub(crate) fn shell() -> std::io::Result<tokio::process::Child> {
+    // Run outside the read-only portal service. Closing the pipe ends the PTY.
+    tokio::process::Command::new("/usr/bin/systemd-run")
+        .args([
+            "--quiet",
+            "--pipe",
+            "--collect",
+            "--wait",
+            "--property=RuntimeMaxSec=2h",
+            "--property=TimeoutStopSec=5s",
+            "--",
+            BINARY,
+            "admin",
+            "shell",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
 }
 
 pub(crate) fn web(operator: &str, session: &str, body: &[u8]) -> Result<Vec<u8>> {

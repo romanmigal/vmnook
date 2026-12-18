@@ -267,9 +267,15 @@ enum Auth {
 mod trial;
 
 // Keep the original HTML intact until the trial has verified its digest.
-fn add_wake_button(page: &mut Vec<u8>) {
-    if let Some(head) = memchr::memmem::find(page, b"</head>") {
-        let script = concat!("<script>", include_str!("server/wake.js"), "</script>");
+fn add_workspace_controls(page: &mut Vec<u8>, name: &str) {
+    if crate::inspect::vm_name(name)
+        && let Some(head) = memchr::memmem::find(page, b"</head>")
+    {
+        let admin = name == super::portal::ADMIN_VM && crate::admin::web_operator().is_some();
+        let script = format!(
+            r#"<script data-vm="{name}" data-admin="{admin}">{}</script>"#,
+            include_str!("server/wake.js")
+        );
         page.splice(head..head, script.bytes());
     }
 }
@@ -701,7 +707,15 @@ impl Gateway {
                 .ok_or(Error::Backend)?
                 .clone();
             if let Some(files) = &self.trial_files
-                && trial::record(files, request, &upstream.process, target, &original, mime)
+                && trial::record(
+                    files,
+                    request,
+                    &upstream.process,
+                    target,
+                    &original,
+                    mime,
+                    &self.name,
+                )
             {
                 parts
                     .headers
@@ -709,7 +723,7 @@ impl Gateway {
             }
             if document && require_type(&parts.headers, "text/html").is_ok() {
                 let mut page = original.to_vec();
-                add_wake_button(&mut page);
+                add_workspace_controls(&mut page, &self.name);
                 return Ok(Response::from_parts(parts, Body::from(page)));
             }
             return Ok(Response::from_parts(parts, Body::from(original)));
@@ -1905,6 +1919,17 @@ fn admin_identity_operator(configured: Option<&str>, user: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_identity_comes_from_the_gateway() {
+        let mut page = b"<head></head><body>adm</body>".to_vec();
+        add_workspace_controls(&mut page, "demo-3");
+        assert!(page.starts_with(br#"<head><script data-vm="demo-3" data-admin="false">"#));
+        assert!(page.ends_with(b"</script></head><body>adm</body>"));
+        let mut invalid = b"<head></head>".to_vec();
+        add_workspace_controls(&mut invalid, "a\"></script>");
+        assert_eq!(invalid, b"<head></head>");
+    }
 
     #[test]
     fn admin_identity_requires_the_managed_admin_gateway_and_operator() {

@@ -1,5 +1,13 @@
 # VMNook release notes
 
+## v0.2.14 · 2026-12-18
+
+- The shared Gateway portal adds an interactive **root terminal** for the `adm` operator. Choose the host before connecting. Commands run as root when you press Enter, without a second approval. The Harness terminal still runs inside the guest.
+- Ask `/vmadm` for commands to review and copy. `vmnook admin plan-create` finds a free slot and Gateway port and prints the creation steps. The workspace shows the VM name and offers **Wake up** after the VM sleeps.
+- The `vmadm` CLI returns one editable command or a hint. Review the line and press Enter to run it. Respond to command confirmations and hidden password prompts in the same terminal. The `--password` option is removed. Command output stays in the terminal.
+- A suspended VM keeps its snapshot when `stop` or `destroy` refuses. The message explains how to discard saved memory separately. `internet revoke` distinguishes a new revocation from an already disabled grant.
+- Upgrade the controller and all paired nodes together. Review who has root access, sign in again after the Gateway restarts and [refresh the admin components](docs/runbook.md#update-admin-components).
+
 ## v0.2.13 · 2026-12-18
 
 - Fix `policy mismatch` when reusing the name of a deleted VM. This includes `sudo vmnook admin setup` after removing a previous `adm` with a different class.

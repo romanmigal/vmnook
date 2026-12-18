@@ -214,7 +214,7 @@ See the [runbook](runbook.md) for backups, recovery and shared folders.
 
 ## 5. Optional admin access
 
-Host administration lets an operator review and run Linux commands on one or more hosts. A guest named `adm` runs DeepSeek Harness with the `/vmadm` skill, which only proposes scripts. The host operator reviews each script and confirms it on the target host.
+The `adm` guest runs DeepSeek Harness with the `/vmadm` skill. In chat it writes commands for you to copy. The portal gives the configured operator an interactive root terminal on the chosen host. The `vmadm` CLI keeps a separate review step for each script.
 
 ### 5.1. Choose the topology
 
@@ -233,20 +233,26 @@ On an empty host, setup checks for a free network slot, at least 6 GiB free on `
 
 1. Creates the `adm` VM from the standard template with class `test`, default 1 GiB RAM and suspend after 60 seconds of confirmed idle time. The guest user `adm` gets its own group `vm-adm`.
 2. Assigns a free slot, attaches `adm` to the model proxy and sets up an HTTPS Gateway with the single account `adm` on a free port. Use the shared sign-in port `8440` to open it; setup does not use that port for the Gateway.
-3. Installs the `/vmadm` skill and `/usr/local/bin/vmadm` and asks for confirmation to grant the Gateway operator approval of root commands through the shared portal.
+3. Installs the `/vmadm` skill and `/usr/local/bin/vmadm` and asks whether to let the dedicated operator open root terminals through the shared portal.
 4. Prints the Gateway URL, the operator name and the example `vmadm` command. It offers an optional billable test request to the model.
 
 If the setup is interrupted, the base installation remains working and rerunning `sudo vmnook admin setup` continues from the current state.
 
 ### 5.3. Connect the first command
 
-On the controller, open the shared sign-in page on port `8440`, enter VM name `adm` and the operator credentials. VMNook redirects the operator to the separate `/admin` panel, which embeds Harness and shows the **Host operations** sidebar. Ask `/vmadm` in Harness, for example:
+On the controller, open the shared sign-in page on port `8440` and enter VM name `adm` and the operator credentials. The portal opens Harness at `/admin`. The red **ADMIN · adm** label identifies the current VM. **Host** selects the server you will administer.
+
+On a newly created `adm` VM, **create the workspace only under Home** (`~`). In **Select Workspace Directory**, choose **Home → New folder**, enter `workspace`, then create and open `~/workspace`. The `~/storage` shortcut points to a shared folder that is not mounted on this VM, so creating a folder there fails with `EACCES` (permission denied).
+
+Try this request in Harness.
 
 ```text
-Show free disk space on the host and list the VMs.
+/vmadm Show free disk space on the host and list the VMs.
 ```
 
-In the sidebar, choose **Review next command**, read the script and its target host, then choose **Run once**. After the script finishes, select the output excerpt to share with DeepSeek or send only the exit code. The runbook covers [approval, output sharing and failures](runbook.md#administer-hosts-from-the-adm-vm).
+With one host the target is automatic. With several, specify an alias in chat or answer the skill’s question, then select that host in the header. Check the target, choose **Open root terminal**, paste a line or block, review it and press Enter. The model cannot see terminal output. Use **Close terminal** when finished.
+
+For `/vmadm Create a VM named demo`, paste the suggested `vmnook admin plan-create` command first. It checks the host and prints a copyable block for creation, slot assignment and Gateway setup. Run the block or its individual commands in order. Type the password only at the terminal prompts. See the [host terminal guide](lan-gateway.md#host-administration-panel).
 
 From a host terminal with sudo, the same request works locally:
 
@@ -254,7 +260,7 @@ From a host terminal with sudo, the same request works locally:
 sudo vmadm 'Show free disk space and list the VMs'
 ```
 
-Without a terminal (for example from a script or piped input), `vmadm` prints the proposed script and does not run it.
+With several hosts, try `vmadm 'List VMs on worker-1'` using your paired alias. An unclear request produces a hint and exits. Otherwise, check the target and edit the command at `vmadm>`. Press Enter to run it once or Ctrl+C to cancel. The output stays in the terminal. Without a terminal, the CLI only prints a preview. See [Terminal client vmadm](vmnook-cli.md#terminal-client-vmadm).
 
 ### 5.4. Connect a second host to a shared `adm`
 
@@ -264,7 +270,7 @@ Without a terminal (for example from a script or piped input), `vmadm` prints th
 4. Compare both printed SHA-256 fingerprints on the hosts' local consoles over an independent channel. On the node, set the trusted controller Gateway operator (default `adm`) and trusted controller Linux sudo user (default `root`). Confirm the verification on both hosts.
 5. Allow TCP port `18444` only between the two paired hosts in the firewalls. Both hosts verify the other side's pinned certificate over mutual TLS. Confirm connectivity from both sides with `sudo vmnook admin status` and a read-only request from the controller and from the node.
 
-On the controller, `vmadm` targets the local host unless you name a paired node with `--host NAME`, for example `sudo vmadm --host worker-1 'Show free disk space'`. On the node, `vmadm` sends the request through the controller's `adm` and runs confirmed commands on the node itself. See the [runbook](runbook.md#connect-another-host) for disconnecting, revocation, updates and troubleshooting.
+On a controller with paired nodes, name a host in the request or use `vmadm --host worker-1 'Show free disk space'`. On a node, `vmadm` sends the request through the controller's `adm` and runs the approved command on the node itself. See the [runbook](runbook.md#connect-another-host) for disconnecting, revocation, updates and troubleshooting.
 
 ## Troubleshooting
 

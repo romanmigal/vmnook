@@ -147,6 +147,8 @@ fi
 /bin/mv "$1"/* "/tmp/$base/"
 """,
         "usr/bin/mountpoint": "exit 0",
+        "usr/sbin/nft": """test "$*" = "-j list tables" && test ! -f /tmp/fail-nft || exit 1
+echo '{"nftables":[]}'""",
         "usr/bin/findmnt": 'test "$1 $2" = "--mountpoint /srv/ssd" && test -f /tmp/ssd-mounted',
         "usr/bin/getent": """printf 'storage:x:2000:2000::/srv/ssd/storage:/usr/sbin/nologin\\n'""",
         "usr/bin/systemctl": """start_fixture_watcher() {
@@ -161,6 +163,8 @@ fi
 }
 if [ "$1" = daemon-reload ]; then
     printf '%s\\n' "$1" >> /tmp/factory-actions
+elif [ "$1 $2 $3 $4" = "show -p LoadState --value" ]; then
+    case "$5" in vmnook-internet-*.service) echo not-found ;; *) exit 1 ;; esac
 elif [ "$1" = show ] && [ "$2" = --property=LoadState ]; then
     for unit do :; done
     block="/tmp/block-backup-$unit"
@@ -382,7 +386,7 @@ esac""",
     fi ;;
 '-j link') printf '[]\\n' ;;
 '-4 route') test "$3" = get && printf '%s via 192.0.2.1 dev eth0\\n' "$4" ;;
-'link show') exit 1 ;;
+'link show') test -f "/tmp/live-$3" ;;
 *) exit 7 ;;
 esac""",
         "usr/sbin/tune2fs": """printf '%s\\n' "$*" >> /tmp/factory-actions""",
@@ -780,6 +784,37 @@ esac""",
     assigned = json.loads(run("slot", "status", "30", "--json").stdout)[0]["vm"]
     assigned_vm = root / "srv/ssd/vms" / assigned
     gateway_policy = root / "etc/vm-lifecycle/policy" / f"{assigned}.json"
+    # Revocation reports the policy change, even when the VM is offline.
+    result = run("internet", "grant", assigned, "--all")
+    assert result.returncode == 0 and f"{assigned}: all (inactive)" in result.stdout, result
+    failure = root / "tmp/fail-nft"
+    failure.touch()
+    result = run("internet", "revoke", assigned)
+    assert result.returncode != 0 and "Could not inspect internet firewall" in result.stderr, result
+    assert not result.stdout and "internet" in json.loads((assigned_vm / "vm.json").read_text())
+    failure.unlink()
+    result = run("internet", "revoke", assigned)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, f"{assigned}: Internet access disabled.\n", ""
+    ), result
+    assert "internet" not in json.loads((assigned_vm / "vm.json").read_text())
+    baseline = gateway_policy.read_bytes()
+    result = run("internet", "revoke", assigned)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, f"{assigned}: Internet access already disabled.\n", ""
+    ), result
+    assert gateway_policy.read_bytes() == baseline
+    result = run("internet", "status", assigned)
+    assert result.stdout == f"{assigned}: baseline (inactive)\n  The VM is not running\n", result
+    assert json.loads(run("internet", "status", assigned, "--json").stdout) == {
+        "name": assigned, "mode": "baseline", "names": [], "state": "inactive", "reason": "The VM is not running"
+    }
+    pending = put(assigned_vm, ".lifecycle/internet-change.json",
+                  json.dumps({"after": json.loads((assigned_vm / "vm.json").read_text())}).encode(), 0o600)
+    blocked = json.loads(run("internet", "status", assigned, "--json").stdout)
+    assert blocked["state"] == "blocked" and "incomplete" in blocked["reason"], blocked
+    pending.unlink()
+
     epoch_before_model = json.loads(gateway_policy.read_text())["key_epoch"]
     model = ["model", "set", assigned, "--provider", "deepseek"]
     invalid = run(*model, "--allow-ip", "127.0.0.1")
@@ -1030,6 +1065,11 @@ esac""",
                 assert (result.returncode, result.stdout, result.stderr) == (0, f"{assigned}: running\n", ""), result
                 registry = assigned_vm / ".lifecycle/registry.json"
                 assert json.loads(registry.read_text())["process"] == ["fixture-boot", 9, "99"]
+                tap = root / "tmp/live-tap30"
+                tap.touch()
+                result = run("internet", "revoke", assigned)
+                assert (result.returncode, result.stdout) == (0, f"{assigned}: Internet access already disabled.\n"), result
+                tap.unlink()
                 script = 'read -r line; echo "$HOME: $line" | /bin/busybox cat; echo diagnostic >&2; exit 42'
                 result = run("sh", assigned, script, input="hello guest\n")
                 assert (result.returncode, result.stdout, result.stderr) == (42, "/guest-home: hello guest\n", "diagnostic\n"), result
@@ -1164,6 +1204,9 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             result = rpc("turn/start")
             assert result.returncode == 1 and "Harness replied HTTP 503" in result.stderr, result
             assert json.loads(registry.read_text())["request"]["status"] == "uncertain"
+            refused = run("stop", assigned)
+            assert refused.returncode == 3 and f"sudo vmnook acknowledge {assigned}" in refused.stderr, refused
+            assert "--abandon-snapshot" not in refused.stderr
             transport_failure.unlink()
             result = rpc("turn/start")
             assert result.returncode == 1 and "earlier request has an uncertain outcome" in result.stderr, result
@@ -1176,6 +1219,11 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             # A guest crash cannot tell us whether the last turn ran.
             unresolved = json.loads(registry.read_text())["request"]
             state = json.loads(registry.read_text())
+            in_flight = dict(unresolved, status="in-flight", pid=state["process"])
+            registry.write_text(json.dumps(dict(state, request=in_flight)))
+            refused = run("stop", assigned)
+            assert refused.returncode == 3 and f"sudo vmnook status {assigned}" in refused.stderr, refused
+            assert "in flight" in refused.stderr and "acknowledge" not in refused.stderr
             registry.write_text(json.dumps(dict(state, idle_since=-1000)))
             assert run("host", "vm-lifecycle", "tick", assigned).returncode == 0
             state = json.loads(registry.read_text())
@@ -1358,6 +1406,19 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             assert suspended["retention"] == [retained.name], suspended
             assert not older.exists() and not generation.exists()
             assert suspended["generations"] == [retained.name], suspended
+
+            # The normal vmadm removal chain must stop before releasing the slot.
+            chain = 'vmnook stop "$1" && vmnook slot release "$1" && vmnook destroy "$1"'
+            refused = subprocess.run([*public[:-1], "/bin/busybox", "sh", "-c", chain, "sh", assigned],
+                                     capture_output=True, text=True, timeout=40)
+            assert refused.returncode == 3 and "suspended" in refused.stderr, refused
+            assert f"sudo vmnook stop {assigned} --abandon-snapshot" in refused.stderr, refused
+            assert "acknowledge" not in refused.stderr and "uncertain" not in refused.stderr
+            direct = run("destroy", assigned)
+            assert (direct.returncode, direct.stderr) == (3, refused.stderr), direct
+            assert json.loads(registry.read_text()) == suspended and retained.is_dir()
+            assert json.loads((assigned_vm / "vm.json").read_text())["slot"] == 30
+            assert (assigned_vm / "rootfs.ext4").is_file()
 
             # Upgrade a sleeping VM. Only the active snapshot is in retention.
             # The older disk and policy have changed since that snapshot was saved.

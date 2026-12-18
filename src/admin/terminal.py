@@ -1,20 +1,19 @@
-"""Local operator interface for the same host jobs used by the Gateway."""
+"""Review one suggestion locally. No terminal input or job results go to Harness."""
 
-import getpass
 import os
-import queue
 import readline
+import re
 import secrets
+import select
 import sys
 import termios
-import threading
 import time
 from contextlib import suppress
 
 import control as c
 import peers
 
-ERRORS = (OSError, ValueError, c.subprocess.SubprocessError)
+ERRORS = (OSError, ValueError, termios.error, c.subprocess.SubprocessError)
 
 
 def edit(text, label):
@@ -28,139 +27,195 @@ def edit(text, label):
         readline.clear_history()
 
 
-def interact(cfg, actor, target, channel, proposal):
-    session = channel[4:]
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def read_answer(prompt, hidden, pending):
+    # Keep polling during input. A blocking password reader would leave
+    # echo off after the remote operation expired or lost its grant.
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd) if hidden else None
+    try:
+        if hidden:
+            attrs = saved.copy()
+            attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+            termios.tcsetattr(fd, termios.TCSAFLUSH, attrs)
+            c.require(not termios.tcgetattr(fd)[3] & termios.ECHO, "Cannot hide terminal input.")
+        else:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        print(prompt, end="", flush=True)
+        while not select.select([fd], [], [], 1)[0]:
+            if not pending():
+                return None
+        limit = c.HIDDEN_LIMIT if hidden else c.PUBLIC_LIMIT
+        raw = os.read(fd, limit + 2)
+        c.require(len(raw) <= limit + 1, f"Terminal input exceeds {limit} bytes.")
+        if not raw or not raw.endswith(b"\n"):
+            raise KeyboardInterrupt
+        try:
+            line = raw[:-1].decode()
+        except UnicodeDecodeError:
+            raise ValueError("Invalid terminal input.") from None
+        c.require(line.isprintable(), "Invalid terminal input.")
+        return line
+    finally:
+        if hidden:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+            print(flush=True)
+
+
+def host_mentions(hosts, prompt):
+    # Keep paths, URLs and addresses intact. Only isolated names can select a host.
+    words = [s.strip("()[]{}<>\"'\x60,;:?!\u00ab\u00bb") for s in prompt.split()]
+    names = {name.lower() for name in hosts}
+    # English and Russian destination phrases, including "on host NAME".
+    prepositions = {"on", "at", "\u043d\u0430"}
+    labels = {
+        "host", "server", "\u0445\u043e\u0441\u0442\u0435", "\u0441\u0435\u0440\u0432\u0435\u0440\u0435"
+    }
+    modifiers = {"the", "this", "that"}
+    found = set()
+    unknown = set()
+    for i, word in enumerate(words):
+        marked = word.startswith(("@", "--host="))
+        if marked:
+            word = word.split("=", 1)[1] if word.startswith("--host=") else word[1:]
+        if not word.isascii():
+            continue
+        token = re.sub(r":\d+$", "", word.lower())
+        if token not in names:
+            token = token.removesuffix(".")
+        if token in names:
+            found.add(token)
+            continue
+        previous = words[i - 1].lower() if i else ""
+        # Allow one modifier between the preposition and the host label.
+        if previous in labels:
+            destination = any(w.lower() in prepositions for w in words[max(0, i - 3):i - 1])
+        else:
+            destination = previous in prepositions and token not in labels | modifiers
+        if (marked or previous == "--host" or destination) and c.NAME.fullmatch(token):
+            unknown.add(token)
+    return [h for h in hosts if h.lower() in found], sorted(unknown)
+
+
+def select_host(cfg, explicit, prompt):
+    # Resolve only the operator's original words, never model text or command output.
+    hosts = c.hosts(cfg)
+    choices = hosts if cfg["role"] == "controller" else [cfg["name"]]
+    mentioned, unknown = host_mentions(hosts, prompt)
+    hint = f"Specify one target with --host NAME. Available: {', '.join(choices)}."
+    c.require(not unknown, f"Unknown host: {', '.join(unknown)}. {hint}")
+    if explicit:
+        c.require(explicit in choices, hint)
+        c.require(
+            not mentioned or mentioned == [explicit],
+            f"--host {explicit} conflicts with the request. Name only one host.",
+        )
+        return explicit
+    if len(mentioned) == 1:
+        c.require(mentioned[0] in choices, "A paired node can administer only itself. " + hint)
+        return mentioned[0]
+    c.require(not mentioned and len(choices) == 1, hint)
+    return choices[0]
+
+
+def run(cfg, actor, explicit, prompt):
+    prompt = prompt.strip().removeprefix("/vmadm ").strip()
+    try:
+        c.require(prompt and prompt != "/vmadm", "Enter a request.")
+        c.checked_text(prompt, "request")
+        target = select_host(cfg, explicit, prompt)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    proposal = peers.suggest(cfg, target, prompt)
+    if "hint" in proposal:
+        print(proposal["hint"], file=sys.stderr)
+        return 2
+    command = proposal["command"]
+    if not interactive():
+        print(command)
+        return 0
+    return review(cfg, actor, target, command)
+
+
+def review(cfg, actor, target, command):
+    session, proposal = secrets.token_hex(16), secrets.token_hex(16)
 
     def perform(action, **fields):
-        return peers.perform(
-            c.config(), target, actor, session, action, dict(fields, id=proposal["id"])
-        )
+        c.require(c.config() == cfg, "Host access changed. Check the target.")
+        return peers.perform(cfg, target, actor, session, action, dict(fields, id=proposal))
 
-    def answer(code, output):
-        peers.relay(cfg, channel, "answer", dict(id=proposal["id"], code=code, output=output))
-
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print(proposal["command"], end="" if proposal["command"].endswith("\n") else "\n")
-        answer(130, "Preview only; nothing ran.")
-        return 0
-    command = proposal["command"].rstrip("\n")
-    item = None
+    item = perform("plan", command=command)
+    job = c.checked(item["job"])
     try:
-        c.require(proposal["host"] in ("", target), "Host mismatch. Check --host and the request.")
-        while True:
-            item = perform("plan", command=command)
-            print(f"\n{target}   root   /   {item['job']}", flush=True)
-            print("Enter runs this script once. Edit to review changes. Ctrl+C cancels.")
-            line = edit(item["command"], "vmadm> ")
-            if not line.strip():
-                raise KeyboardInterrupt
-            if line == command:
-                break
-            perform("cancel", job=item["job"])
-            item = None
-            command = c.script(line)
-        job = item["job"]
-        secret = (
-            getpass.getpass("Protected password (Enter to skip): ")
-            if os.getenv("VMADM_PASSWORD_PROMPT")
-            else ""
-        )
-        current = peers.relay(c.config(), channel, "peek", {})
-        c.require(current == proposal, "Proposal expired or changed. Nothing ran.")
-        peers.relay(c.config(), channel, "hold", {"id": proposal["id"]})
-    except (KeyboardInterrupt, EOFError):
-        if item:
-            with suppress(*ERRORS):
-                perform("cancel", job=item["job"])
+        c.require(item["target"] == target and item["command"] == command, "Preview changed.")
+        print(f"root@{target} /   Enter to run, Ctrl+C to cancel", flush=True)
+        line = edit(command, "vmadm> ")
+        if not line.strip():
+            raise KeyboardInterrupt
+        if line != command:
+            c.require("\n" not in line, "Enter one command line.")
+            perform("edit", job=job, command=command, replacement=c.script(line))
+    except (*ERRORS, KeyboardInterrupt, EOFError) as exc:
         with suppress(*ERRORS):
-            answer(130, "Operator declined. Stop.")
-        raise KeyboardInterrupt
-    except ERRORS:
-        with suppress(*ERRORS):
-            answer(1, "Host validation or communication failed. Stop.")
+            perform("cancel", job=job)
+        if isinstance(exc, EOFError):
+            raise KeyboardInterrupt from None
         raise
-    print(f"To check later: sudo vmnook admin result --host {target} {job}", flush=True)
+
+    check = f"Check: sudo vmnook admin result --host {target} {job}"
+    shown = ""
+    token = None
     try:
-        perform("approve", command=command, job=job, secret=secret)
+        perform("approve", command=line, job=job)
         deadline = time.monotonic() + 3650
+        reminder = time.monotonic() + c.CONFIRM_SECONDS
         while time.monotonic() < deadline:
             status = perform("status", job=job)
             if status["state"] in ("done", "failed"):
                 break
-            c.require(
-                status["state"] in ("running", "approved"),
-                "Operation interrupted. Check the target.",
-            )
+            c.require(status["state"] in ("running", "approved"), "Operation interrupted.")
+            hidden = "private_prompt" in status
+            if hidden or "prompt" in status:
+                token = c.checked(status["token"])
+                prompt = c.printable(status["private_prompt" if hidden else "prompt"])
+                answer = read_answer(
+                    prompt.removeprefix(shown).removeprefix("\n") if shown else prompt,
+                    hidden,
+                    lambda: perform("status", job=job).get("token") == token,
+                )
+                if answer is not None:
+                    perform("reply", job=job, token=token, line=answer)
+                    del answer
+                shown = prompt
+                token = None
+                reminder = time.monotonic() + c.CONFIRM_SECONDS
+                continue
+            if reminder is not None and time.monotonic() >= reminder:
+                print("Still running. For custom prompts use the portal host terminal. "
+                      "Check the current operation before retrying.", file=sys.stderr)
+                reminder = None
             time.sleep(1)
         else:
-            raise ValueError(f"Outcome unknown. Check operation {job}.")
+            raise ValueError("Outcome unknown.")
     except (*ERRORS, KeyboardInterrupt):
-        with suppress(*ERRORS):
-            answer(1, "Outcome unknown. Do not retry. Check operation " + job)
+        if token:
+            with suppress(*ERRORS):
+                perform("reply", job=job, token=token, line=None)
+        print(check, file=sys.stderr)
         raise
-    code, output = status["code"], status["output"]
-    print(output, end="" if output.endswith("\n") else "\n")
-    print(f"Exit {code}. Only share output with DeepSeek after reviewing it.")
-    try:
-        mode = edit("", "[Enter] status only   [e] edit excerpt   [s] stop > ").strip()
-        if mode not in ("", "e"):
-            raise KeyboardInterrupt
-        selected = ""
-        if mode == "e":
-            selected = edit("", "Share> ")
-            c.require(len(selected.encode()) <= c.MAX_OUTPUT, "Excerpt exceeds 32 KiB")
-    except (EOFError, KeyboardInterrupt):
-        with suppress(*ERRORS):
-            answer(130, "Operator stopped. Do not retry.")
-        raise KeyboardInterrupt
-    try:
-        answer(code, selected)
-    except ERRORS as exc:
-        raise ValueError(
-            f"Operation {job} finished. Result not delivered to Harness. Do not repeat."
-        ) from exc
+    output = status["output"].removeprefix(shown)
+    if shown:
+        output = output.removeprefix("\n")
+    if output:
+        print(output, end="" if output.endswith("\n") else "\n")
+    code = status["code"]
+    if code or not output:
+        print(f"Exit {code}.", file=sys.stderr)
+    if code:
+        print(check, file=sys.stderr)
     return code
-
-
-def run(cfg, actor, target, prompt):
-    prompt = prompt.strip().removeprefix("/vmadm ")
-    c.require(prompt and prompt != "/vmadm", "Enter a request")
-    channel = "cli-" + secrets.token_hex(16)
-    done = queue.Queue()
-    for prefix in (r"\e[", r"\eO"):
-        readline.parse_and_bind(f'"{prefix}A": previous-screen-line')
-        readline.parse_and_bind(f'"{prefix}B": next-screen-line')
-
-    def ask():
-        try:
-            done.put(peers.relay(cfg, channel, "ask", {"target": target, "prompt": prompt}))
-        except Exception as exc:
-            done.put(exc)
-
-    threading.Thread(target=ask, daemon=True).start()
-    exit_code = 0
-    seen = set()
-    idle = 0
-    while True:
-        try:
-            result = done.get(timeout=1)
-        except queue.Empty:
-            try:
-                request = peers.relay(cfg, channel, "peek", {})
-            except ERRORS:
-                # --start may still be waking a cold or suspended guest.
-                idle += 1
-                if idle > 60:
-                    raise
-                continue
-            idle = 0
-            if request and request["id"] not in seen:
-                seen.add(request["id"])
-                exit_code = interact(cfg, actor, target, channel, request)
-                if not (sys.stdin.isatty() and sys.stdout.isatty()):
-                    return exit_code
-            continue
-        if isinstance(result, Exception):
-            raise result
-        print(result["text"])
-        return exit_code

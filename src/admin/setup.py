@@ -1,5 +1,6 @@
 """Interactive provisioning. Changes to guests go through the public controller."""
 
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -12,6 +13,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -67,6 +69,30 @@ def save(cfg):
     atomic(c.CONFIG, json.dumps(cfg).encode())
 
 
+def publish_hosts(cfg, clear=False):
+    # Only names. The file is a hint for conversation, never an access grant.
+    if cfg["role"] != "controller":
+        return
+    script = """import os, pathlib, sys, tempfile
+root = pathlib.Path.home() / ".dsh"
+with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
+    out.write(sys.stdin.buffer.read())
+os.replace(out.name, root / "vmnook-hosts.json")
+"""
+    try:
+        c.check_guest(cfg)
+        c.call(
+            ["sh", "--start", "adm", "python3 -I -c " + shlex.quote(script)],
+            data=json.dumps([] if clear else c.hosts(cfg)).encode(),
+            timeout=90,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if clear:
+            print("Access disabled. Offline adm may retain inactive host hints.", file=sys.stderr)
+        else:
+            print("Host hints in adm may be stale. Retry sudo vmnook admin setup.", file=sys.stderr)
+
+
 def run(*args):
     subprocess.run(args, check=True)
 
@@ -95,6 +121,7 @@ def revoke_from_peer(name, certificate, conn):
         try:
             peers.send(conn, {"result": {"revoked": True}})
         finally:
+            publish_hosts(cfg)
             if not cfg["peers"] and UNIT.is_file() and UNIT.read_text() == SERVICE:
                 run("systemctl", "disable", "--now", "--no-block", UNIT.name)
 
@@ -116,6 +143,7 @@ def disconnect(cfg, names, disable=False):
                 f"Access revoked locally. On {name} verify or run: sudo vmnook admin unpair {cfg['name']}"
             )
     service(cfg)
+    publish_hosts(old if disable else cfg, clear=disable)
 
 
 def pair(cfg):
@@ -166,6 +194,7 @@ def pair(cfg):
         cfg["operator"] = c.checked(choose("Trusted controller Gateway operator", "adm"), c.NAME)
         cli = c.checked(choose("Trusted controller Linux sudo user", "root"), c.NAME)
         cfg["allow"] = ["web:" + cfg["operator"], "cli:" + cli]
+        print("The controller Gateway operator can open an interactive root terminal here.")
         print("This controller can authorize root commands here for:", ", ".join(cfg["allow"]))
     else:
         print("This host can send prompts to your admin VM from its local CLI.")
@@ -174,6 +203,7 @@ def pair(cfg):
     cfg["peers"][name] = peer
     save(cfg)
     service(cfg)
+    publish_hosts(cfg)
     print("Paired", name, "- allow TCP", peers.PORT, "only between these two hosts.")
 
 
@@ -194,14 +224,16 @@ def address_choice():
     return address
 
 
-def free_port(address, reserved=8440):
+def free_port(address, reserved=8440, used=()):
     for port in range(8443, 65536):
-        if port == reserved:
+        if port == reserved or port in used:
             continue
         with socket.socket() as sock:
             try:
                 sock.bind((address, port))
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
+                    raise
                 continue
             return str(port)
     raise ValueError("No free Gateway port")
@@ -226,7 +258,7 @@ def install_client(cfg):
 
 
 def install_skill():
-    files = {f: (HERE / f).read_text() for f in ("SKILL.md", "request.py")}
+    files = {"SKILL.md": (HERE / "SKILL.md").read_text()}
     for reference in ("vmnook-commands.md", "runbook.md"):
         files["references/" + reference] = (HERE / reference).read_text()
     script = "python3 -I -c " + shlex.quote((HERE / "guest_install.py").read_text())
@@ -242,15 +274,77 @@ def install_skill():
         confirm("Local /vmadm differs. Back it up in .dsh and install the bundled skill?")
 
 
-def gateway_plan(current):
-    directory = c.ACCOUNTS.parent
-    pending = directory / "adm.setup"
+def portal_port():
     startup = subprocess.check_output(
         ["systemctl", "show", "-p", "ExecStart", "--value", "vmnook-gateway-portal.service"],
         text=True,
     )
     option = re.search(r"--port[= ]([0-9]+)", startup)
-    reserved = int(option.group(1)) if option else 8440
+    return int(option.group(1)) if option else 8440
+
+
+def plan_create(cfg, name, host, kind, user):
+    """Print a snapshot, never make a reservation or execute the plan."""
+    c.require(host == cfg["name"], "Wrong host. Open the selected host terminal.")
+    c.require(
+        re.fullmatch("[a-z][a-z0-9-]{0,19}", name) and name not in ("root", "ubuntu"),
+        "Invalid or reserved VM name",
+    )
+    c.require(kind in ("member", "test", "service"), "Invalid class")
+    c.require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}", user), "Invalid Gateway user")
+    if any(v["name"] == name for v in json.loads(c.call(["list", "--json"]))):
+        print(f"{name} already exists on {host}. No creation commands generated.")
+        print(c.call(["status", name]).decode().strip())
+        return 1
+    directory = c.ACCOUNTS.parent
+    c.require(
+        not any((directory / (name + ext)).exists() for ext in (".json", ".setup")),
+        "Gateway configuration already exists. Inspect it before creating this VM.",
+    )
+    if c.ACCOUNTS.exists():
+        accounts = json.loads(c.ACCOUNTS.read_bytes())
+        c.require(
+            not any(name in account["vms"] for account in accounts.values()),
+            "Gateway accounts still have access to this VM name. Inspect their grants first.",
+        )
+        c.require(user not in accounts, "Gateway login already in use")
+    slots = json.loads(c.call(["slot", "status", "--all", "--json"]))
+    slot = next((s["slot"] for s in slots if s["state"] == "free"), None)
+    c.require(type(slot) is int and 0 <= slot < 64, "No free network slot")
+    configs = [json.loads(p.read_bytes()) for p in sorted(directory.glob("*.json"))]
+    if configs:
+        c.require(
+            len({(d["certificate"], d["key"]) for d in configs}) == 1,
+            "Multiple Gateway certificates. Choose a certificate and plan the Gateway manually.",
+        )
+        address = configs[0]["listen"]
+        hostname = urlsplit(configs[0]["origin"]).hostname
+    else:
+        address = hostname = cfg.get("address")
+    c.require(address and hostname, "No Gateway or paired host address to use")
+    address = str(ipaddress.IPv4Address(address))
+    c.require(not ipaddress.ip_address(address).is_unspecified, "Choose a specific LAN address")
+    pending = [json.loads(p.read_bytes()) for p in directory.glob("*.setup")]
+    c.require(all(d["user"] != user for d in pending), "Gateway login pending setup")
+    used = {urlsplit(d["origin"]).port or 443 for d in configs + [p["config"] for p in pending]}
+    port = free_port(address, portal_port(), used)
+    origin = f"https://{hostname}:{port}"
+    steps = [
+        ["vmnook", "create", name, "--class", kind],
+        ["vmnook", "slot", "assign", str(slot), name],
+        ["vmnook", "gateway", "setup", name, "--user", user, "--listen", address, "--origin", origin],
+    ]
+    print(f"# Host {host}. Copy the block or individual commands. No resources reserved.")
+    print("(\n  set -e")
+    for step in steps:
+        print("  " + shlex.join(step))
+    print(")")
+
+
+def gateway_plan(current):
+    directory = c.ACCOUNTS.parent
+    pending = directory / "adm.setup"
+    reserved = portal_port()
     configs = [json.loads(p.read_bytes()) for p in sorted(directory.glob("*.json"))]
     endpoints = {(d["listen"], urlsplit(d["origin"]).hostname) for d in configs}
     if pending.exists():
@@ -407,7 +501,7 @@ def controller(cfg):
     operator = names[0]
     verify_guest()
     account_stamp = c.operator_stamp(operator)
-    confirm(f"Grant {operator} approval of root commands via the shared Gateway portal?")
+    confirm(f"Allow {operator} to open interactive root terminals via the shared Gateway portal?")
     install_skill()
     current = status()
     c.require(
@@ -424,6 +518,7 @@ def controller(cfg):
     )
     install_client(cfg)
     save(cfg)
+    publish_hosts(cfg)
     if cfg["peers"]:
         service(cfg)
     url = current["gateway_url"]

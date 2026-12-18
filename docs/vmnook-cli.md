@@ -45,6 +45,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`access revoke`](#access)
 - [`admin disable`](#administer-hosts)
 - [`admin pair`](#administer-hosts)
+- [`admin plan-create`](#administer-hosts)
 - [`admin result`](#administer-hosts)
 - [`admin setup`](#administer-hosts)
 - [`admin status`](#administer-hosts)
@@ -229,6 +230,8 @@ sudo vmnook internet revoke demo
 Repeat `--only` or `--except` once per DNS name. Case and a final dot are ignored. List each subdomain separately, including additional names a site needs. Requests sent by an allowed web service are governed by that service. Host services, LAN destinations, other VMs and IPv6 remain isolated. Existing NFS and host model-proxy rules continue to apply. Revocation restores approved direct `model-provider` and `other` rules.
 
 For an unprepared VM, stop it, set the grant and cold-boot once. VMNook installs guest DNS configuration and the HTTPS CA from the host while the disk is offline. With a prepared VM, live changes take effect before the command succeeds. A stopped VM uses its grant on the next boot. Changing a suspended VM's grant invalidates the old snapshot, so start it with `cold-boot`. Repeating an unchanged grant keeps its policy epoch.
+
+`internet revoke` prints `Internet access disabled.` when it restores the baseline and `Internet access already disabled.` if the baseline was already in effect. This also applies to a stopped VM. Use `internet status` for runtime details.
 
 After revocation, the guest keeps its resolver configuration and CA so a later grant can take effect live. The VM's DNS relay and web proxy are closed under baseline policy.
 
@@ -421,7 +424,8 @@ sudo vmnook guest-password set demo
 | `admin pair` | Exchanges public identities with another host and adds it as a peer. Prints the local public identity and SHA-256 fingerprint, asks for the peer identity, shows the peer fingerprint and asks for confirmation. A node can have one controller; unpair it first to replace the controller. |
 | `admin unpair NAME` | Revokes local trust, requests reciprocal revocation, rotates the local grant and stops the peer listener when no peers remain. |
 | `admin disable` | Confirms, then revokes local administrative access: clears peers, rotates the grant, stops the peer listener and moves a managed `vmadm` to `/etc/vmnook/admin/`. The `adm` VM, its disk and data are retained. |
-| `admin result [--host NAME] ID` | Checks one existing operation without repeating it. Prints its state, exit code and retained output. Exits with the stored command code, or `3` when no result code exists. Without `--host`, checks the local host. It reads operations created by the same CLI identity and current grant; for a browser-approved operation use **Check operation** in the panel. |
+| `admin plan-create NAME --host ALIAS [--class CLASS] [--user LOGIN]` | Prints a creation script for this host. Requires its own configured alias. No remote execution or resource reservation. |
+| `admin result [--host NAME] ID` | Checks one existing CLI operation without repeating it. Prints its state, exit code and retained output. Exits with the stored command code, or `3` when no result code exists. Without `--host`, checks the local host. It reads operations created by the same CLI identity and current grant. Browser terminals have no receipts. After a disconnect, reopen the terminal and check the host state. |
 
 When pairing, each host generates a self-signed P-256 certificate under `/etc/vmnook/admin/`. Paired hosts trust only the certificate copied from the other side, verify the SHA-256 fingerprint over an independent channel and use mutual TLS 1.3 on TCP port `18444`. Allow that port only between the paired hosts. `vmnook-admin-peers.service` runs only while the host has at least one peer.
 
@@ -434,24 +438,48 @@ sudo vmnook admin result --host worker-1 0123456789abcdef0123456789abcdef
 sudo vmnook admin disable
 ```
 
+### Plan a new workspace
+
+In [the portal host terminal](lan-gateway.md#host-administration-panel) on `worker-1`, run the following command as root.
+
+```bash
+vmnook admin plan-create demo --host worker-1
+```
+
+The planner checks the local alias and inventory. If the VM exists it reports its status and exits without proposing changes. For a new name it finds a free network slot and checks the Gateway configuration, pending setups, portal port and actual listening sockets. It reuses the portal address or, on a fresh node, the paired address. The default class is `member` with shared storage. Choose `--class test` for an isolated workspace. The Gateway login defaults to the VM name.
+
+Copy the printed subshell or run its `create`, `slot assign` and `gateway setup` lines individually in that order. The plan reserves nothing. If a step fails, inspect the current state before continuing. Enter passwords at the prompts. The interactive session has no per-command receipt.
+
 ### Terminal client vmadm
 
-`vmadm [--host HOST] [--password] 'task'` asks Harness in `adm` to propose commands for a host and lets the operator confirm each script locally. It requires root or `sudo`; the installed wrapper calls `vmnook admin terminal` through sudo.
-
-- **Target host.** Without `--host`, the target is the local host. On a controller, `--host NAME` selects a host paired with it. On a node, `vmadm` sends the request through the controller's `adm` VM and runs confirmed commands on the node itself. An unknown or unpaired host is refused; there is no fallback to another host.
-- **Proposal and confirmation.** Harness uses the `/vmadm` skill and `request.py`, which only proposes a script and waits for an answer. With a terminal, the host shows the target alias, `root`, working directory `/`, the operation ID and the full script. Press Enter to run the displayed script once. Edit the script directly to review the final text again; each edit creates a new operation and cancels the previous one. Ctrl+C or an empty line cancels and tells the model the operator declined. Enter typed while the model is generating is discarded and cannot approve a script. A preview expires after 180 seconds, and the host rechecks the grant and VM inventory before execution.
-- **Protected input.** With `--password`, the host asks for a password without echo after you confirm the script; Enter skips it. The value goes only to the approved program through a private TTY when it prompts without echo, never through the command or systemd arguments. Matching output is replaced with `[redacted]`. Never put passwords or keys in the task text.
-- **Output.** When the command finishes, `vmadm` prints its output and exit code. Output is not sent to the model automatically. At the prompt, press Enter to send only the exit status, choose `e` to edit and send an excerpt of up to 32 KiB, or choose `s` to stop without sending output.
-- **No terminal.** If stdin or stdout is not a TTY, `vmadm` prints the proposed script, tells the model that nothing ran and exits `0`. Nothing is approved or executed.
-- **Failures.** `vmadm` returns the approved command's exit status, `130` when the operator cancels or stops, and non-zero on errors. If no result arrives within about an hour, it reports an unknown outcome and returns `1`. Check that operation with `sudo vmnook admin result` instead of repeating the command. A dropped connection or restart of the portal also leaves an operation to check by its ID; browser-approved operations are checked in the panel.
-
-The guest waits five minutes for approval. Once claimed, it waits up to 65 minutes for a result. The host job has a one-hour time limit. Only one proposal can be pending on a channel. Use printable text, spaces and newlines only. A script is limited to 16 KiB, output to 32 KiB, and a protected password to 1024 bytes.
+`vmadm [--host HOST] 'task'` asks DeepSeek in `adm` for one editable Bash command. The wrapper uses `sudo` when needed.
 
 ```sh
-sudo vmadm 'Show free disk space and list the VMs'
-sudo vmadm --host worker-1 'Show failed systemd units'
-sudo vmadm --password 'Set the guest Linux login password for demo'
+vmadm 'List VMs on worker-1'
+vmadm --host worker-1 'Show failed systemd units'
+vmadm 'Set the guest Linux login password for demo on worker-1'
+vmadm --host worker-1 'Set up the Gateway for demo with user demo-user and port 8443'
 ```
+
+For the first example, the CLI shows the target and pre-fills the command.
+
+```text
+root@worker-1 /   Enter to run, Ctrl+C to cancel
+vmadm> sudo vmnook list
+```
+
+Edit the line if needed. Press Enter once to run the final text as root in `/`. Ctrl+C or clearing the line and pressing Enter cancels. Input typed during generation is discarded. The host checks the original grant and VM inventory even if you edit the command. The preview expires after 180 seconds.
+
+The controller's registered `adm` VM can go from `running` to `suspended` while you review a command. That transition alone keeps the preview valid. A disk replacement, slot change or any other VM power transition requires a new preview.
+
+- **Target host.** Name one configured alias in your request or pin it with `--host NAME`. A single available host is used automatically. A paired node can run commands only on itself. The CLI ignores aliases inside paths, URLs and email addresses.
+- **Missing details.** If the host is ambiguous, unknown or conflicts with `--host`, the CLI prints a hint before contacting DeepSeek. If the task needs more detail, the model can return a hint instead of a command. Rerun `vmadm` with the missing detail. There is no follow-up prompt and nothing runs.
+- **Program confirmations.** After Enter, the command can ask you to type the VM name or answer a yes/no prompt in the same terminal, including on a paired host. Check the target and the displayed disk path. Type the answer only after the prompt appears. Ctrl+C cancels the pending confirmation. Each prompt expires after three minutes and accepts one visible line of up to 256 bytes. For a full interactive program, use the [portal host terminal](lan-gateway.md#host-administration-panel).
+- **Hidden input.** After Enter, VMNook can ask for a password or API key in the same terminal, including on a paired host. For a new Gateway account, type the password at `Gateway password:` and enter it again at `Repeat password:`. Neither entry is shown. If the account already exists, setup skips these prompts. Each prompt accepts a fresh answer and expires after three minutes. Ctrl+C cancels the pending input. Keep passwords and keys out of the request and command.
+- **Output.** The CLI shows up to 32 KiB of output and exits with the command's status. Successful runs omit the operation ID. If the command fails or you interrupt it after launch, the CLI prints `sudo vmnook admin result --host NAME ID` with the target and ID filled in. If the terminal disconnects first, find the ID in the [target host's audit log](audit.md). Check the outcome before retrying. Edits, passwords, exit status and output stay outside the model conversation.
+- **No terminal.** When either stdin or stdout is redirected, the CLI only prints a suggested command or a hint. It cannot run commands.
+- **Custom prompts.** Use the portal host terminal for programs with their own interactive prompts. After three minutes without a recognized prompt, `vmadm` prints a reminder and keeps waiting. Check the operation before retrying.
+- **Limits and errors.** Requests and commands are limited to 16 KiB each. Use a single printable command line without tabs. Each hidden answer accepts up to 1024 bytes of printable text. A hint returns `2`, cancellation returns `130`, and an invalid model reply or transport error fails without automatic retries. Jobs have a one-hour time limit.
 
 ## Model setup
 
@@ -521,11 +549,15 @@ sudo vmnook template capture demo --name workspace-base
 sudo vmnook create demo-next --template /srv/ssd/template/workspace-base/template.ext4.gz
 ```
 
-`destroy NAME` **permanently deletes the VM disk and its local state**, removes its units and host policy, and revokes Gateway access. Backups and shared storage are retained. A new VM using the same name gets a fresh policy epoch. Stop the VM, retire any active snapshot and release any slot first. The command displays the disk path and asks you to type the VM name.
+`destroy NAME` **permanently deletes the VM disk and its local state**, removes its units and host policy, and revokes Gateway access. Backups and shared storage are retained. A new VM using the same name gets a fresh policy epoch. Stop the VM, retire any active snapshot and release any slot first. The command displays the disk path and asks you to type the VM name. This confirmation also works inside `vmadm`.
 
 ```sh
 sudo vmnook stop demo && sudo vmnook slot release demo && sudo vmnook destroy demo
 ```
+
+Pressing Enter at `vmadm>` starts the chain. If the VM is suspended, `stop` refuses before slot release and prints the separate command to discard the saved memory state. [Check the VM before proceeding](runbook.md#remove-a-vm).
+
+At `Type the VM name to confirm:`, enter `demo` only if you intend to delete that disk. An empty or mismatched name cancels removal with exit code 3. **Earlier steps remain in effect.** If the VM is already stopped with no active snapshot or assigned slot, only `sudo vmnook destroy demo` is needed.
 
 ### Uninstall
 

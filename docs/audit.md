@@ -33,7 +33,9 @@ A record is one JSON object with `schema`, UTC `timestamp`, `event`, `actor`, `e
 
 ### Host administration events
 
-`vmnook admin` records proposals, approvals, cancellations, dispatch failures and completions in the host journal. Run `sudo vmnook audit log --vm host --since 24h` and look for `admin.*` events. Each record identifies the actor (`web:OPERATOR` or `cli:SUDO_USER`). The `detail` object gives the target alias, operation ID and final exit code when available. The journal omits scripts and captured output. The host keeps private receipts in `/var/lib/vmnook/admin/jobs.sqlite` and prunes entries older than 24 hours on the next access.
+Run `sudo vmnook audit log --vm host --since 24h` and look for `admin.*` events. Browser terminals record `admin.shell-open` and `admin.shell-close` with the operator (`web:OPERATOR`), target alias and session ID. VMNook does not record keystrokes, commands, passwords or terminal output in these events. Interactive commands have no individual receipt.
+
+The CLI records proposals, approvals, cancellations, dispatch failures and completions. Records include the actor (`cli:SUDO_USER`), target, operation ID and final exit code when available. The journal omits scripts and captured output. The host keeps private CLI receipts in `/var/lib/vmnook/admin/jobs.sqlite` and prunes entries older than 24 hours on the next access.
 
 ## 5. Retention and storage
 

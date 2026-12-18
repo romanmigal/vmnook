@@ -69,13 +69,14 @@ def capabilities():
     return {
         "version": c.call(["--version"], timeout=5).decode().strip(),
         "commands": hashlib.sha256(c.call(["--help"], timeout=5)).hexdigest(),
+        "hidden_prompts": True,
     }
 
 
 def remote(cfg, host, operation, **fields):
     item = cfg["peers"].get(host)
     c.require(item, "Unknown or revoked target. No fallback host selected.")
-    if operation in ("ask", "plan", "approve"):
+    if operation in ("suggest", "plan", "approve", "shell"):
         fields["cli"] = capabilities()
         # A legacy peer might silently ignore a new request field. Require
         # its explicit response before sending the operation itself.
@@ -87,33 +88,41 @@ def remote(cfg, host, operation, **fields):
                 conn.getpeercert(binary_form=True).hex() == item["certificate"],
                 "Wrong host certificate",
             )
-            conn.settimeout({"ask": 4530, "revoke": 10, "capabilities": 12}.get(operation, 85))
+            conn.settimeout({"suggest": 330, "revoke": 10, "capabilities": 12}.get(operation, 85))
             send(conn, dict(op=operation, target=host, **fields))
+            if operation == "shell":
+                import host_shell
+
+                return host_shell.forward(cfg, fields["actor"], conn)
             answer = receive(conn)
             if "error" in answer:
                 raise ValueError(answer["error"])
             return answer["result"]
 
 
-def handle(cfg, peer, packet):
+def handle(cfg, peer, packet, stream=None):
     c.require(packet["target"] == cfg["name"], "Peer target mismatch")
     action = packet["op"]
     if action == "capabilities":
         return capabilities()
-    if action in ("ask", "plan", "approve"):
+    if action in ("suggest", "plan", "approve", "shell"):
         c.require(packet.get("cli") == capabilities(), INCOMPATIBLE)
     body = packet["data"]
     if cfg["role"] == "controller":
-        c.check_guest(cfg)
-        c.require(
-            action in ("ask", "peek", "answer", "hold"), "Peers cannot administer the controller"
-        )
-        # A node can use only its own terminal channels on the shared guest.
-        original = c.checked(packet["channel"][4:])
-        channel = "cli-" + hashlib.sha256((peer + "/" + original).encode()).hexdigest()[:32]
-        return c.guest(channel, action, dict(body, target=peer))
-    c.require(action in ("plan", "approve", "cancel", "status"), "Invalid peer operation")
+        import request
+
+        c.require(action == "suggest", "Peers cannot administer the controller")
+        return request.ask(cfg, peer, body["prompt"])
+    c.require(
+        action in ("plan", "edit", "approve", "cancel", "status", "reply", "shell"),
+        "Invalid peer operation",
+    )
     c.require(packet["actor"] in cfg["allow"], "Operator not granted on this host")
+    if action == "shell":
+        import host_shell
+
+        c.require(stream is not None, "Terminal transport required")
+        return host_shell.local(cfg, packet["actor"], body, stream)
     return c.local(cfg, packet["actor"], c.checked(packet["session"], c.ID), action, body)
 
 
@@ -152,6 +161,8 @@ class Handler(socketserver.BaseRequestHandler):
                         import setup
 
                         setup.revoke_from_peer(peer, cert, conn)
+                    elif packet.get("op") == "shell":
+                        handle(cfg, peer, packet, conn)
                     else:
                         send(conn, {"result": handle(cfg, peer, packet)})
                 except (
@@ -191,12 +202,16 @@ def serve():
         listener.serve_forever()
 
 
-def relay(cfg, channel, action, data):
+def suggest(cfg, target, task):
+    import request
+
     if cfg["role"] == "controller":
-        c.check_guest(cfg)
-        return c.guest(channel, action, data)
-    c.require(len(cfg["peers"]) == 1, "Controller disconnected. Use local vmnook.")
-    return remote(cfg, next(iter(cfg["peers"])), action, channel=channel, data=data)
+        text = request.ask(cfg, target, task)
+    else:
+        c.require(target == cfg["name"], "A paired node can administer only itself.")
+        c.require(len(cfg["peers"]) == 1, "Controller disconnected. Use local vmnook.")
+        text = remote(cfg, next(iter(cfg["peers"])), "suggest", data={"prompt": task})
+    return request.parse(target, text)
 
 
 def perform(cfg, target, actor, session, action, data):

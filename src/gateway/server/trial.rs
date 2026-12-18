@@ -125,7 +125,7 @@ struct Candidate {
     document: Option<(String, HashSet<String>)>,
 }
 
-fn prepare(target: &str, data: &[u8], mime: HeaderValue) -> Option<Candidate> {
+fn prepare(target: &str, data: &[u8], mime: HeaderValue, name: &str) -> Option<Candidate> {
     let hash = digest(data);
     let pinned: HashMap<String, String> =
         serde_json::from_str(include_str!("../bench04.json")).ok()?;
@@ -159,7 +159,7 @@ fn prepare(target: &str, data: &[u8], mime: HeaderValue) -> Option<Candidate> {
     let document = if target == "/" {
         let prefix = format!("{PREFIX}{hash}/");
         let (mut bytes, expected) = version_document(result, &prefix)?;
-        super::add_wake_button(&mut bytes);
+        super::add_workspace_controls(&mut bytes, name);
         result = bytes;
         Some((prefix, expected))
     } else {
@@ -178,9 +178,10 @@ pub(super) fn record(
     target: &str,
     data: &[u8],
     mime: HeaderValue,
+    name: &str,
 ) -> bool {
     // No hashing, parsing or compression under the cache mutex.
-    let candidate = prepare(target, data, mime);
+    let candidate = prepare(target, data, mime, name);
     let mut cache = cache.lock().unwrap();
     // Lazy resources (e.g. the terminal) are outside the boot manifest.
     // They neither join the bundle nor invalidate it.
@@ -445,6 +446,7 @@ mod tests {
                 path,
                 b"unverified",
                 HeaderValue::from_static("text/javascript"),
+                "latency",
             )
         };
         let plugin = "/plugins/@deepseek-ai/dsh-client-ui-sidebar-terminal/client.js";

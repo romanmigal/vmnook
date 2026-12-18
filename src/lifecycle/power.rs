@@ -292,31 +292,26 @@ impl Vm<'_> {
             self.prune_after_stop(&state);
             return Ok(None);
         }
-        if state["phase"] != "running" {
-            return Err(Failure::refused(if suspend {
-                format!(
-                    "{}: suspend requires a running VM; run sudo vmnook status {}",
-                    self.name, self.name
-                )
-            } else {
-                format!(
-                    "{}: cannot stop in this phase or with an uncertain request",
-                    self.name
-                )
-            }));
-        }
+        let name = self.name;
         if super::control::unresolved(&state) {
-            return Err(Failure::refused(if suspend {
-                format!(
-                    "{}: uncertain request; check the session, then run sudo vmnook acknowledge {}",
-                    self.name, self.name
-                )
-            } else {
-                format!(
-                    "{}: cannot stop in this phase or with an uncertain request",
-                    self.name
-                )
-            }));
+            let request = &state["request"];
+            if request["status"] == "in-flight" && self.host.alive(&request["pid"]) {
+                return Err(Failure::refused(format!(
+                    "{name}: request still in flight; wait and check sudo vmnook status {name}"
+                )));
+            }
+            return Err(Failure::refused(format!(
+                "{name}: uncertain request; check the session, then run sudo vmnook acknowledge {name}"
+            )));
+        }
+        if !suspend && state["phase"] == "suspended" {
+            return Err(suspended_refusal(name));
+        }
+        if state["phase"] != "running" {
+            let action = if suspend { "suspend" } else { "stop" };
+            return Err(Failure::refused(format!(
+                "{name}: {action} requires a running VM; run sudo vmnook status {name}"
+            )));
         }
         let process = &state["process"];
         let generation = {
@@ -671,6 +666,12 @@ pub fn shell(
         eprintln!("{}", error.message);
     }
     Ok(code)
+}
+
+pub(crate) fn suspended_refusal(name: &str) -> Failure {
+    Failure::refused(format!(
+        "{name}: suspended. To discard the saved memory state, run sudo vmnook stop {name} --abandon-snapshot"
+    ))
 }
 
 pub fn stop(host: &Host, name: &str, suspend: bool, abandon: bool) -> Result<u8> {

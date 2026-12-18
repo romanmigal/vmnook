@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+# These are export initializers in the unmodified @xterm/xterm 6.0.0 bundle.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "xterm map and sequencer exports"
+condition = "AND"
+paths = ['''^src/admin/vendor/xterm\.js$''']
+regexTarget = "match"
+regexes = [
+    '''^t\.FourKeyMap=t\.TwoKeyMap=void\s*$''',
+    '''^t\.SequencerByKey=t\.Sequencer=t\.Throttler=void\s*$''',
+]

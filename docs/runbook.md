@@ -94,7 +94,15 @@ sudo vmnook slot release demo &&
 sudo vmnook destroy demo
 ```
 
-For a suspended VM, first retire its snapshot with `sudo vmnook stop demo --abandon-snapshot`. Skip slot release if the VM is unassigned. The CLI shows the disk path and asks for the VM name.
+If `stop` refuses, the chain leaves the slot and disk in place. Check `sudo vmnook status demo`.
+
+- **Suspended** — To keep unsaved work, resume the VM and save it first. To discard the saved memory state, run `sudo vmnook stop demo --abandon-snapshot` separately and confirm. Then retry removal.
+- **Request in flight** — Wait for it to finish and check the status again.
+- **Uncertain request** — Check the Harness session for the result before running `sudo vmnook acknowledge demo`.
+
+Skip slot release if the VM is unassigned. The CLI shows the disk path and asks for the VM name.
+
+In `vmadm`, review the line and press Enter. Wait for the command's own prompt, verify the disk path and type the name in the same terminal. An empty or incorrect name cancels removal. If you see `Destroy cancelled`, check `sudo vmnook status demo` on the target. Stopping the VM and releasing the slot are separate changes and remain in effect. If the VM is stopped, has no active snapshot and has no slot, resume with only `sudo vmnook destroy demo` when you intend to delete the disk.
 
 Starting with v0.2.13, a new VM can reuse the name of a deleted VM with a different class. If an earlier release left a valid policy file behind, `create` checks for existing registration and Gateway access before retiring it. The new VM gets a fresh policy epoch.
 
@@ -984,14 +992,16 @@ If both model rule types appear, use [owner SSH](#owner-ssh-access) to check the
 
 > **When to use**
 >
-> You want an `adm` guest to propose host commands and an operator to confirm each script, or you need to maintain an existing admin configuration.
+> You want help drafting commands in Harness and a root terminal on the selected host, or per-script approval using the host CLI.
 
 The optional administrator runs in two topologies:
 
 - **Independent.** Each host has role `controller` and its own `adm` VM. `vmadm` and the Gateway panel manage that host. Hosts do not need to be paired.
 - **Shared.** One host has role `controller` with the `adm` VM. Additional hosts have role `node` with only the host executor and `vmadm` client. The controller can manage paired nodes from one Harness conversation; each node accepts only the controller identities configured during pairing.
 
-The role is stored on the host in `/etc/vmnook/admin/config.json`. Naming a VM `adm` grants no rights by itself. The `adm` guest runs Harness and the `/vmadm` skill, which only proposes scripts through a same-user Unix socket. Host commands always run on the target host as root after host approval. See the [Gateway panel](lan-gateway.md#host-administration-panel) and the [permission matrix](permissions.md#6-administrator-host-access).
+The role is stored on the host in `/etc/vmnook/admin/config.json`. Naming a VM `adm` grants no rights by itself. In Harness, `/vmadm` returns commands to copy. Use the [Gateway host terminal](lan-gateway.md#host-administration-panel) to run them. The portal keeps the current VM and the target host visible. The host CLI `vmadm` retains per-script confirmations. See the [permission matrix](permissions.md#6-administrator-host-access).
+
+The controller sends only the local and paired aliases to `~/.dsh/vmnook-hosts.json` during setup and pairing changes. This can wake the guest. After pairing changes, reload the portal and check the target in its header. If the guest list is stale, use the actual selector and rerun `sudo vmnook admin setup` to refresh it. The list grants no access.
 
 ### Adopt an existing adm
 
@@ -1026,6 +1036,8 @@ sudo vmnook admin status
 sudo vmadm --host worker-1 'Show free disk space and running VMs'
 ```
 
+On the controller you can also use `vmadm 'Show free disk space on worker-1'`. If the CLI shows a hint, include the missing detail in a new request. Otherwise, check the displayed target, edit the command at `vmadm>` if needed and press Enter to run it once. Ctrl+C cancels. Output stays in the terminal. See [Terminal client vmadm](vmnook-cli.md#terminal-client-vmadm).
+
 On the node, `sudo vmadm 'Show free disk space'` sends the request through the controller's `adm` VM and asks the node to confirm and run the command locally.
 
 **Independent hosts.** Choose `1 Create or adopt adm here` on each server and do not pair them. No peer port is needed. Disabling or losing one server does not affect the other.
@@ -1057,9 +1069,9 @@ To stop administering a host while keeping its VM and data, run on that host:
 sudo vmnook admin disable
 ```
 
-After confirmation, disable sets the role to `disabled`, removes all peers, rotates the grant, stops `vmnook-admin-peers.service` and moves a managed `vmadm` client into `/etc/vmnook/admin/`. The `adm` VM disk, sessions and files are retained. The host requests reciprocal revocation from each peer. Check the warning above for offline peers. To configure the host again later, run `sudo vmnook admin setup`.
+After confirmation, disable sets the role to `disabled`, removes all peers, rotates the grant, stops `vmnook-admin-peers.service` and moves a managed `vmadm` client into `/etc/vmnook/admin/`. It retains the VM and its data and tries to clear the guest alias list. If the disk is unavailable, the retained list is inactive. The host requests reciprocal revocation from each peer. Check the warning above for offline peers. To configure the host again later, run `sudo vmnook admin setup`.
 
-For a single host connection, `admin unpair NAME` is enough. Revoking a host or rotating its grant also invalidates pending scripts bound to the old grant; an already approved operation rechecks the grant before execution. Removing a VM or account does not grant access to another server.
+For a single connection, run `admin unpair NAME`. Revocation or grant rotation terminates active terminal sessions and invalidates pending CLI scripts. Inspect any interrupted work before retrying.
 
 ### Update admin components
 
@@ -1069,7 +1081,7 @@ Use the same VMNook release on the controller and nodes. Before sending a task o
 sudo vmnook admin setup
 ```
 
-Rerunning setup on an existing controller adopts the configured `adm` VM, refreshes `/usr/local/bin/vmadm`, the `/vmadm` skill, its `request.py` helper and the command reference `/vmadm` uses, and preserves peer connections and settings. Setup rotates the local grant, so request a fresh preview for any pending or previously approved script. A locally modified `/vmadm` skill is backed up in the guest under `~/.dsh/` before replacement and setup asks first. A custom `/usr/local/bin/vmadm` that differs is backed up in `/etc/vmnook/admin/vmadm.backup-*` after confirmation; a previously managed client is replaced directly.
+Rerunning setup on an existing controller adopts the configured `adm` VM, refreshes `/usr/local/bin/vmadm`, the `/vmadm` skill and its command reference, and preserves peer connections and settings. Setup rotates the local grant, so request a fresh preview for any pending or previously approved script. A locally modified `/vmadm` skill is backed up in the guest under `~/.dsh/` before replacement and setup asks first. A custom `/usr/local/bin/vmadm` that differs is backed up in `/etc/vmnook/admin/vmadm.backup-*` after confirmation; a previously managed client is replaced directly.
 
 On each node, rerun setup to refresh its `vmadm` client and restart the peer service:
 
@@ -1084,17 +1096,18 @@ Updating one host does not update paired hosts or the guest skill on the control
 | Symptom | Check |
 | --- | --- |
 | `admin status` reports `disabled` or setup says no administrator is configured | Run `sudo vmnook admin setup`. After `disable`, set up the role again; the retained `adm` VM can be adopted. |
-| No pending script in the panel or `vmadm` wait times out | Confirm the Harness task invoked `/vmadm` and that the model produced a proposal. An unclaimed guest proposal expires after 300 seconds and only one can be pending per channel. Finish or cancel the old request before asking again. |
+| Chat waits for a proposal or refers to a review sidebar | On the controller rerun `sudo vmnook admin setup` to refresh the bundled skill. Reload the shared portal and start a fresh chat. The current skill prints commands in Harness. Only the host CLI waits for a proposal. |
 | `No matching operation`, `Review the exact script first` or `Grant expired or revoked` | The preview expired after 180 seconds, the operator or session differs, the grant changed, or the script or VM inventory changed. Request a fresh read-only preview instead of reusing the old confirmation. |
-| `The guest request changed or expired` or a host mismatch | The proposal in Harness names a different host than the selected target, or a newer proposal replaced it in the same session. Select the named host explicitly or reject the request in Harness. |
-| Unknown outcome after a dropped connection or portal restart | Do not retry the command. Note the operation ID and run `sudo vmnook admin result --host HOST ID` for a CLI operation, or choose **Check operation** in the panel for a browser operation. Approved commands run in a transient systemd unit on the target host and can survive a portal or transport restart; only the same operator identity and current grant can read the receipt. |
+| `VM inventory changed. Review a new plan.` | The worker rejected the command before execution. Check `sudo vmnook list` and `sudo vmnook slot status --all` on the target, then request a new preview. Only the registered controller VM `adm` going from `running` to `suspended` can leave a preview valid across a power change. |
+| Host mismatch or blank host selector | Check `admin status`, reload the portal and select the target explicitly. The planner requires the exact local alias of the host running it. |
+| Dropped connection or portal restart | A browser terminal cannot reattach. Reopen it and inspect actual host state before repeating commands. Approved CLI jobs can outlive a disconnected client. If the CLI could not print a recovery command, run `sudo vmnook audit log --vm host --since 24h` on the target host. Match the `admin.approved` event by actor and time, then use its `operation` ID in `sudo vmnook admin result --host HOST ID`. |
 | `adm` is unavailable or the VM will not wake | Check `sudo vmnook status adm`, `sudo journalctl -u harness-gateway@adm.service -n 40 --no-pager`, and the lifecycle and Firecracker units. `vmadm` uses `--start` to wake `adm`; a suspended guest may take time to answer. If the controller host is down, manage nodes with their local `sudo vmnook` CLI; shared Harness and remote `vmadm` are unavailable and there is no automatic failover. |
 | The model does not answer or the proxy fails | Check `sudo vmnook status adm`, `sudo vmnook model policy --vm adm`, `systemctl status vmnook-model-proxy.service` and `sudo journalctl -u vmnook-model-proxy.service -n 50 --no-pager`. Fix the provider key or route on the host; never paste credentials into the chat or script. New proposals wait while the model is unavailable, but an already approved command can still finish and be checked with `admin result`. |
 | `Unknown or revoked target`, TLS or pairing errors | Run `sudo vmnook admin status` on both hosts. Check the peer name, the pinned public identities, that both fingerprints were confirmed on the consoles, and that TCP `18444` is allowed only between the paired hosts. Inspect `sudo journalctl -u vmnook-admin-peers.service -n 40 --no-pager`. Duplicate host names or identities and an existing unmanaged service file are refused. |
 | `Incomplete peer identity. Recover host.crt first.` | `/etc/vmnook/admin/host.key` exists without `host.crt`. Restore the matching public certificate from backup or console before pairing again. |
-| `another request is already pending on this channel` or `another request is already pending` | Wait for the pending proposal to be answered or cancelled, or start a new task after it ends. Do not loop proposals or switch channels to bypass the check. |
-| Protected password is not accepted | Use `--password` on `vmadm` or the **Command needs a password** field in the panel. The host sends it only when the approved program prompts without echo and redacts it from output. The password is limited to 1024 bytes. Put no secrets in the task text. |
-| Need to trace an admin action | Check the host journal for `admin.*` records and the short-lived receipts in `/var/lib/vmnook/admin/jobs.sqlite`. Receipts expire after 24 hours, scripts are cleared after use or cancellation, and passwords and model transcripts are not stored. |
+| `No clear command` | Specify a single host, action and VM where applicable. A mixed reply or a different target is refused. Check that the controller's skill and the hosts are up to date if this persists. |
+| Password input | In `vmadm`, press Enter to run the reviewed command. Wait for the program's hidden prompt and type each answer separately. If a password confirmation fails, check the current state before retrying. Keep secrets out of chat and command text. |
+| Need to trace an admin action | The journal records terminal open and close events. Only CLI jobs have individual receipts. See [audit events](audit.md). |
 
 ## Find an audit event
 

@@ -3,49 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VMNook · Host administration</title>
+  <title>[ADMIN · adm] Harness</title>
   <link rel="stylesheet" href="/admin.css">
   <script defer src="/admin.js"></script>
 </head>
 <body>
-  <main>
-    <iframe title="DeepSeek Harness" src="__WORKSPACE_ORIGIN__" sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"></iframe>
-    <aside aria-label="Host operations">
-      <header><strong>VMNook</strong><span>Host administration</span></header>
-      <label for="host">Target host</label>
-      <select id="host" disabled></select>
-      <p role="status" id="notice">Checking your access…</p>
-      <button id="check" hidden>Review next command</button>
-      <section id="review" hidden>
-        <h1>Review script</h1>
-        <p id="scope"></p>
-        <textarea id="command" spellcheck="false" autocapitalize="off" autocomplete="off" dir="ltr" readonly aria-label="Script to review"></textarea>
-        <details id="credentials">
-          <summary>Command needs a password</summary>
-          <label for="secret">Only for the approved program on this host</label>
-          <input id="secret" type="password" autocomplete="new-password">
-        </details>
-        <div class="actions">
-          <button id="run" class="primary">Run once</button>
-          <button id="edit">Edit</button>
-          <button id="cancel">Cancel</button>
-        </div>
-      </section>
-      <section id="result" hidden>
-        <h1 id="outcome">Command result</h1>
-        <pre id="output" tabindex="0"></pre>
-        <label for="share">Optional excerpt for DeepSeek</label>
-        <textarea id="share" spellcheck="false" placeholder="Leave blank to share only the exit code."></textarea>
-        <div class="actions">
-          <button id="send" class="primary">Send exit code</button>
-          <button id="end">Finish</button>
-        </div>
-      </section>
-      <button id="recover" hidden>Check operation</button>
-      <button id="dismiss" hidden>Close receipt</button>
-      <small id="receipt"></small>
-      <footer><a href="__WORKSPACE_ORIGIN__" target="_blank" rel="noopener noreferrer">Open Harness separately ↗</a></footer>
-    </aside>
-  </main>
+  <header>
+    <strong class="vm" aria-label="Administration VM adm">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="17" height="17" aria-hidden="true">
+        <path d="M12 2 3 6v5c0 6 6 10 9 11 3-1 9-5 9-11V6Z"/><path d="m8 12 3 3 5-6"/>
+      </svg>
+      ADMIN · adm
+    </strong>
+    <span id="local"></span>
+    <span class="spacer"></span>
+    <label for="host">Host</label>
+    <select id="host" disabled></select>
+    <button id="open" disabled aria-controls="panel" aria-expanded="false">Open root terminal</button>
+    <button id="close" hidden>Close terminal</button>
+  </header>
+  <div id="notice" role="status">Checking access…</div>
+  <iframe title="DeepSeek Harness" src="__WORKSPACE_ORIGIN__" allow="clipboard-write" sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"></iframe>
+  <section id="panel" aria-label="Host terminal" hidden>
+    <div class="bar">
+      <strong id="target"></strong>
+      <span id="state" role="status"></span>
+      <span class="spacer"></span>
+      <span class="hint">Paste to review · Enter to run</span>
+      <button id="expand" aria-pressed="false">Expand</button>
+    </div>
+    <div id="terminal"></div>
+  </section>
 </body>
 </html>

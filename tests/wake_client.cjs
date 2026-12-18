@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const {setImmediate: settle} = require('node:timers/promises');
 const script = fs.readFileSync(require('node:path').join(__dirname, '../src/gateway/server/wake.js'), 'utf8');
 
-async function exercise() {
+async function exercise(framed) {
   const document = new EventTarget();
   class Button extends EventTarget {
     setAttribute() {}
@@ -37,7 +37,10 @@ async function exercise() {
   const calls = [];
   let timer, phase = 'running';
   const window = {};
-  window.top = window;
+  window.top = window.parent = framed ? {} : window;
+  if (framed) {
+    document.currentScript = {dataset: {vm: 'adm', admin: 'true'}};
+  }
   vm.runInNewContext(script, {
     window, document, MutationObserver, WebSocket, URL, AbortController, AbortSignal,
     setTimeout(fn) { return timer = fn; },
@@ -49,6 +52,7 @@ async function exercise() {
       throw Error(url);
     }
   });
+  assert.ok(window.__DSH_TRANSPORT__?.createWebSocket, 'missing workspace wake hook');
   const connect = () => window.__DSH_TRANSPORT__.createWebSocket('wss://example.test/api/remote.mux');
   const socket = connect();
   socket.open();
@@ -111,6 +115,19 @@ async function exercise() {
   assert.equal(button.textContent, 'Wake up');
   connect().open();
   assert.equal(button.isConnected, false);
-  console.log('Wake from an open tab: passive status, explicit retry, reconnect and layout passed');
+  console.log(framed ? 'Admin frame' : 'Open tab', '— passive status, explicit wake, reconnect and layout passed');
 }
-exercise().catch(error => { console.error(error); process.exitCode = 1; });
+
+async function run() {
+  await exercise(false);
+  await exercise(true);
+  // Ordinary embeds and nested frames must not attach to Harness.
+  for (const [admin, nested] of [['false', false], ['true', true]]) {
+    const top = {};
+    const window = {top, parent: nested ? {} : top};
+    const document = {currentScript: {dataset: {vm: 'adm', admin}}};
+    vm.runInNewContext(script, {window, document});
+    assert.equal(window.__DSH_TRANSPORT__, undefined);
+  }
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });

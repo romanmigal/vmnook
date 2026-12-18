@@ -1,11 +1,13 @@
 """Sign in through the real TLS portal and adm Gateway in a disposable Linux root."""
 
+import base64
 import hashlib
 import http.client
 import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -38,12 +40,24 @@ with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
         return proc
 
     (root / "run").mkdir()
+    put("dev/null", "")
     (root / "usr/local/bin").mkdir(parents=True)
     shutil.copy(sys.argv[1], root / "usr/local/bin/vmnook")
     # Echo the envelope at the systemd boundary to verify the authenticated session.
     (root / "bin").mkdir()
     shutil.copy("/bin/busybox.static", root / "bin/busybox")
-    put("usr/bin/systemd-run", "#!/bin/busybox sh\nexec /bin/busybox cat\n", 0o755)
+    put(
+        "usr/bin/systemd-run",
+        """#!/bin/busybox sh
+for last; do :; done
+case "$last" in shell)
+    read -r start || exit 1
+    echo '{"ready":true}'
+;; esac
+exec /bin/busybox cat
+""",
+        0o755,
+    )
     disk = put("srv/ssd/vms/adm/rootfs.ext4", "")
     put(
         "etc/vm-lifecycle.json",
@@ -157,7 +171,58 @@ with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
     assert packet["user"] == "operator" and packet["request"] == {"action": "init"}
     assert packet["session"] == hashlib.sha256(cookie.split("=", 1)[1].encode()).hexdigest()
     assert cookie.encode() not in body
+    upgrade = {
+        "Connection": "Upgrade",
+        "Upgrade": "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode(),
+        "Origin": origin,
+        "Sec-Fetch-Mode": "websocket",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    path = "/admin/terminal"
+    assert request(path, upgrade)[0] == 401
+    upgrade["Cookie"] = cookie
+    assert request(path, dict(upgrade, Origin=endpoint))[0] == 403
+    assert request(path, dict(upgrade, **{"Sec-Fetch-Site": "same-site"}))[0] == 403
+    assert request(path + "?host=alpha", upgrade)[0] == 400
+    assert request(path, dict(upgrade, Cookie=cookie + "; " + cookie))[0] == 401
+
+    ws = tls.wrap_socket(socket.create_connection(("127.0.0.1", portal), 10), server_hostname="localhost")
+    stack.callback(ws.close)
+    handshake = f"GET {path} HTTP/1.1\r\nHost: localhost:{portal}\r\n"
+    ws.sendall((handshake + "".join(f"{k}: {v}\r\n" for k, v in upgrade.items()) + "\r\n").encode())
+    stream = stack.enter_context(ws.makefile("rb"))
+    assert b" 101 " in stream.readline()
+    while stream.readline().strip():
+        pass
+
+    def send(data):
+        mask = secrets.token_bytes(4)
+        ws.sendall(bytes([0x81, 128 + len(data)]) + mask + bytes(x ^ mask[i % 4] for i, x in enumerate(data)))
+
+    def frame():
+        op, size = stream.read(2)
+        assert size < 126
+        return op & 15, stream.read(size)
+
+    send(b'{"target":"alpha","size":[80,24]}')
+    first = frame()
+    assert first == (1, b'{"ready":true}\n'), first
+    send(b'{"input":"echo test"}')
+    assert frame() == (2, b'{"input":"echo test"}\n')
+    # Stall a periodic identity request without stopping the separate portal.
+    gateway.send_signal(signal.SIGSTOP)
+    try:
+        time.sleep(4.5)
+        ws.settimeout(2)
+        send(b'{"input":"still responsive"}')
+        assert frame() == (2, b'{"input":"still responsive"}\n')
+    finally:
+        gateway.send_signal(signal.SIGCONT)
+        ws.settimeout(10)
     users["second"] = users["operator"]
     put("etc/harness-gateway/users.yaml", users)
     assert request("/admin", auth, '{"action":"init"}')[0] in (401, 403, 404)
-    print("Portal login, pinned Gateway identity, isolated assets, CSRF and live revocation passed")
+    assert frame()[0] == 8  # An already-open socket also loses access.
+    print("Portal login, isolated assets, terminal origin, stream and live revocation passed")

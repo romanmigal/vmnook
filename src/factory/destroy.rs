@@ -113,8 +113,11 @@ fn eligible(
         Err(error) => return Err(error.into()),
     };
     if inspect::truthy(&registry["snapshot"]) {
+        if registry["phase"] == "suspended" {
+            return Err(crate::lifecycle::power::suspended_refusal(name));
+        }
         return Err(Failure::refused(format!(
-            "{name}: retire the active snapshot first (stop --abandon-snapshot)"
+            "{name}: active snapshot. Check sudo vmnook status {name}"
         )));
     }
     if has_root {

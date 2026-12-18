@@ -157,18 +157,15 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
             .as_ref()
             .map_or(&metadata, |pending| &pending["after"]);
         let grant = from_metadata(desired)?;
-        return status(
-            host,
-            &state,
-            name,
-            &metadata,
-            grant.as_ref(),
-            &registry,
-            pending.is_some(),
-            args.get_flag("json"),
-        );
+        let current = if pending.is_some() {
+            json!({"state":"blocked","reason":"An internet policy change is incomplete; retry grant or revoke"})
+        } else {
+            application(host, name, &metadata, grant.as_ref(), &registry)?
+        };
+        return status(name, grant.as_ref(), current, args.get_flag("json"));
     }
 
+    let mut already_disabled = pending.is_none() && metadata.get("internet").is_none();
     let mut detail = json!({"action":action,"old":metadata["internet"],"new":grant});
     let result = (|| {
         crate::model::proxy_change::require_no_transaction(&state)?;
@@ -277,10 +274,12 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         let changing = previous != grant;
         detail["changed"] = json!(changing);
         if !changing && running {
-            let current = application(host, &state, name, &existing, previous.as_ref(), &registry)?;
+            let current = application(host, name, &existing, previous.as_ref(), &registry)?;
             if matches!(current["state"].as_str(), Some("active" | "baseline")) {
                 return Ok(());
             }
+            // Repairing the live firewall is not a no-op, even with no saved grant.
+            already_disabled = false;
         }
         if grant.is_some() && enrollment::check_units(host, name, true).is_err() {
             enrollment::install_units(host, name)?;
@@ -334,7 +333,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
                     return Err(error);
                 }
                 if let Some(grant) = &grant {
-                    let current = application(host, &state, name, &after, Some(grant), &registry)?;
+                    let current = application(host, name, &after, Some(grant), &registry)?;
                     if current["state"] != "active" {
                         return Err(Failure::failed(format!(
                             "{name}: {}",
@@ -346,6 +345,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
                 }
             } else if firewall::exists(name)? {
                 firewall::remove(name)?;
+                already_disabled = false;
             }
         }
         Ok(())
@@ -357,16 +357,17 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     };
     crate::audit::emit("policy.egress_changed", name, outcome, reason, detail);
     result?;
-    status(
-        host,
-        &state,
-        name,
-        &platform::read_json(&metadata_path)?,
-        grant.as_ref(),
-        &registry,
-        false,
-        false,
-    )
+    let metadata = platform::read_json(&metadata_path)?;
+    let current = application(host, name, &metadata, grant.as_ref(), &registry)?;
+    if action == "revoke" && matches!(current["state"].as_str(), Some("baseline" | "inactive")) {
+        if already_disabled {
+            println!("{name}: Internet access already disabled.");
+        } else {
+            println!("{name}: Internet access disabled.");
+        }
+        return Ok(0);
+    }
+    status(name, grant.as_ref(), current, false)
 }
 
 fn resume(
@@ -534,21 +535,7 @@ pub(super) fn firewall_and_worker(
 
 pub(super) use firewall::{DNS_PORT, FORWARD_MARK, HTTP_PORT, HTTPS_PORT};
 
-fn status(
-    host: &Host,
-    state: &Path,
-    name: &str,
-    metadata: &Value,
-    grant: Option<&Grant>,
-    registry: &Value,
-    pending: bool,
-    as_json: bool,
-) -> Result<u8> {
-    let mut current = if pending {
-        json!({"state":"blocked","reason":"An internet policy change is incomplete; retry grant or revoke"})
-    } else {
-        application(host, state, name, metadata, grant, registry)?
-    };
+fn status(name: &str, grant: Option<&Grant>, mut current: Value, as_json: bool) -> Result<u8> {
     current["name"] = json!(name);
     current["mode"] = grant.map_or_else(|| json!("baseline"), |grant| json!(grant.mode));
     current["names"] = grant.map_or_else(|| json!([]), |grant| json!(grant.names));
@@ -574,7 +561,6 @@ fn status(
 
 fn application(
     host: &Host,
-    _: &Path,
     name: &str,
     metadata: &Value,
     grant: Option<&Grant>,

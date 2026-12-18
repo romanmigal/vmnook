@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+mod terminal;
+
 pub(crate) const UNIT: &str = "vmnook-gateway-portal.service";
 pub(super) const DEFAULT_PORT: u16 = 8440;
 const LOGIN: &str = concat!(
@@ -273,9 +275,10 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
         (&Method::GET, "/admin") => return admin_asset(portal, request, AdminAsset::Html).await,
         (&Method::GET, "/admin.js") => return admin_asset(portal, request, AdminAsset::Js).await,
         (&Method::GET, "/admin.css") => return admin_asset(portal, request, AdminAsset::Css).await,
+        (&Method::GET, "/admin/terminal") => return terminal::upgrade(portal, request).await,
         (&Method::POST, "/admin") => return admin_post(portal, request).await,
         (_, "/admin") => return method_not_allowed("GET, POST"),
-        (_, "/admin.js" | "/admin.css") => return method_not_allowed("GET"),
+        (_, "/admin.js" | "/admin.css" | "/admin/terminal") => return method_not_allowed("GET"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     }
     if request
@@ -437,12 +440,13 @@ fn render_admin_html(workspace_origin: &str) -> String {
     include_str!("../admin/index.html").replace("__WORKSPACE_ORIGIN__", &escaped)
 }
 
-fn admin_security(reply: &mut Response, workspace_origin: &str) {
+fn admin_security(reply: &mut Response, workspace_origin: &str, portal_origin: &str) {
     let workspace_origin = workspace_origin.trim_end_matches('/');
+    let authority = portal_origin.trim_start_matches("https://");
     reply.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&format!(
-            "default-src 'self'; frame-src {workspace_origin}; frame-ancestors 'none'"
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://{authority}; frame-src {workspace_origin}; frame-ancestors 'none'; base-uri 'none'"
         ))
         .expect("validated workspace origin"),
     );
@@ -636,18 +640,36 @@ async fn admin_asset(portal: &Portal, request: Request, asset: AdminAsset) -> Re
         ),
         AdminAsset::Js => (
             "text/javascript; charset=utf-8",
-            include_str!("../admin/admin.js").to_owned(),
+            concat!(
+                "/*! ",
+                include_str!("../admin/vendor/xterm.LICENSE"),
+                " */\n",
+                include_str!("../admin/vendor/xterm.js"),
+                "\n;\n",
+                "/*! ",
+                include_str!("../admin/vendor/addon-fit.LICENSE"),
+                " */\n",
+                include_str!("../admin/vendor/addon-fit.js"),
+                "\n;\n",
+                include_str!("../admin/admin.js")
+            )
+            .to_owned(),
         ),
         AdminAsset::Css => (
             "text/css; charset=utf-8",
-            include_str!("../admin/admin.css").to_owned(),
+            concat!(
+                include_str!("../admin/vendor/xterm.css"),
+                "\n",
+                include_str!("../admin/admin.css")
+            )
+            .to_owned(),
         ),
     };
     let mut reply = (StatusCode::OK, body).into_response();
     reply
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    admin_security(&mut reply, workspace_origin);
+    admin_security(&mut reply, workspace_origin, &portal.origin);
     reply
 }
 
@@ -709,7 +731,7 @@ async fn admin_post(portal: &Portal, request: Request) -> Response {
         }
         Err(_) => admin_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Admin request failed"),
     };
-    admin_security(&mut reply, &workspace_origin);
+    admin_security(&mut reply, &workspace_origin, &portal.origin);
     reply
 }
 
@@ -998,12 +1020,16 @@ mod tests {
     #[test]
     fn admin_security_headers_use_the_exact_workspace_origin() {
         let mut reply = StatusCode::OK.into_response();
-        admin_security(&mut reply, "https://localhost:9443/");
+        admin_security(
+            &mut reply,
+            "https://localhost:9443/",
+            "https://localhost:8440",
+        );
         assert_eq!(
             reply.headers()[header::CONTENT_SECURITY_POLICY]
                 .to_str()
                 .unwrap(),
-            "default-src 'self'; frame-src https://localhost:9443; frame-ancestors 'none'"
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://localhost:8440; frame-src https://localhost:9443; frame-ancestors 'none'; base-uri 'none'"
         );
         assert_eq!(
             reply.headers()[header::X_FRAME_OPTIONS].to_str().unwrap(),

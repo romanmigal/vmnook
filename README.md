@@ -6,7 +6,7 @@ VMNook runs personal DeepSeek Harness workspaces in Firecracker microVMs on an A
 
 Start with the [quick setup guide](docs/quick-setup-guide.md). The installer builds the Ubuntu guest template with DeepSeek Harness on your Linux host. Bring a DeepSeek API key for the first model response and use a host on a trusted network.
 
-For optional remote administration, install with `sh ./vmnook-install.sh --with-admin` or run `sudo vmnook admin setup` on an existing host. An `adm` guest proposes host commands, and the operator confirms and runs them on the target host. See [optional admin access](docs/quick-setup-guide.md#5-optional-admin-access) and the [administration runbook](docs/runbook.md#administer-hosts-from-the-adm-vm).
+For optional remote administration, install with `sh ./vmnook-install.sh --with-admin` or run `sudo vmnook admin setup` on an existing host. Ask `/vmadm` in Harness for copyable commands and run them in the portal’s interactive host terminal. The `vmadm` CLI gives you one editable command or a hint. Press Enter to run the command once. See [optional admin access](docs/quick-setup-guide.md#5-optional-admin-access) and the [administration runbook](docs/runbook.md#administer-hosts-from-the-adm-vm).
 
 VMNook passed hardware checks on Raspberry Pi 4 (ARM64) and Intel Core i5 (x86_64). [Tested configurations and results](RELEASE-NOTES.md#v022--2026-12-09)
 

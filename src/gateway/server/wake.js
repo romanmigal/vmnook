@@ -1,10 +1,40 @@
 // Loaded only in the authenticated Harness document. Leave reconnection,
 // terminal ownership and all input to Harness.
 (() => {
-  if (window !== window.top) return;
+  const identity = document.currentScript?.dataset;
+  const admin = identity?.admin === 'true';
+  const framed = window !== window.top;
+  // The portal labels its direct admin frame. Harness still needs the wake hook inside it.
+  if (framed && (!admin || window.parent !== window.top)) return;
+  if (!framed && identity?.vm) {
+    const label = (admin ? 'ADMIN' : 'VM') + ' · ' + identity.vm;
+    document.addEventListener('DOMContentLoaded', () => {
+      const badge = document.createElement('span');
+      badge.id = 'vmnook-identity';
+      badge.textContent = label;
+      badge.dataset.admin = String(admin);
+      document.body.append(badge);
+      const prefix = '[' + label + ']';
+      function updateTitle() {
+        if (!document.title.startsWith(prefix)) document.title = prefix + ' ' + document.title;
+      }
+      updateTitle();
+      new MutationObserver(updateTitle).observe(document.head, {
+        childList: true, subtree: true, characterData: true
+      });
+    }, {once: true});
+  }
 
   const style = document.createElement('style');
   style.textContent = `
+    #vmnook-identity {
+      position: fixed; top: max(4px, env(safe-area-inset-top)); left: 50%;
+      transform: translateX(-50%); z-index: 79; pointer-events: none; user-select: none;
+      padding: 1px 9px; border-radius: 12px; white-space: nowrap;
+      background: #e6f0fa; color: #1c496e; border: 1px solid #aac9e0;
+      font: 600 12px/18px system-ui, sans-serif;
+    }
+    #vmnook-identity[data-admin="true"] {background: #aa2036; color: white; border-color: #86142b}
     #vmnook-wake + button:is([data-phase="connecting"], [data-phase="disconnected"]) { display: none }
     #vmnook-wake {
       display: inline-flex; align-items: center; gap: 6px; flex: none;
@@ -24,7 +54,7 @@
     #vmnook-wake:focus-visible { outline: 2px solid currentColor; outline-offset: 2px }
     #vmnook-wake:disabled { cursor: progress }
     body > #vmnook-wake {
-      position: fixed; top: max(8px, env(safe-area-inset-top)); left: 50%;
+      position: fixed; top: calc(30px + env(safe-area-inset-top)); left: 50%;
       transform: translateX(-50%); z-index: 80; height: 36px;
       box-shadow: 0 2px 8px #0002;
     }`;

@@ -22,28 +22,22 @@ Run `sudo systemctl restart vmnook-gateway-portal.service` and open the sign-in 
 
 With the optional [admin setup](quick-setup-guide.md#5-optional-admin-access), the shared portal also serves a separate administration panel at `/admin` on the controller host. Sign in on port `8440` with VM name `adm` and the configured operator account. The portal redirects that account to `/admin` instead of the Harness workspace. Ordinary Gateway accounts and Gateways for other VMs are unchanged.
 
-The panel embeds Harness and adds a **Host operations** sidebar served by the portal. The portal checks the `adm` Gateway session and that the signed-in user is the configured admin operator before serving the panel or accepting its requests. The confirmation form comes from the host, not from guest page content.
+The header shows a red **ADMIN · adm** shield and the local controller name. Ordinary workspaces show **VM · NAME** in Harness and the browser tab. The **Host** selector always refers to the target of host commands. The built-in Harness Terminal still opens a shell inside the guest.
 
-1. In the embedded Harness chat, ask with `/vmadm`, for example `Why is the demo VM not open?`.
-2. In the sidebar, select the target host and choose **Review next command**. The panel waits briefly for a pending proposal from the guest. It shows the target host, `root`, working directory `/`, the operation ID and the full script.
-3. If the proposal names a host that differs from the selected host, the panel refuses it. Select that host explicitly or reject the request in Harness.
-4. Choose **Edit** to change the script and then **Review edits** to review the final version again. **Run once** appears only for the reviewed text. **Cancel** declines the request and tells the model to stop.
-5. If the command needs a password, open **Command needs a password** and enter it in the password field. The host passes it only to the approved program through a private TTY when it prompts without echo and redacts it from output. Do not ask the model to put secrets in the script.
-6. After approval, the panel checks the operation status. The target host rechecks the operator grant, the 180-second preview expiry and its VM inventory before it starts the command. The script runs as root on the target host, not in the `adm` guest.
-7. When output appears, it is private until you share it. Leave **Optional excerpt for DeepSeek** blank to send only the exit code, or type or select an excerpt of up to 32 KiB and choose **Send excerpt and exit code**. **Finish** ends the request without sharing output.
+On a newly created `adm` VM, [create the Harness workspace](quick-setup-guide.md#53-connect-the-first-command) only under **Home** (`~`). Use `~/workspace`. The `~/storage` shortcut is not writable.
 
-The dashboard lists the controller host and its paired nodes. A command approved for a node runs on that node. If the selected node is unavailable or the connection was revoked, the panel and host fail without running the command on another host.
-
-If the connection drops or the page reloads, the panel keeps the operation ID and offers **Check operation**. It checks the existing operation instead of running the script again. Do not ask the model to repeat a command with an unknown outcome. A script is limited to 16 KiB, a password to 1024 bytes and captured output to 32 KiB.
+1. In Harness, ask `/vmadm Create a new VM named demo`. The skill gives you copyable Bash. It uses the only configured host automatically. With several hosts, it asks for a target if the request omitted it.
+2. Select the same **Host** in the header and click **Open root terminal**. The portal opens a new interactive Bash session in `/` below chat. The prompt shows the target alias. Use **Expand** for a larger terminal. Close the current session before changing hosts.
+3. Paste `vmnook admin plan-create demo --host worker-1` using your actual alias. Review the text and press Enter. This command checks for an existing VM, finds a free slot and HTTPS port and prints a script. It reserves nothing.
+4. Copy the entire printed block or run its three commands individually in order. The block stops at the first error. Enter the Gateway password directly at the prompts. Check `vmnook status demo` before resuming a partial setup. See [plan-create](vmnook-cli.md#administer-hosts) for defaults.
+5. The terminal supports interactive commands, including `cd`, `sudo`, `top` and Ctrl+C. Use **Close terminal** or `exit` when done. Closing the page, losing the connection or revoking access ends the session. Sessions also end after 15 minutes without input or output, or two hours in total. Check the actual host state before repeating an interrupted command.
 
 ### Host approval and guest Allow once
 
-These are separate confirmations:
-
-- **Host approval** on the admin panel or `vmadm` confirms one exact Bash script on a host as root. It is bound to the operator, login session, target host, script, current grant and VM inventory, expires after 180 seconds and can be used once. The host checks the operator's permission on every target; a node accepts only the controller identities recorded when it was paired.
-- **Allow once** and **Reject** in Harness approve a tool call inside the guest as the unprivileged guest user. They do not approve a host script. A previous chat message, pressing Enter, guest approval or command output never confirms a host command.
-
-Only the configured controller operator signed in to the `adm` Gateway, or a host user with root/`sudo` running `vmadm` locally, can confirm host commands. On a node, pairing records which controller Gateway operator and which controller Linux `sudo` user may confirm commands there. A node command confirmed locally by its own `sudo` user also requires that user's host privileges.
+- **Open root terminal** starts a privileged session. Pressing Enter sends input to the selected host without another approval dialog. Only open a terminal on a trusted device. Check the target and read the complete text before running it. Terminal input and output stay outside the model conversation. If you need help interpreting output, share a redacted excerpt yourself.
+- The portal verifies the dedicated operator’s Gateway session before opening the terminal and throughout its lifetime. The trusted header and terminal run on the portal origin, outside the guest frame. A paired node also verifies the pinned controller and its allowed operator. An unavailable target never falls back to another server.
+- The host CLI `vmadm` offers one editable command or a hint. Enter runs the command once. Output stays in the terminal and the CLI exits. See [Terminal client vmadm](vmnook-cli.md#terminal-client-vmadm).
+- **Allow once** and **Reject** in Harness govern tool calls inside the guest. They grant no host access.
 
 ## Personal accounts
 
