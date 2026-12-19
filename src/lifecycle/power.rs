@@ -276,11 +276,7 @@ impl Vm<'_> {
         Ok(generation)
     }
 
-    fn idle_stop(
-        &self,
-        suspend: bool,
-        shell_process: Option<&Value>,
-    ) -> Result<Option<OwnerGuard>> {
+    fn idle_stop(&self, suspend: bool, shell_process: Option<&Value>) -> Result<()> {
         let state = self.reconcile()?;
         if shell_process.is_some_and(|expected| expected != &state["process"]) {
             return Err(Failure::refused(format!(
@@ -290,7 +286,7 @@ impl Vm<'_> {
         }
         if state["phase"] == "stopped" && !suspend {
             self.prune_after_stop(&state);
-            return Ok(None);
+            return Ok(());
         }
         let name = self.name;
         if super::control::unresolved(&state) {
@@ -335,7 +331,7 @@ impl Vm<'_> {
                 )
             }));
         }
-        self.flush_for_stop(&state, &generation, suspend, true)
+        self.flush_and_stop(&state, &generation, suspend)
     }
 
     // Both callers hold admission, but must let new work register while SSH is running.
@@ -345,17 +341,6 @@ impl Vm<'_> {
         generation: &Value,
         suspend: bool,
     ) -> Result<()> {
-        self.flush_for_stop(state, generation, suspend, false)
-            .map(drop)
-    }
-
-    fn flush_for_stop(
-        &self,
-        state: &Value,
-        generation: &Value,
-        suspend: bool,
-        manual: bool,
-    ) -> Result<Option<OwnerGuard>> {
         let process = &state["process"];
         let guard = self.owner_guard()?;
         let flush = self.guest("flush", None, 55)?;
@@ -382,12 +367,11 @@ impl Vm<'_> {
                 self.name
             )));
         }
-        self.commit_stop(state, suspend, guard, manual)
+        self.commit_stop(state, suspend, guard)
     }
 
     pub(super) fn finish_stop(&self, state: &Value, suspend: bool) -> Result<()> {
-        self.commit_stop(state, suspend, self.owner_guard()?, false)
-            .map(drop)
+        self.commit_stop(state, suspend, self.owner_guard()?)
     }
 
     fn commit_stop(
@@ -395,8 +379,7 @@ impl Vm<'_> {
         state: &Value,
         suspend: bool,
         mut owner_guard: Option<OwnerGuard>,
-        manual: bool,
-    ) -> Result<Option<OwnerGuard>> {
+    ) -> Result<()> {
         let meta = platform::read_json(&self.root.join("vm.json"))?;
         enrollment::close_control(self.name, meta["guest"].as_str().unwrap_or("127.0.0.1"))?;
         if let Some(guard) = &mut owner_guard
@@ -406,29 +389,12 @@ impl Vm<'_> {
         }
         if suspend {
             self.save_snapshot(state)?;
-            // Bench only. Hold the normal locks on the synchronous saved snapshot.
-            // If no authenticated start queues, finish a conventional suspend.
-            if manual
-                && super::warm::enabled(self.name)
-                && self.root == Path::new("/srv/ssd/vms").join(self.name)
-                && std::env::var("VMNOOK_TEST_HOLD").as_deref() == Ok("resume14")
-            {
-                let until = Instant::now() + Duration::from_secs(200);
-                while Instant::now() < until {
-                    if platform::wake_pending(&self.state)? {
-                        // The synchronously saved guest is paused. Let the waiting
-                        // controller thaw it before waiting for idle-guard to exit.
-                        return Ok(owner_guard);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
         } else {
             self.record(json!({"phase":"powering-off"}))?;
         }
         let settled = self.reconcile()?;
         self.prune_after_stop(&settled);
-        Ok(None)
+        Ok(())
     }
 
     fn save_snapshot(&self, state: &Value) -> Result<()> {
@@ -690,7 +656,6 @@ fn stop_vm(vm: &Vm<'_>, suspend: bool, abandon: bool, shell_process: Option<&Val
     } else {
         "poweroff"
     };
-    let mut handoff = None;
     let result = (|| {
         let _gate = platform::lifecycle_lock(&vm.state)?;
         if abandon {
@@ -719,13 +684,9 @@ fn stop_vm(vm: &Vm<'_>, suspend: bool, abandon: bool, shell_process: Option<&Val
             }
             vm.retire_snapshot(&state)
         } else {
-            handoff = vm.idle_stop(suspend, shell_process)?;
-            Ok(())
+            vm.idle_stop(suspend, shell_process)
         }
     })();
-    // In the manual trial only, both queue and admission are now released.
-    // The guard was alive throughout the flush and full snapshot.
-    drop(handoff);
     audit("lifecycle.stop", name, &result, json!({"mode":mode}));
     result
 }

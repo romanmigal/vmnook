@@ -133,7 +133,7 @@ pub(crate) fn state_file(dir: &Path, name: &str) -> Result<Value> {
             ))
         }
     };
-    if !private_dir(&dir) {
+    if !private_dir(dir) {
         return Err(invalid());
     }
     let file = platform::open_owned(&policy_file, 0o7177, true).map_err(|_| invalid())?;
@@ -141,7 +141,7 @@ pub(crate) fn state_file(dir: &Path, name: &str) -> Result<Value> {
         return Err(invalid());
     }
     let policy: Value = serde_json::from_reader(file).map_err(|_| invalid())?;
-    if !policy.as_object().is_some_and(|fields| fields.len() == 3)
+    if policy.as_object().is_none_or(|fields| fields.len() != 3)
         || policy["schema"].as_u64() != Some(1)
     {
         return Err(invalid());
@@ -159,37 +159,16 @@ pub(crate) fn state_file(dir: &Path, name: &str) -> Result<Value> {
 }
 
 pub fn report(host: &Host, root: &Path, name: &str) -> Result<Report> {
-    report_with_release(host, root, name, &mut ReleaseDigest::default())
-}
-
-pub(crate) fn report_with_release(
-    host: &Host,
-    root: &Path,
-    name: &str,
-    release: &mut ReleaseDigest,
-) -> Result<Report> {
-    snapshot_report(host, root, name, false, release)
+    snapshot_report(host, root, name, false)
 }
 
 // Restore and reconciliation only consume the active entry. Keep the same
 // registry and policy checks without opening every historical manifest.
-pub(crate) fn active_report(
-    host: &Host,
-    root: &Path,
-    name: &str,
-    release: &mut ReleaseDigest,
-) -> Result<Report> {
-    snapshot_report(host, root, name, true, release)
+pub(crate) fn active_report(host: &Host, root: &Path, name: &str) -> Result<Report> {
+    snapshot_report(host, root, name, true)
 }
 
-fn snapshot_report(
-    host: &Host,
-    root: &Path,
-    name: &str,
-    active_only: bool,
-    release: &mut ReleaseDigest,
-) -> Result<Report> {
-    let report_start = std::time::Instant::now();
+fn snapshot_report(host: &Host, root: &Path, name: &str, active_only: bool) -> Result<Report> {
     crate::network::internet::require_no_transaction(&root.join(".lifecycle"))?;
     let dir = host.config.with_file_name("vm-lifecycle").join("policy");
     let policy = state_file(&dir, name)?;
@@ -211,20 +190,7 @@ fn snapshot_report(
         generations.push(active.clone());
     }
     let mut snapshots = Vec::new();
-    // Keep diagnostic totals local to this report, even when reusing the digest.
-    *release = ReleaseDigest {
-        cached: release.cached.take(),
-        ..Default::default()
-    };
-    let trial = std::env::var("VMNOOK_HASH_08").unwrap_or_default();
-    let measured = name == "latency"
-        && root == Path::new("/srv/ssd/vms/latency")
-        && matches!(trial.as_str(), "original" | "reuse");
-    release.original = if measured {
-        trial == "original"
-    } else {
-        !crate::lifecycle::warm::enabled(name)
-    };
+    let mut release = ReleaseDigest::default();
     for generation in generations {
         let generation = generation
             .as_str()
@@ -243,7 +209,7 @@ fn snapshot_report(
                 &directory.join(generation),
                 &current,
                 mismatch,
-                release,
+                &mut release,
             )
         };
         snapshots.push(Snapshot {
@@ -268,7 +234,8 @@ fn snapshot_report(
                     continue;
                 };
                 if entry.file_type()?.is_dir() {
-                    let label = snapshot_state(host, root, &entry.path(), &current, true, release);
+                    let label =
+                        snapshot_state(host, root, &entry.path(), &current, true, &mut release);
                     snapshots.push(Snapshot {
                         name: generation.into(),
                         active: false,
@@ -280,18 +247,6 @@ fn snapshot_report(
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-    }
-    if measured {
-        eprintln!(
-            "bench08 {} {} {} {} {} {} {}",
-            trial,
-            snapshots.len(),
-            release.calls,
-            release.hits,
-            release.read_us,
-            release.hash_us,
-            report_start.elapsed().as_micros()
-        );
     }
     Ok(Report {
         epoch: epoch.into(),
@@ -374,44 +329,24 @@ pub(crate) fn metadata_fingerprint(metadata: &fs::Metadata) -> Value {
     json!([metadata.dev(), metadata.ino(), metadata.len(), mtime, ctime])
 }
 
-// One report or one in-place wake owns this digest. Reopen it for
-// each manifest and compare the descriptor, never a separate stat of the path.
+// Only reuse the hash inside one report. Reopen the executable for each
+// manifest and verify the identity of the open file before using the digest.
 #[derive(Default)]
-pub(crate) struct ReleaseDigest {
-    original: bool,
-    calls: usize,
-    hits: usize,
-    read_us: u128,
-    hash_us: u128,
+struct ReleaseDigest {
     cached: Option<(Value, String)>,
 }
 
 impl ReleaseDigest {
     fn read(&mut self, path: &Path) -> Option<String> {
-        self.calls += 1;
-        let begin = std::time::Instant::now();
         let file = platform::open_owned(path, 0o022, true).ok()?;
-        if self.original {
-            let bytes = platform::read_bounded(file, 64 << 20).ok()?;
-            self.read_us += begin.elapsed().as_micros();
-            let hash = std::time::Instant::now();
-            let digest = sha256(&bytes);
-            self.hash_us += hash.elapsed().as_micros();
-            return Some(digest);
-        }
         let stamp = metadata_fingerprint(&file.metadata().ok()?);
-        if let Some((previous, digest)) = &self.cached {
-            if *previous == stamp {
-                self.hits += 1;
-                self.read_us += begin.elapsed().as_micros();
-                return Some(digest.clone());
-            }
+        if let Some((previous, digest)) = &self.cached
+            && *previous == stamp
+        {
+            return Some(digest.clone());
         }
         let bytes = platform::read_bounded(file.try_clone().ok()?, 64 << 20).ok()?;
-        self.read_us += begin.elapsed().as_micros();
-        let hash = std::time::Instant::now();
         let digest = sha256(&bytes);
-        self.hash_us += hash.elapsed().as_micros();
         if metadata_fingerprint(&file.metadata().ok()?) != stamp {
             return None;
         }
@@ -421,14 +356,7 @@ impl ReleaseDigest {
 }
 
 pub(crate) fn inputs(host: &Host, vm: &Path) -> Option<Value> {
-    snapshot_inputs(
-        host,
-        vm,
-        &mut ReleaseDigest {
-            original: true,
-            ..Default::default()
-        },
-    )
+    snapshot_inputs(host, vm, &mut ReleaseDigest::default())
 }
 
 fn snapshot_inputs(host: &Host, vm: &Path, release: &mut ReleaseDigest) -> Option<Value> {
@@ -493,77 +421,6 @@ fn snapshot_state(
         "obsolete"
     } else {
         "ok"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn executable(dir: &Path, name: &str, data: &[u8]) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        fs::write(&path, data).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[test]
-    fn release_digest_rechecks_replaced_and_modified_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = executable(dir.path(), "firecracker", b"first");
-        let mut release = ReleaseDigest::default();
-        assert_eq!(release.read(&path), Some(sha256(b"first")));
-        assert_eq!(release.read(&path), Some(sha256(b"first")));
-        assert_eq!(release.hits, 1);
-        let same = executable(dir.path(), "same", b"first");
-        fs::rename(same, &path).unwrap();
-        assert_eq!(release.read(&path), Some(sha256(b"first")));
-        assert_eq!(release.hits, 1);
-        let new = executable(dir.path(), "new", b"other");
-        fs::rename(new, &path).unwrap();
-        assert_eq!(release.read(&path), Some(sha256(b"other")));
-        fs::write(&path, b"changed").unwrap();
-        assert_eq!(release.read(&path), Some(sha256(b"changed")));
-        // A same-size edit with a distinct mtime must also invalidate the digest.
-        fs::write(&path, b"another").unwrap();
-        fs::File::open(&path)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH)
-            .unwrap();
-        assert_eq!(release.read(&path), Some(sha256(b"another")));
-    }
-
-    #[test]
-    fn release_digest_revalidates_ownership_rules_even_after_a_hit() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = tempfile::tempdir().unwrap();
-        let path = executable(dir.path(), "firecracker", b"release");
-        let mut release = ReleaseDigest::default();
-        assert_eq!(release.read(&path), Some(sha256(b"release")));
-        let link = dir.path().join("symlink");
-        symlink(&path, &link).unwrap();
-        assert!(release.read(&link).is_none());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(release.read(&path).is_none());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(release.read(&path), Some(sha256(b"release")));
-        fs::hard_link(&path, dir.path().join("hardlink")).unwrap();
-        assert!(release.read(&path).is_none());
-        assert!(release.read(&dir.path().join("missing")).is_none());
-    }
-
-    #[test]
-    fn policy_digest_matches_reference_ascii_sorted_nested_json() {
-        let meta = serde_json::from_str(r#"{"class":"member","egress":[{"z":"Ж😀","a":{"b":1e-5,"a":340282366920938463463374607431768211455}},{"ip":"192.0.2.1"}]}"#).unwrap();
-        let actual = digest(
-            &meta,
-            "0123456789abcdef0123456789abcdef",
-            ["sample", "alpha"].into_iter(),
-        );
-        assert_eq!(
-            actual.as_deref(),
-            Some("fe37eb850b165414b1f6d35c6eeb3f2332563adc2d2f5e9f6596323ac162b9f7")
-        );
     }
 }
 
@@ -870,4 +727,75 @@ fn recover(
     platform::write_json(registry, &next)?;
     *changed = true;
     Ok(preserved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn executable(dir: &Path, name: &str, data: &[u8]) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, data).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn release_digest_rechecks_replaced_and_modified_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = executable(dir.path(), "firecracker", b"first");
+        let mut release = ReleaseDigest::default();
+        assert_eq!(release.read(&path), Some(sha256(b"first")));
+        assert_eq!(release.read(&path), Some(sha256(b"first")));
+        let first = release.cached.clone().unwrap();
+        let same = executable(dir.path(), "same", b"first");
+        fs::rename(same, &path).unwrap();
+        assert_eq!(release.read(&path), Some(sha256(b"first")));
+        assert_ne!(release.cached.as_ref().unwrap().0, first.0);
+        let new = executable(dir.path(), "new", b"other");
+        fs::rename(new, &path).unwrap();
+        assert_eq!(release.read(&path), Some(sha256(b"other")));
+        fs::write(&path, b"changed").unwrap();
+        assert_eq!(release.read(&path), Some(sha256(b"changed")));
+        // A same-size edit with a distinct mtime must also invalidate the digest.
+        fs::write(&path, b"another").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(release.read(&path), Some(sha256(b"another")));
+    }
+
+    #[test]
+    fn release_digest_revalidates_ownership_rules_even_after_a_hit() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = executable(dir.path(), "firecracker", b"release");
+        let mut release = ReleaseDigest::default();
+        assert_eq!(release.read(&path), Some(sha256(b"release")));
+        let link = dir.path().join("symlink");
+        symlink(&path, &link).unwrap();
+        assert!(release.read(&link).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(release.read(&path).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(release.read(&path), Some(sha256(b"release")));
+        fs::hard_link(&path, dir.path().join("hardlink")).unwrap();
+        assert!(release.read(&path).is_none());
+        assert!(release.read(&dir.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn policy_digest_matches_reference_ascii_sorted_nested_json() {
+        let meta = serde_json::from_str(r#"{"class":"member","egress":[{"z":"Ж😀","a":{"b":1e-5,"a":340282366920938463463374607431768211455}},{"ip":"192.0.2.1"}]}"#).unwrap();
+        let actual = digest(
+            &meta,
+            "0123456789abcdef0123456789abcdef",
+            ["sample", "alpha"].into_iter(),
+        );
+        assert_eq!(
+            actual.as_deref(),
+            Some("fe37eb850b165414b1f6d35c6eeb3f2332563adc2d2f5e9f6596323ac162b9f7")
+        );
+    }
 }

@@ -45,7 +45,7 @@ impl Identity {
     pub fn open(store: &Path, key_path: &Path, origin: &str, vm: &str) -> Result<Self, Denied> {
         let unavailable = || Denied::new("key_unavailable", None);
         let scope = python_json(&[origin, vm], true).map_err(|_| unavailable())?;
-        let file = platform::open_owned(key_path, 0o077, false).map_err(|_| unavailable())?;
+        let file = platform::open_owned(key_path, 0o077, true).map_err(|_| unavailable())?;
         let key = platform::read_bounded(file, 32).map_err(|_| unavailable())?;
         if key.len() != 32 {
             return Err(unavailable());

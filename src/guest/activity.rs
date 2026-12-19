@@ -331,11 +331,10 @@ impl Request {
         {
             return None;
         }
-        let value = envelope
+        envelope
             .get_mut("result")?
             .as_object_mut()?
-            .shift_remove("value");
-        value
+            .shift_remove("value")
     }
 }
 

@@ -86,7 +86,11 @@ fn append(log: PathBuf, alert: Value) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&log)?;
     let info = file.metadata()?;
-    if !info.is_file() || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0 {
+    if !info.is_file()
+        || info.nlink() != 1
+        || info.uid() != unsafe { libc::geteuid() }
+        || info.mode() & 0o077 != 0
+    {
         return Err(Failure::failed("Unsafe alert log"));
     }
     let mut line = crate::json::python_json(&alert, true)?;

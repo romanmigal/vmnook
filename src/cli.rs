@@ -1,10 +1,8 @@
 use crate::{console, guest, inspect, install, platform::Host, proxy};
 use clap::builder::{PossibleValuesParser, ValueParser};
-use clap::{
-    Arg, ArgAction, ArgGroup, ArgMatches, Command,
-    error::{ContextKind, ContextValue, ErrorKind},
-};
+use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -64,7 +62,7 @@ struct Schema {
     usage: String,
     arguments: Vec<Argument>,
     groups: Vec<Vec<String>>,
-    children: serde_json::Map<String, serde_json::Value>,
+    children: BTreeMap<String, Schema>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +72,7 @@ struct Argument {
     option: Option<String>,
     required: bool,
     default: Option<String>,
-    choices: Option<Vec<serde_json::Value>>,
+    choices: Option<Vec<String>>,
     kind: String,
 }
 
@@ -104,7 +102,6 @@ impl Schema {
             );
         }
         for (name, child) in &self.children {
-            let child: Self = serde_json::from_value(child.clone()).expect("valid embedded CLI");
             command = command.subcommand(child.command(name));
         }
         if name == "versions" {
@@ -154,15 +151,11 @@ impl Argument {
             "duration_seconds" => argument.value_parser(ValueParser::new(duration)),
             "running_limit" => argument
                 .value_parser(clap::value_parser!(u8).range(1..=i64::from(inspect::NETWORK_SLOTS))),
-            "int" if self.choices.is_some() => argument.value_parser(ValueParser::new(slot)),
+            "slot" => argument.value_parser(ValueParser::new(slot)),
             "int" => argument.value_parser(ValueParser::new(integer)),
             "positive_hours" => argument.value_parser(ValueParser::new(hours)),
             _ => match &self.choices {
-                Some(choices) => argument.value_parser(PossibleValuesParser::new(
-                    choices
-                        .iter()
-                        .filter_map(|choice| choice.as_str().map(str::to_owned)),
-                )),
+                Some(choices) => argument.value_parser(PossibleValuesParser::new(choices.clone())),
                 None => argument,
             },
         }
@@ -181,6 +174,14 @@ fn integer(input: &str) -> std::result::Result<String, &'static str> {
     } else {
         Err("invalid int value")
     }
+}
+
+fn slot(input: &str) -> std::result::Result<u8, String> {
+    integer(input)?
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value < inspect::NETWORK_SLOTS)
+        .ok_or_else(|| format!("expected a slot from 0 to {}", inspect::NETWORK_SLOTS - 1))
 }
 
 fn duration(input: &str) -> std::result::Result<String, &'static str> {
@@ -205,162 +206,6 @@ fn hours(input: &str) -> std::result::Result<String, &'static str> {
                     .any(|byte| byte.is_ascii_digit() && byte != b'0')
         })
         .ok_or("Use a whole number of hours, at least 1")
-}
-
-fn slot(input: &str) -> std::result::Result<u8, String> {
-    integer(input)
-        .map_err(str::to_owned)?
-        .parse::<i128>()
-        .ok()
-        .and_then(|value| u8::try_from(value).ok())
-        .filter(|value| *value < inspect::NETWORK_SLOTS)
-        .ok_or_else(|| {
-            let choices = (0..inspect::NETWORK_SLOTS)
-                .map(|value| value.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("invalid choice: '{input}' (choose from {choices})")
-        })
-}
-
-fn argument_label(argument: &str) -> &str {
-    argument
-        .split_whitespace()
-        .next()
-        .unwrap_or(argument)
-        .trim_matches(['<', '>', '[', ']'])
-}
-
-fn report_usage(schema: &Schema, argv: &[OsString], error: &clap::Error) {
-    use ContextKind::{InvalidArg, InvalidSubcommand, InvalidValue, PriorArg, ValidValue};
-    let context = |key| error.get(key).map(ToString::to_string).unwrap_or_default();
-    let mut path = vec!["vmnook"];
-    let mut leaf = Vec::new();
-    for token in argv
-        .iter()
-        .skip(1)
-        .map(|token| token.to_str().unwrap_or_default())
-    {
-        let parent = leaf.last().unwrap_or(schema);
-        let Some(child) = parent.children.get(token) else {
-            break;
-        };
-        leaf.push(serde_json::from_value(child.clone()).expect("valid embedded CLI"));
-        path.push(token);
-    }
-    let leaf = leaf.last().unwrap_or(schema);
-    let invalid = context(InvalidArg);
-    let value = context(InvalidValue);
-    let subcommand_label = if path.len() == 1 { "COMMAND" } else { "ACTION" };
-    let message = match error.kind() {
-        ErrorKind::MissingSubcommand => {
-            format!("the following arguments are required: {subcommand_label}")
-        }
-        ErrorKind::InvalidSubcommand => {
-            let choices = leaf
-                .children
-                .keys()
-                .map(|name| format!("'{name}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "argument {subcommand_label}: invalid choice: '{}' (choose from {choices})",
-                context(InvalidSubcommand)
-            )
-        }
-        ErrorKind::MissingRequiredArgument => {
-            let Some(ContextValue::Strings(args)) = error.get(InvalidArg) else {
-                let _ = error.print();
-                return;
-            };
-            let mut required = Vec::new();
-            for argument in &leaf.arguments {
-                let label = argument
-                    .option
-                    .as_ref()
-                    .map(|option| format!("--{option}"))
-                    .unwrap_or_else(|| argument.metavar.clone());
-                if args.iter().any(|arg| argument_label(arg) == label) {
-                    required.push(label);
-                }
-            }
-            if required.is_empty() && !leaf.groups.is_empty() {
-                let options = leaf.groups[0]
-                    .iter()
-                    .map(|id| format!("--{id}"))
-                    .collect::<Vec<_>>();
-                format!("one of the arguments {} is required", options.join(" "))
-            } else {
-                format!(
-                    "the following arguments are required: {}",
-                    required.join(", ")
-                )
-            }
-        }
-        ErrorKind::UnknownArgument => {
-            path.truncate(1);
-            format!("unrecognized arguments: {invalid}")
-        }
-        ErrorKind::InvalidValue => {
-            let options = error
-                .get(ValidValue)
-                .and_then(|value| match value {
-                    ContextValue::Strings(options) => Some(options),
-                    _ => None,
-                })
-                .into_iter()
-                .flatten()
-                .map(|value| format!("'{value}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "argument {}: invalid choice: '{value}' (choose from {options})",
-                argument_label(&invalid)
-            )
-        }
-        ErrorKind::ValueValidation => {
-            let detail = std::error::Error::source(error)
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let detail = if detail == "invalid int value" {
-                format!("{detail}: '{value}'")
-            } else {
-                detail
-            };
-            format!("argument {}: {detail}", argument_label(&invalid))
-        }
-        ErrorKind::ArgumentConflict => {
-            let prior = context(PriorArg);
-            let mut first = argument_label(&invalid);
-            let mut second = argument_label(&prior);
-            let position = |label: &str| {
-                argv.iter().rposition(|arg| {
-                    arg.to_str()
-                        .is_some_and(|arg| arg.split('=').next() == Some(label))
-                })
-            };
-            if position(first) < position(second) {
-                std::mem::swap(&mut first, &mut second);
-            }
-            format!("argument {first}: not allowed with argument {second}")
-        }
-        ErrorKind::InvalidUtf8 => "invalid UTF-8 argument".into(),
-        ErrorKind::TooFewValues => format!(
-            "argument {}: expected one argument",
-            argument_label(&invalid)
-        ),
-        _ => {
-            let _ = error.print();
-            return;
-        }
-    };
-    let usage = if path.len() == 1 {
-        &schema.usage
-    } else {
-        &leaf.usage
-    };
-    eprint!("{usage}");
-    eprintln!("{}: error: {message}", path.join(" "));
 }
 
 fn dispatch(matches: &ArgMatches) -> Result<u8> {
@@ -636,27 +481,8 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
     }
 }
 
-pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
-    let mut argv: Vec<_> = argv.into_iter().collect();
-    if let Some(file) = argv.first().and_then(|arg| Path::new(arg).file_name()) {
-        if guest::is_login_shell(file) {
-            return guest::login_shell(&argv[1..]);
-        }
-        let alias = match file.to_str() {
-            Some("dsh-run") => return finish(guest::dsh_run(&argv[1..])),
-            Some(
-                alias @ ("start-harness-web" | "check-harness-activity" | "guest-default-route"),
-            ) => Some(alias),
-            Some("fcnet-setup.sh") => Some("fcnet-setup"),
-            _ => None,
-        };
-        if let Some(alias) = alias.map(OsString::from) {
-            argv.splice(0..1, ["vmnook".into(), "guest".into(), alias]);
-        }
-    }
-
-    let schema: Schema = serde_json::from_str(CLI).expect("valid embedded CLI");
-    let mut command = schema
+fn cli(schema: &Schema) -> Command {
+    schema
         .command("vmnook")
         .version(env!("CARGO_PKG_VERSION"))
         .subcommand(crate::admin::command())
@@ -725,7 +551,6 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
                         ),
                 )
                 .subcommand(install::sessions::command())
-                .subcommand(Command::new("setup-pi-ssh"))
                 .subcommand(Command::new("vmnook-alert-sink"))
                 .subcommand(crate::alerts::monitor::command())
                 .subcommand(proxy::command())
@@ -743,44 +568,42 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
                 .subcommand(install::smb::command())
                 .subcommand(install::ssd::command())
                 .subcommand(crate::factory::build::command())
-                .subcommand(install::bench::command())
-                .subcommand(install::wipe::command())
                 .subcommand(crate::proxy::install::command())
                 .subcommand(crate::proxy::install::firewall_command()),
-        );
-    let matches = match command.try_get_matches_from_mut(&argv) {
-        Ok(matches) => matches,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) =>
-        {
-            let _ = error.print();
-            return 0;
+        )
+}
+
+pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
+    let mut argv: Vec<_> = argv.into_iter().collect();
+    if let Some(file) = argv.first().and_then(|arg| Path::new(arg).file_name()) {
+        if guest::is_login_shell(file) {
+            return guest::login_shell(&argv[1..]);
         }
+        let alias = match file.to_str() {
+            Some("dsh-run") => return finish(guest::dsh_run(&argv[1..])),
+            Some(
+                alias @ ("start-harness-web" | "check-harness-activity" | "guest-default-route"),
+            ) => Some(alias),
+            Some("fcnet-setup.sh") => Some("fcnet-setup"),
+            _ => None,
+        };
+        if let Some(alias) = alias.map(OsString::from) {
+            argv.splice(0..1, ["vmnook".into(), "guest".into(), alias]);
+        }
+    }
+
+    let schema: Schema = serde_json::from_str(CLI).expect("valid embedded CLI");
+    let command = cli(&schema);
+    let matches = match command.try_get_matches_from(&argv) {
+        Ok(matches) => matches,
         Err(error) => {
-            if argv.get(1).is_some_and(|name| name == "admin") {
-                let _ = error.print();
-            } else {
-                report_usage(&schema, &argv, &error);
-            }
-            return 2;
+            let _ = error.print();
+            return error.exit_code() as u8;
         }
     };
     if matches.subcommand_name() == Some("help") {
         print!("{}", schema.help);
         return 0;
-    }
-    if let Some(("backup", args)) = matches.subcommand()
-        && let Some(("restore", args)) = args.subcommand()
-        && args.contains_id("generation") == args.contains_id("name_label")
-    {
-        eprint!("{}", schema.usage);
-        eprintln!(
-            "vmnook: error: backup restore requires exactly one of GENERATION or --name LABEL"
-        );
-        return 2;
     }
     if let Some(("guest", args)) = matches.subcommand() {
         return finish(guest::dispatch(args));
@@ -814,10 +637,12 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
             "create-personal-vm" => crate::factory::dispatch(&Host::default(), args),
             "install-vmnook-entry" => install::upgrade::dispatch(args),
             "refresh-installed-storage" if unsafe { libc::geteuid() } == 0 => {
-                crate::nfs::refresh(&Host::default(), None, None).map(|()| 0)
+                let host = Host::default();
+                crate::platform::assignment_lock(&host.vms)
+                    .and_then(|_lock| crate::nfs::refresh(&host, None, None))
+                    .map(|()| 0)
             }
             "refresh-installed-storage" => Err(Failure::failed("Run through sudo on the host")),
-            "setup-pi-ssh" => install::workstation::setup_pi_ssh(),
             "vm-lifecycle" => {
                 if unsafe { libc::geteuid() } != 0 {
                     Err(Failure::usage(
@@ -891,8 +716,6 @@ pub fn run(argv: impl IntoIterator<Item = OsString>) -> u8 {
             "smb-share" => install::smb::dispatch(&Host::default()),
             "setup-ssd" => install::ssd::dispatch(&Host::default()),
             "build-guest-template" => crate::factory::build::dispatch(&Host::default(), args),
-            "bench-vm-ssd" => install::bench::dispatch(&Host::default()),
-            "wipe-old-vms" => install::wipe::dispatch(Host::default(), args),
             "install-model-proxy" => crate::proxy::install::dispatch(&Host::default(), args),
             "model-proxy-firewall" => crate::proxy::install::firewall(&Host::default(), args),
             _ => unreachable!("known host action"),
@@ -927,5 +750,48 @@ fn finish(result: Result<u8>) -> u8 {
             eprintln!("{}", error.message);
             error.code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn command_index_matches_the_parser() {
+        let schema = serde_json::from_str(CLI).unwrap();
+        let cli = cli(&schema);
+        let mut commands = BTreeSet::from(["vmadm".to_owned()]);
+        for cmd in cli.get_subcommands() {
+            if !cmd.has_subcommands() {
+                commands.insert(cmd.get_name().to_owned());
+                continue;
+            }
+            // Include the host service entry points even when hidden from help.
+            for child in cmd
+                .get_subcommands()
+                .filter(|sub| cmd.get_name() == "host" || !sub.is_hide_set())
+            {
+                commands.insert(format!("{} {}", cmd.get_name(), child.get_name()));
+            }
+        }
+        let index = include_str!("../docs/vmnook-cli.md")
+            .split_once("## Command index\n")
+            .unwrap()
+            .1
+            .split_once("\n## ")
+            .unwrap()
+            .0;
+        let documented = index
+            .lines()
+            .filter_map(|line| line.strip_prefix("- [`")?.split_once("`]("))
+            .map(|(cmd, _)| cmd.split(" --").next().unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        let changes: Vec<_> = commands.symmetric_difference(&documented).collect();
+        assert!(
+            changes.is_empty(),
+            "CLI and documentation disagree on {changes:?}"
+        );
     }
 }

@@ -138,9 +138,8 @@
   }
 
   button.addEventListener('click', () => { if (!button.disabled) check(true); });
-  // Use the DSH transport hook, including the trial's one pre-opened socket.
   const transport = window.__DSH_TRANSPORT__ ??= {};
-  const create = transport.createWebSocket ?? (url => window.__bench06?.socket(url) ?? new WebSocket(url));
+  const create = transport.createWebSocket ?? (url => new WebSocket(url));
   transport.createWebSocket = url => {
     const current = create(url);
     if (new URL(url).pathname === '/api/remote.mux') {

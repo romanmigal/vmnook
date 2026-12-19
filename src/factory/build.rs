@@ -442,7 +442,19 @@ console.log('Native addons loaded. Shared Zod', zod.version);"#,
 fn download(url: &str, path: &Path, digest: &str) -> Result<()> {
     checked(
         "/usr/bin/curl",
-        &["-fsSL", "--retry", "3", url, "-o", arg(path)?],
+        &[
+            "-q",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "-fsSL",
+            "--retry",
+            "3",
+            url,
+            "-o",
+            arg(path)?,
+        ],
     )?;
     let bytes = platform::read_bounded(File::open(path)?, 128 << 20)?;
     if identity::sha256(&bytes) != digest {

@@ -577,13 +577,7 @@ mod tests {
     }
 
     fn make_snapshot(vm: &Vm<'_>, parent: &Path, id: u32) -> String {
-        let report = policy::active_report(
-            vm.host,
-            &vm.root,
-            vm.name,
-            &mut policy::ReleaseDigest::default(),
-        )
-        .unwrap();
+        let report = policy::active_report(vm.host, &vm.root, vm.name).unwrap();
         let name = format!("snapshot-{id:032x}");
         let path = parent.join(&name);
         make_private(&path).unwrap();

@@ -96,6 +96,10 @@ def setup(root, names):
         "usr/bin/mountpoint": 'test "$1 $2" = "-q --" && test -d "$3"',
         "usr/bin/rsync": """set -eu
 test "$1 $2" = "--sparse --"
+if test -f /tmp/no-space; then
+    printf 'partial' > "$4"
+    exit 1
+fi
 case "$3" in
 */.vmnook-upgrade/*.new)
     count=0
@@ -112,7 +116,8 @@ exec /bin/busybox cp "$3" "$4"
         "usr/bin/mount": """set -eu
 disk=$3
 printf '%s\\n' "$disk" > "${4%/enroll-root}/disk"
-exec /bin/busybox tar -xf "$disk" -C "$4"
+/bin/busybox tar -xf "$disk" -C "$4"
+if test -f /tmp/bad-guest; then printf changed > "$4/usr/local/bin/dsh-run"; fi
 """,
         "usr/bin/umount": """set -eu
 disk=$(/bin/busybox cat "${1%/enroll-root}/disk")
@@ -206,6 +211,24 @@ with tempfile.TemporaryDirectory() as temporary:
     binary = root / "usr/local/bin/vmnook"
     result = invoke(root, "--dry-run")
     assert result.returncode == 0 and not (root / "srv/ssd/.vmnook-upgrade").exists(), result
+    no_space = root / "tmp/no-space"
+    no_space.touch()
+    result = invoke(root)
+    assert result.returncode != 0 and "Could not copy upgrade file" in result.stderr, result
+    assert not list((root / "srv/ssd").glob(".vmnook-prepare-*"))
+    assert not (root / "srv/ssd/.vmnook-upgrade").exists()
+    assert (first / "rootfs.ext4").read_bytes() == disk
+    assert (root / "tmp/watcher-active").exists()
+    no_space.unlink()
+    bad_guest = root / "tmp/bad-guest"
+    bad_guest.touch()
+    result = invoke(root)
+    assert result.returncode != 0 and "unrecognized guest entry point" in result.stderr, result
+    assert not list((root / "srv/ssd").glob(".vmnook-prepare-*"))
+    assert not (root / "srv/ssd/.vmnook-upgrade").exists()
+    assert (first / "rootfs.ext4").read_bytes() == disk
+    assert (root / "tmp/watcher-active").exists()
+    bad_guest.unlink()
     (root / "tmp/kill-after-disk").touch()
     result = invoke(root)
     assert result.returncode == -9, result
@@ -239,6 +262,25 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (root / "tmp/watcher-active").exists() and (root / "tmp/watcher-enabled").exists()
     result = invoke(root, "--rollback")
     assert result.returncode == 0 and "Already rolled back" in result.stdout, result
+
+# A failed unmount leaves a potentially live filesystem under the staging
+# directory. Neither a reported mount nor a failed inspection permits cleanup.
+for inspection in ("echo /dev/loop1", "exit 2"):
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        disk = setup(root, ["first"])
+        (root / "usr/bin/umount").write_text("#!/bin/sh\n: >/tmp/busy\nexit 1\n")
+        (root / "usr/bin/findmnt").write_text(
+            '#!/bin/sh\nif test -f /tmp/busy; then ' + inspection +
+            '; else test "$1 $2" = "--mountpoint /srv/ssd"; fi\n'
+        )
+        result = invoke(root)
+        assert result.returncode != 0 and "preparation retained at" in result.stderr, result
+        staged, = (root / "srv/ssd").glob(".vmnook-prepare-*")
+        assert (staged / "guest-first/.lifecycle/enroll-root/usr/local/bin/dsh-run").exists()
+        assert (root / "srv/ssd/vms/first/rootfs.ext4").read_bytes() == disk
+        assert not (root / "srv/ssd/.vmnook-upgrade").exists()
+
 
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary)

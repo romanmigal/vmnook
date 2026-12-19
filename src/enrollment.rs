@@ -331,6 +331,15 @@ fn paths(options: &Value) -> Result<(&str, &str)> {
         .map_err(|_| Failure::refused("Configure absolute ssh.identity and ssh.known_hosts paths"))
 }
 
+pub(crate) fn require_unregistered(host: &Host, name: &str) -> Result<()> {
+    if crate::inspect::config(host)?.contains_key(name) {
+        return Err(Failure::refused(format!(
+            "{name}: review the remaining lifecycle registration before reusing this name"
+        )));
+    }
+    Ok(())
+}
+
 pub fn create(host: &Host, args: &clap::ArgMatches) -> Result<u8> {
     if !cfg!(all(
         target_os = "linux",
@@ -359,11 +368,10 @@ pub fn create(host: &Host, args: &clap::ArgMatches) -> Result<u8> {
                 "Use a new lowercase VM name, at most 20 letters, digits or hyphens",
             ));
         }
-        let configuration = crate::inspect::config(host)?;
-        let default = default_options(host, name, class)?;
-        let options = configuration.get(name).unwrap_or(&default);
-        let (identity, _) = paths(options)?;
-        managed_key(host, identity, !configuration.contains_key(name))?;
+        require_unregistered(host, name)?;
+        let options = default_options(host, name, class)?;
+        let (identity, _) = paths(&options)?;
+        managed_key(host, identity, true)?;
         crate::factory::provision(
             host,
             name,
@@ -891,6 +899,36 @@ fn enroll_guest(
     })
 }
 
+pub(crate) fn mount_source(host: &Host, mount: &Path) -> Result<Option<String>> {
+    let mount_path = path_arg(mount)?;
+    let existing = platform::run(
+        &host.findmnt,
+        &[
+            "--noheadings",
+            "--raw",
+            "--output",
+            "SOURCE",
+            "--mountpoint",
+            mount_path,
+        ],
+        Duration::from_secs(5),
+    )?;
+    if existing.status.success() {
+        let source = String::from_utf8_lossy(&existing.stdout);
+        let source = source.trim_end();
+        return Ok(Some(source.to_owned()));
+    }
+    if existing.status.code() != Some(1)
+        || !existing.stdout.is_empty()
+        || !existing.stderr.is_empty()
+    {
+        return Err(Failure::failed(format!(
+            "Could not inspect mountpoint {mount_path}"
+        )));
+    }
+    Ok(None)
+}
+
 pub(crate) fn with_guest_disk<T>(
     host: &Host,
     vm: &Path,
@@ -910,21 +948,7 @@ pub(crate) fn with_guest_disk<T>(
     let disk_path = path_arg(&image)?;
     let losetup = Path::new("/usr/sbin/losetup");
     let umount = Path::new("/usr/bin/umount");
-    let existing = platform::run(
-        &host.findmnt,
-        &[
-            "--noheadings",
-            "--raw",
-            "--output",
-            "SOURCE",
-            "--mountpoint",
-            mount_path,
-        ],
-        Duration::from_secs(5),
-    )?;
-    if existing.status.success() {
-        let source = String::from_utf8_lossy(&existing.stdout);
-        let source = source.trim_end();
+    if let Some(source) = mount_source(host, &mount)? {
         if !source.strip_prefix("/dev/loop").is_some_and(|number| {
             !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
         }) {
@@ -934,7 +958,7 @@ pub(crate) fn with_guest_disk<T>(
         }
         let backing = checked(
             losetup,
-            &["--noheadings", "--raw", "--output", "BACK-FILE", source],
+            &["--noheadings", "--raw", "--output", "BACK-FILE", &source],
         )?;
         if String::from_utf8_lossy(&backing).trim_end_matches('\n') != disk_path {
             return Err(Failure::refused(format!(
@@ -942,13 +966,6 @@ pub(crate) fn with_guest_disk<T>(
             )));
         }
         checked(umount, &[mount_path])?;
-    } else if existing.status.code() != Some(1)
-        || !existing.stdout.is_empty()
-        || !existing.stderr.is_empty()
-    {
-        return Err(Failure::failed(format!(
-            "Could not inspect mountpoint {mount_path}"
-        )));
     }
     private_dir(&mount)?;
     if fs::read_dir(&mount)?.next().is_some() {

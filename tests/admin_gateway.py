@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,7 @@ exec /bin/busybox cat
     users = {"operator": {"vms": ["adm"], "password_hash": digest}}
     put("etc/harness-gateway/users.yaml", users)
     put("etc/harness-gateway/session.key", secrets.token_hex(16))
-    put(
+    admin_config = put(
         "etc/vmnook/admin/config.json",
         dict(
             role="controller",
@@ -116,7 +117,8 @@ exec /bin/busybox cat
     put(
         "etc/harness-gateway/adm.json",
         dict(
-            origin=endpoint,
+            # Older configuration files can spell the browser's origin differently.
+            origin=f"https://LOCALHOST:0{port}",
             listen="127.0.0.1",
             certificate="/etc/harness-gateway/host.crt",
             key="/etc/harness-gateway/host.key",
@@ -144,6 +146,34 @@ exec /bin/busybox cat
                 time.sleep(0.05)
         else:
             raise AssertionError("Gateway startup timed out")
+    # A launcher can fetch the portal icons without signing in or running a VM.
+    status, headers, page = request("/")
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    policy = headers["Content-Security-Policy"]
+    assert "img-src data: 'self';" in policy and "manifest-src 'self';" in policy
+    assert b'rel="icon" type="image/png"' in page and b'rel="apple-touch-icon"' in page
+    assert b'rel="manifest" href="/vmnook.webmanifest"' in page
+    status, headers, data = request("/vmnook.webmanifest")
+    assert status == 200 and headers["Content-Type"] == "application/manifest+json"
+    assert request("/manifest.webmanifest")[2] == data
+    manifest = json.loads(data)
+    assert manifest["start_url"] == "/" and manifest["name"] == "VMNook"
+    assert {icon["sizes"] for icon in manifest["icons"]} == {"192x192", "512x512"}
+    for icon in manifest["icons"]:
+        small = icon["sizes"] == "192x192"
+        status, headers, png = request("/apple-touch-icon.png" if small else "/icon-512.png")
+        assert status == 200 and headers["Content-Type"] == icon["type"] == "image/png"
+        assert png.startswith(b"\x89PNG\r\n\x1a\n") and "max-age=" in headers["Cache-Control"]
+        width, height = struct.unpack_from(">II", png, 16)
+        assert icon["sizes"] == f"{width}x{height}"
+        url = b"data:image/png;base64," + base64.b64encode(png)
+        assert icon["src"].encode() == url
+        if small:
+            assert page.count(b'href="' + url + b'"') == 2
+    assert request("/favicon.ico")[2].startswith(b"\x00\x00\x01\x00")
+    assert request("/apple-touch-icon.png", body=b"")[0] == 405
+    assert request("/apple-touch-icon.png?x=1")[0] == 400
+    assert request("/apple-touch-icon.png", {"Host": "other.invalid"})[0] == 421
     assert request("/admin")[0] == 401
     form = urllib.parse.urlencode(dict(vm="adm", username="operator", password=password))
     status, headers, _ = request(
@@ -152,6 +182,20 @@ exec /bin/busybox cat
     assert status == 303 and headers["location"] == origin + "/admin", status
     cookie = headers["Set-Cookie"].split(";", 1)[0]
     auth = {"Cookie": cookie}
+    identity = "/_vmnook/admin-identity"
+    assert request(identity, auth, dest=port)[0] == 200
+    original = admin_config.read_text()
+    for field in ("role", "operator", "account", "disk"):
+        admin_config.write_text('{"' + field + '":null,' + original[1:])
+        assert request(identity, auth, dest=port)[0] == 403
+        assert request("/admin", auth)[0] in (401, 403, 404)
+    admin_config.write_text(original)
+    assert request(identity, auth, dest=port)[0] == 200
+    invalid = cookie.split("=", 1)[0] + "=invalid"
+    for pair in ((invalid, cookie), (cookie, invalid), (cookie, cookie)):
+        duplicate = {"Cookie": "; ".join(pair)}
+        assert request(identity, duplicate, dest=port)[0] == 401
+        assert request("/admin", duplicate)[0] == 401
     for path in ("/admin", "/admin.js", "/admin.css"):
         status, headers, body = request(path, auth)
         assert status == 200 and headers["Cache-Control"] == "no-store" and body, (

@@ -154,6 +154,14 @@ fi""",
 
     manifest = backup / "manifest.json"
     baseline = json.loads(manifest.read_text())
+    for alias in ("vm//vm.json", "vm/./vm.json", "vm/vm.json/"):
+        malformed = dict(baseline, metadata={**baseline["metadata"], alias: baseline["metadata"]["vm/vm.json"]})
+        manifest.write_text(json.dumps(malformed))
+        compare({
+            "argv": ["backup", "pin", "sample", backup.name], "code": 3, "stdout": "",
+            "stderr": f"Invalid metadata path in backup manifest: {alias}; run vmnook backup list sample\n",
+        })
+    manifest.write_text(json.dumps(baseline))
     inode = manifest.stat().st_ino
     generation = backup.name
     compare({
@@ -225,6 +233,27 @@ fi""",
     assert "/scratch/clone" in (restored / "units/firecracker-clone.service").read_text()
     assert not (root / "etc/systemd/system/firecracker-clone.service").exists()
     assert (archived / "metadata/vm/network.sh").read_text() == metadata_files["vm/network.sh"]
+
+    # A matching checksum cannot make an inconsistent disk-only restore safe.
+    for relative, damaged in (
+        ("vm/.lifecycle/registry.json", '{"phase":"suspended","snapshot":"missing"}'),
+        ("vm/.lifecycle/registry.json", '{"phase":"stopped","snapshot":"missing"}'),
+        ("vm/firecracker.json", '[]'),
+    ):
+        source = archived / "metadata" / relative
+        original = source.read_bytes()
+        original_digest = backup_metadata[relative]["sha256"]
+        source.write_text(damaged)
+        backup_metadata[relative]["sha256"] = hashlib.sha256(damaged.encode()).hexdigest()
+        (archived / "manifest.json").write_text(json.dumps(archive))
+        compare({
+            "argv": [*scratch, "--to", "/broken/clone", "--scratch"], "code": 1, "stdout": "",
+            "stderr": f"Missing or corrupt backup metadata: {relative}\n",
+        })
+        assert not list((root / "broken").iterdir())
+        source.write_bytes(original)
+        backup_metadata[relative]["sha256"] = original_digest
+    (archived / "manifest.json").write_text(json.dumps(archive))
 
     chunk_path.write_bytes(b"X" + chunk[1:])
     compare({
@@ -328,6 +357,12 @@ fi""",
     budget.parent.mkdir(parents=True)
     budget.write_text('{"period":"2026-01","limit_usd":20,"spent_usd":-1,"reserved_usd":0,'
                       '"held_usd":0,"requests":0,"warnings":0,"warning_sent":false}')
+    budget.chmod(0o644)
+    compare({
+        "argv": checker, "code": 2, "stdout": "",
+        "stderr": "model-proxy: budget state cannot be read safely\n",
+    })
+    budget.chmod(0o600)
     compare({
         "argv": checker, "code": 2, "stdout": "",
         "stderr": "model-proxy: budget state spent_usd is invalid\n",
@@ -563,10 +598,6 @@ fi""",
     recovered = json.loads(registry.read_text())
     assert recovered["future_field"] == 91 and recovered["snapshot"] is None and recovered["phase"] == "stopped"
 
-    compare({
-        "argv": ["host", "setup-pi-ssh"], "code": 1, "stdout": "",
-        "stderr": "Run on the build machine as a regular user, without sudo.\n",
-    })
     old = root / "session-test/sessions/project with space/old"
     old.mkdir(parents=True)
     (old / "log").write_bytes(b"synthetic-session")

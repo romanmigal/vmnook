@@ -10,7 +10,7 @@ use crate::platform::{self, Host};
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -97,18 +97,19 @@ fn read_manifest_for_vm(source: &Path, file: fs::File, vm: &str) -> Result<Value
         }
     }
     for (relative, entry) in metadata {
-        let path = Path::new(relative);
-        if path.is_absolute()
-            || !matches!(path.components().next(), Some(Component::Normal(prefix)) if prefix == "vm" || prefix == "systemd")
-            || path.components().count() < 2
-            || path.components().any(|part| part == Component::ParentDir)
+        // Each entry must name one distinct file after extraction. Path::components
+        // normalizes repeated separators and dots, hiding duplicate destinations.
+        if !(relative.starts_with("vm/") || relative.starts_with("systemd/"))
+            || relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
             || relative.contains('\0')
         {
             return Err(Failure::failed(format!(
                 "Invalid metadata path in backup manifest: {relative}"
             )));
         }
-        if !entry["mode"].as_u64().is_some_and(|mode| mode <= 0o7777)
+        if entry["mode"].as_u64().is_none_or(|mode| mode > 0o7777)
             || !entry["sha256"]
                 .as_str()
                 .is_some_and(|digest| lower_hex(digest, 64))
@@ -119,6 +120,14 @@ fn read_manifest_for_vm(source: &Path, file: fs::File, vm: &str) -> Result<Value
         }
     }
     Ok(value)
+}
+
+fn metadata_limit(relative: &str) -> u64 {
+    if relative.starts_with("systemd/") {
+        4 << 20
+    } else {
+        8 << 20
+    }
 }
 
 fn generation_id(name: &str) -> bool {

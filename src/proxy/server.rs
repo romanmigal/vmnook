@@ -1,8 +1,11 @@
 use super::{
     budget::{self, Budget},
-    optional_number, tls_paths,
+    optional_number,
 };
-use crate::{cli::Failure, identity::sha256};
+use crate::{
+    gateway::{http_server, one_header},
+    identity::sha256,
+};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -18,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,7 +118,12 @@ impl Admission {
     }
 }
 
-pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String> {
+pub(super) fn serve(
+    config: &Value,
+    host: &str,
+    port: u16,
+    tls: Option<rustls::ServerConfig>,
+) -> Result<u8, String> {
     let parse_headers = |headers: &Value| -> Result<HeaderMap, String> {
         let mut output = HeaderMap::new();
         if let Some(fields) = headers.as_object() {
@@ -238,36 +246,28 @@ pub(super) fn serve(config: &Value, host: &str, port: u16) -> Result<u8, String>
         .enable_all()
         .build()
         .map_err(|_| "cannot initialize model proxy runtime")?;
-    let listener = TcpListener::bind((host, port))
+    let listener = crate::gateway::http_listener((host, port))
         .map_err(|error| format!("cannot bind {host}:{port}: {error}"))?;
     eprintln!(
         "model-proxy: listening on {host}:{port}, {} VMs, {} routes, tls {}",
         app.guests.len(),
         app.routes.len(),
-        if config["tls"].is_null() { "off" } else { "on" }
+        if tls.is_none() { "off" } else { "on" }
     );
     let router = Router::new().fallback(handle).with_state(app);
     let serve = router.into_make_service_with_connect_info::<SocketAddr>();
     runtime.block_on(async {
         let shutdown = axum_server::Handle::new();
-        let tls = if let Some((certificate, key)) = tls_paths(&config["tls"])? {
-            let open = |path| File::open(path).map_err(|_| "cannot open TLS cert/key");
-            let tls = crate::gateway::tls(open(certificate)?, open(key)?)
-                .map_err(|error: Failure| error.message)?;
-            Some(axum_server::tls_rustls::RustlsConfig::from_config(
-                Arc::new(tls),
-            ))
-        } else {
-            None
-        };
+        let tls =
+            tls.map(|config| axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config)));
         let server = async {
             if let Some(tls) = tls {
-                axum_server::from_tcp_rustls(listener, tls)
+                http_server(axum_server::from_tcp_rustls(listener, tls)?)
                     .handle(shutdown.clone())
                     .serve(serve)
                     .await
             } else {
-                axum_server::from_tcp(listener)
+                http_server(axum_server::from_tcp(listener)?)
                     .handle(shutdown.clone())
                     .serve(serve)
                     .await
@@ -297,7 +297,7 @@ fn address(ip: IpAddr) -> IpAddr {
 
 #[allow(deprecated)]
 fn find_guest<'a>(app: &'a Proxy, request: &Request, bearer: bool) -> Option<Cow<'a, Guest>> {
-    let get = |name| request.headers().get(name)?.to_str().ok();
+    let get = |name| one_header(request.headers(), name);
     let token = if bearer {
         let (scheme, token) = get("authorization")?.split_once(' ')?;
         scheme.eq_ignore_ascii_case("bearer").then_some(token)?
@@ -377,7 +377,12 @@ async fn handle(
             }
             Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, &id, "request body timed out\n"),
         };
-    let mut payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    // GET routes forward no body and select no model.
+    let mut payload = if route.method == Method::POST {
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     if matches!(
         payload["model"].as_str(),
         Some(super::managed::CLIENT_MODEL | "deepseek-flash")
@@ -398,7 +403,9 @@ async fn handle(
         }),
         end: false,
     };
-    if app.models.is_some() || route.managed_default_model.is_some() {
+    let check_model = route.method == Method::POST
+        && (app.models.is_some() || route.managed_default_model.is_some());
+    if check_model {
         let issue = match model {
             None | Some("") => Some((
                 StatusCode::BAD_REQUEST,
@@ -431,7 +438,7 @@ async fn handle(
         }
         accounting.record["policy"] = json!("allow");
     }
-    if app.models.is_some() || route.managed_default_model.is_some() || app.budget.is_some() {
+    if check_model || app.budget.is_some() {
         // The upstream must see the same fields that the policy and budget checked.
         let Ok(checked_payload) = serde_json::to_vec(&payload) else {
             return (StatusCode::BAD_REQUEST, "invalid request payload\n").into_response();

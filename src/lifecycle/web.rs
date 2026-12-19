@@ -116,26 +116,13 @@ pub fn wake(
     generation: &str,
     actor: &str,
     authorize: impl Fn() -> Result<()>,
-    invalidate: impl FnOnce(),
-) -> Result<(
-    File,
-    Value,
-    String,
-    Option<std::sync::Arc<super::warm::Prepared>>,
-)> {
+) -> Result<(File, Value, String)> {
     let _package = crate::install::release::vm_start_lock(host)?;
     let vm = Vm::open(host, name)?;
     let gate = platform::wake_lock(&vm.state)?;
     authorize()?;
     require_assignment(&vm, generation)?;
-    let initial = vm.state()?;
-    let running = initial["phase"] == "running";
-    let warm = super::warm::enabled(name) && initial["phase"] == "saved";
-    if warm {
-        // This resume retains its process ID. A failed wake must not leave the
-        // previous cookie or pool usable when the browser asks for a retry.
-        invalidate();
-    }
+    let running = vm.state()?["phase"] == "running";
     let result = vm.start(None);
     if !running {
         let detail = result
@@ -151,56 +138,15 @@ pub fn wake(
         crate::audit::emit_as("lifecycle.start", name, actor, outcome, reason, detail);
     }
     result?;
-    let check = || -> Result<()> {
-        authorize()?;
-        require_assignment(&vm, generation)?;
-        let current = vm.state()?;
-        if current["phase"] != "running" || current["process"] != initial["process"] {
-            return Err(Failure::refused("Test guest changed"));
-        }
-        Ok(())
-    };
     let deadline = Instant::now() + Duration::from_secs(120);
-    if warm {
-        check()?;
-        // This is speculative. Only retry guest readiness, never a browser request.
-        if let Ok(prepared) = super::warm::Prepared::start(host, name, actor) {
-            check()?;
-            let joined = || -> Result<String> {
-                let args = super::warm::transport(
-                    vm.guest_command("web-cookie", true)?,
-                    &prepared.path(),
-                    false,
-                )?;
-                let args: Vec<_> = args.iter().map(String::as_str).collect();
-                checked_cookie(platform::run_with_input(
-                    std::path::Path::new("/usr/bin/ssh"),
-                    &args,
-                    Duration::from_secs(25),
-                    None,
-                )?)
-            };
-            if let Ok(cookie) = joined() {
-                check()?;
-                let ready = prepared.connected().then_some(prepared);
-                return Ok((gate, initial["process"].clone(), cookie, ready));
-            }
-        }
-        // Both speculative relays are dropped before the normal retry loop.
-        eprintln!("bench14 guest readiness using regular transport");
-    }
     loop {
-        if warm {
-            check()?;
-        } else {
-            authorize()?;
-        }
+        authorize()?;
         if let Ok(cookie) = cookie(host, name) {
-            // Keep admission through publication of the cookie and its pool.
-            if warm {
-                check()?;
-            }
-            return Ok((gate, vm.state()?["process"].clone(), cookie, None));
+            // Access can change while the guest answers. Keep admission until
+            // the credentials have been published for this assignment.
+            authorize()?;
+            require_assignment(&vm, generation)?;
+            return Ok((gate, vm.state()?["process"].clone(), cookie));
         }
         if Instant::now() >= deadline {
             return Err(Failure::failed("Guest Web authentication did not complete"));
@@ -271,26 +217,12 @@ pub(crate) fn force_suspend(
 }
 
 pub async fn tunnel(host: &Host, name: &str, socket: UnixStream) -> io::Result<()> {
-    tunnel_in(host, name, socket, None, false).await
-}
-
-pub(super) async fn tunnel_in(
-    host: &Host,
-    name: &str,
-    socket: UnixStream,
-    mux: Option<&std::path::Path>,
-    leader: bool,
-) -> io::Result<()> {
     let args = (|| {
         let vm = Vm::open(host, name)?;
         if vm.state()?["phase"] != "running" {
             return Err(Failure::failed("VM is not running"));
         }
-        let args = vm.guest_command("web-tunnel", true)?;
-        match mux {
-            Some(path) => super::warm::transport(args, path, leader),
-            None => Ok(args),
-        }
+        vm.guest_command("web-tunnel", true)
     })()
     .map_err(|error| io::Error::other(error.message))?;
     socket.set_nonblocking(false)?;

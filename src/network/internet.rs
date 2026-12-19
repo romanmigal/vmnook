@@ -241,21 +241,23 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         };
 
         let policy_dir = host.config.with_file_name("vm-lifecycle").join("policy");
-        let policy_path = policy_dir.join(format!("{name}.json"));
+        // Retry an interrupted change through the same checks and writes.
+        let resume = |metadata: &Value, policy: &Value, change: &Value| -> Result<()> {
+            validate_change(host, name, metadata, policy, change)?;
+            platform::write_json(&metadata_path, &change["after"])?;
+            platform::write_json(
+                &policy_dir.join(format!("{name}.json")),
+                &change["new_policy"],
+            )?;
+            fs::remove_file(state.join(CHANGE))?;
+            fs::File::open(&state)?.sync_all()?;
+            Ok(())
+        };
         let mut baseline = policy::state_file(&policy_dir, name)?;
         let mut existing = metadata;
         let old_grant = from_metadata(&existing)?;
         if let Some(pending) = pending {
-            resume(
-                host,
-                name,
-                &state,
-                &metadata_path,
-                &policy_path,
-                &existing,
-                &baseline,
-                &pending,
-            )?;
+            resume(&existing, &baseline, &pending)?;
             existing = pending["after"].clone();
             baseline = pending["new_policy"].clone();
         }
@@ -311,16 +313,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         }
         if let Some(change) = change {
             platform::write_json(&state.join(CHANGE), &change)?;
-            resume(
-                host,
-                name,
-                &state,
-                &metadata_path,
-                &policy_path,
-                &existing,
-                &baseline,
-                &change,
-            )?;
+            resume(&existing, &baseline, &change)?;
         }
         if let Some(record) = &record {
             if running {
@@ -370,12 +363,9 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     status(name, grant.as_ref(), current, false)
 }
 
-fn resume(
+fn validate_change(
     host: &Host,
     name: &str,
-    state: &Path,
-    metadata_path: &Path,
-    policy_path: &Path,
     metadata: &Value,
     policy: &Value,
     change: &Value,
@@ -393,10 +383,6 @@ fn resume(
     {
         return Err(invalid());
     }
-    platform::write_json(metadata_path, &change["after"])?;
-    platform::write_json(policy_path, next)?;
-    fs::remove_file(state.join(CHANGE))?;
-    fs::File::open(state)?.sync_all()?;
     Ok(())
 }
 

@@ -1,5 +1,4 @@
 pub mod audit;
-pub mod bench;
 mod entry;
 pub mod managed;
 pub mod nfs;
@@ -9,8 +8,6 @@ pub mod smb;
 pub mod ssd;
 pub mod upgrade;
 pub mod vm_units;
-pub mod wipe;
-pub mod workstation;
 
 use crate::{
     cli::{Failure, Result},

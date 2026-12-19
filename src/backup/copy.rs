@@ -201,7 +201,13 @@ pub(super) fn run(
                 invalid.get_or_insert((id.to_string(), error));
                 return Ok(false);
             }
-            sync_archive(staging.path())?;
+            if let Err(error) = sync_archive(staging.path()) {
+                if error.kind() != io::ErrorKind::InvalidData {
+                    return Err(error.into());
+                }
+                invalid.get_or_insert((id.to_string(), error.into()));
+                return Ok(false);
+            }
             platform::write_json(
                 &staging.path().join("copy.json"),
                 &json!({"schema":1,"at":crate::audit::now_seconds(),"origin":origin}),
@@ -596,6 +602,27 @@ mod tests {
         assert!(result.is_err());
         assert!(committed.is_dir() && mount.join("demo").join(third).is_dir());
         assert!(!mount.join("demo").join(second).exists());
+
+        fs::write(&chunk, b"disk").unwrap();
+        std::os::unix::fs::symlink(
+            "manifest.json",
+            store.join("demo").join(second).join("extra"),
+        )
+        .unwrap();
+        let fourth = "20260104T120000Z-000001";
+        super::super::fixture_backup(&store, fourth);
+        let error = run(&host, "demo", &store, mount, ("timer", Some(1)), |_| {}).unwrap_err();
+        assert_eq!(error.0.as_deref(), Some(second));
+        assert!(
+            error
+                .1
+                .message
+                .contains("Unexpected file in backup generation")
+        );
+        assert!(!mount.join("demo").join(second).exists());
+        for id in [first, third, fourth] {
+            assert!(mount.join("demo").join(id).is_dir());
+        }
     }
 
     #[test]

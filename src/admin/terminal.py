@@ -158,7 +158,6 @@ def review(cfg, actor, target, command):
         if not line.strip():
             raise KeyboardInterrupt
         if line != command:
-            c.require("\n" not in line, "Enter one command line.")
             perform("edit", job=job, command=command, replacement=c.script(line))
     except (*ERRORS, KeyboardInterrupt, EOFError) as exc:
         with suppress(*ERRORS):
@@ -186,7 +185,7 @@ def review(cfg, actor, target, command):
                 answer = read_answer(
                     prompt.removeprefix(shown).removeprefix("\n") if shown else prompt,
                     hidden,
-                    lambda: perform("status", job=job).get("token") == token,
+                    lambda expected=token: perform("status", job=job).get("token") == expected,
                 )
                 if answer is not None:
                     perform("reply", job=job, token=token, line=answer)

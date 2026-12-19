@@ -1,4 +1,4 @@
-# VMNook
+# <img src="src/gateway/logo.svg" width="36" height="36" alt=""> VMNook
 
 VMNook runs personal DeepSeek Harness workspaces in Firecracker microVMs on an ARM64 or x86_64 Linux host with KVM and systemd. Each member signs in from a LAN browser and gets a separate guest disk and session history. The host can suspend idle guests, wake them on demand, and limit how many run at once.
 

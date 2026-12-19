@@ -473,6 +473,7 @@ fn stopped(host: &Host, name: &str, stop_post: bool) -> Result<()> {
 }
 
 type Fingerprint = (u64, u64, u64, i64, i64, i64, i64);
+type CapturedMetadata = (Map<String, Value>, Vec<(PathBuf, Fingerprint)>);
 
 fn fingerprint(info: &fs::Metadata) -> Fingerprint {
     (
@@ -492,7 +493,7 @@ fn capture_metadata(
     root: &Path,
     staging: &Path,
     previous: Option<&Path>,
-) -> Result<(Map<String, Value>, Vec<(PathBuf, Fingerprint)>)> {
+) -> Result<CapturedMetadata> {
     let mut inputs = BTreeMap::new();
     for name in ["vm.json", "firecracker.json", "network.sh"] {
         inputs.insert(format!("vm/{name}"), root.join(name));
@@ -530,7 +531,7 @@ fn capture_metadata(
         let file = platform::open_owned(&source, 0o022, false)
             .map_err(|error| platform::path_error(error, &source))?;
         let info = file.metadata()?;
-        let bytes = platform::read_bounded(file, 8 << 20)?;
+        let bytes = platform::read_bounded(file, super::metadata_limit(&relative))?;
         if relative == "vm/vm.json" {
             let meta: Value = serde_json::from_slice(&bytes)?;
             if meta["name"] != vm {

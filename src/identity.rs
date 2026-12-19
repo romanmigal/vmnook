@@ -74,7 +74,7 @@ fn valid_verifier(input: &str) -> bool {
 }
 
 pub fn read_users(path: &Path) -> Option<Vec<(String, User)>> {
-    let file = platform::open_owned(path, 0o077, false).ok()?;
+    let file = platform::open_owned(path, 0o077, true).ok()?;
     let data = platform::read_bounded(file, 64 * 1024).ok()?;
     serde_json::from_slice::<Users>(&data)
         .ok()

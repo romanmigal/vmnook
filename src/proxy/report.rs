@@ -35,6 +35,11 @@ pub fn dispatch(args: &ArgMatches) -> CliResult<u8> {
             .split_once('-')
             .ok_or("--month must be a valid YYYY-MM")?;
         if year.len() != 4
+            || number.len() != 2
+            || !year
+                .bytes()
+                .chain(number.bytes())
+                .all(|b| b.is_ascii_digit())
             || !year
                 .parse::<u16>()
                 .is_ok_and(|value| (1..=9999).contains(&value))
@@ -229,13 +234,6 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
         }
         let id = id.to_owned();
         entry.sort_all_objects();
-        let digest = crate::identity::sha256(entry.to_string().as_bytes());
-        if let Some(prior) = seen.get(&id) {
-            duplicates += 1;
-            conflicts += u64::from(prior != &digest);
-            continue;
-        }
-        seen.insert(id, digest);
         let Some((vm, model)) = super::text(&entry["vm"]).zip(super::text(&entry["model"])) else {
             invalid += 1;
             continue;
@@ -262,6 +260,17 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
             invalid += 1;
             continue;
         }
+        let Some(uncertain) = entry.get("uncertain").map_or(Some(false), Value::as_bool) else {
+            invalid += 1;
+            continue;
+        };
+        let digest = crate::identity::sha256(entry.to_string().as_bytes());
+        if let Some(prior) = seen.get(&id) {
+            duplicates += 1;
+            conflicts += u64::from(prior != &digest);
+            continue;
+        }
+        seen.insert(id, digest);
         let usage_unknown = u64::from(input.is_none() || output.is_none() || total.is_none());
         if let (Some(input), Some(output), Some(reported)) = (input, output, total) {
             let sum = input.saturating_add(output);
@@ -282,11 +291,6 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
                 input as f64 / 1e6 * price["input"].as_f64().unwrap()
                     + output as f64 / 1e6 * price["output"].as_f64().unwrap()
             });
-        let Some(uncertain) = entry.get("uncertain").map_or(Some(false), Value::as_bool) else {
-            invalid += 1;
-            totals.usage_unknown += usage_unknown;
-            continue;
-        };
         let group = Group {
             requests: 1,
             input_tokens: input.unwrap_or(0),

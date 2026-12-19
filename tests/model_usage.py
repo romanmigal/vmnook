@@ -38,7 +38,37 @@ def compare(args, prices):
         return actual
 
 
+class ReportTests(unittest.TestCase):
+    def test_calendar_month_default_flash_price_and_invalid_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "requests.jsonl"
+            out = Path(temporary) / "report.json"
+            usage = dict(input_tokens=1000, output_tokens=500, total_tokens=1500)
+            valid = dict(vm="demo", model="deepseek-flash", request_id="same", usage=usage)
+            lines = [dict(valid, ts=f"2026-{m}-02T12:00:00Z") for m in ("01", "10", "11", "12")]
+            invalid = dict(lines[0], uncertain="false", model="unknown", usage=None)
+            log.write_text("\n".join(map(json.dumps, [invalid, *lines])))
+            cmd = [str(release), "host", "model-usage-report", "--proxy-log", str(log),
+                   "--json-out", str(out), "--month"]
+            for value in ("2026-1", "2026-+1", "+026-01", "2026-13", "2026-00"):
+                result = subprocess.run([*cmd, value], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("YYYY-MM", result.stderr)
+                self.assertFalse(out.exists())
+            subprocess.run([*cmd, "2026-01"], check=True)
+            proxy = json.loads(out.read_text())["proxy"]
+            self.assertEqual(proxy["requests"], 1)
+            self.assertEqual(proxy["outside_month"], 3)
+            self.assertEqual(proxy["invalid_lines"], 1)
+            self.assertEqual(proxy["usage_unknown"], 0)
+            self.assertEqual(proxy["unknown_price"], [])
+            self.assertEqual(proxy["duplicates"], 0)
+            self.assertTrue(proxy["cost_known"])
+            self.assertAlmostEqual(proxy["cost"], 0.00045)
+
+
 legacy.build_report = compare
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(fixture["UsageReportTests"])
+suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReportTests))
 result = unittest.TextTestRunner().run(suite)
 sys.exit(not result.wasSuccessful())

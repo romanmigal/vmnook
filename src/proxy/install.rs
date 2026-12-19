@@ -323,11 +323,25 @@ fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) ->
         Failure::failed("config listen host must be a literal IP address, not a name")
     })?;
     let family = if address.is_ipv4() { "4" } else { "6" };
-    let log = Path::new(data["log"].as_str().unwrap());
-    if log.parent() != Some(Path::new("/var/log/vmnook-model-proxy")) || log.file_name().is_none() {
-        return Err(Failure::failed(
-            "config log must be a file directly inside /var/log/vmnook-model-proxy",
-        ));
+    // The unit's only writable directory is the proxy log directory. The
+    // defaults for the budget files inherit this directory from the log.
+    for (field, value) in [
+        ("log", &data["log"]),
+        ("budget.state", &data["budget"]["state"]),
+        ("budget.event_log", &data["budget"]["event_log"]),
+    ] {
+        if let Some(raw) = value.as_str() {
+            let path = Path::new(raw);
+            if path.parent() != Some(Path::new("/var/log/vmnook-model-proxy"))
+                || path.file_name().is_none()
+                || raw.ends_with('/')
+                || raw.ends_with("/.")
+            {
+                return Err(Failure::failed(format!(
+                    "config {field} must be a file directly inside /var/log/vmnook-model-proxy"
+                )));
+            }
+        }
     }
     let vms = data["vms"].as_object().unwrap();
     let routes = data["routes"].as_object().unwrap();
@@ -352,7 +366,7 @@ fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) ->
         "Config OK: listen {listen}:{port}, vm(s) {}, route(s) {}, metadata {}",
         vms.keys().cloned().collect::<Vec<_>>().join(", "),
         routes.keys().cloned().collect::<Vec<_>>().join(", "),
-        log.display()
+        data["log"].as_str().unwrap()
     );
     let bodies = [
         include_str!("vmnook-model-proxy.service").replace("@CONFIG@", config_text),

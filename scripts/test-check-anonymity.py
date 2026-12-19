@@ -79,6 +79,24 @@ def case_staged_content_beats_the_working_copy():
     check("the working tree alone does not see it", worktree.returncode == 0, worktree.stdout.strip())
 
 
+def case_icons_and_text():
+    with tempfile.TemporaryDirectory() as root:
+        repo = new_repo(root)
+        pixels = CYRILLIC.encode()
+        (repo / "touch.png").write_bytes(b"\x89PNG\r\n\x1a\n" + pixels)
+        (repo / "favicon.ico").write_bytes(b"\x00\x00\x01\x00" + pixels)
+        (repo / "text.png").write_text(f"word {CYRILLIC} here", encoding="utf-8")
+        (repo / "notes.txt").write_bytes(b"\xff " + SAMPLED_MAILBOX.encode())
+        (repo / "metadata.png").write_bytes(b"\x89PNG\r\n\x1a\n" + PRIVATE_HOST.encode())
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        for args in ([], ["--staged"]):
+            done = run(repo, *args)
+            reported = {line.split(":")[0] for line in done.stdout.splitlines() if ":" in line}
+            check(f"binary icons and real leaks {args}",
+                  done.returncode == 1 and reported == {"text.png", "notes.txt", "metadata.png"},
+                  done.stdout.strip())
+
+
 def main():
     expect("Cyrillic characters are a finding", f"word {CYRILLIC} here", True)
     expect("a host in a private range is a finding", f"host {PRIVATE_HOST}", True)
@@ -98,6 +116,7 @@ def main():
     check("a repository without findings passes",
           done.returncode == 0 and "0 finding(s)" in done.stdout, done.stdout.strip())
     case_staged_content_beats_the_working_copy()
+    case_icons_and_text()
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

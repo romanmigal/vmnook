@@ -1,4 +1,7 @@
-use super::{approval_user, load_config, origin, regular, tls};
+use super::{
+    approval_user, authority, form::AccountPage, load_config, one_header, origin, regular,
+    single_cookie,
+};
 use crate::{
     cli::{Failure, Result},
     guest::access,
@@ -24,7 +27,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, symlink_metadata};
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -50,13 +53,6 @@ const OFFICE_RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 const OFFICE_RENDER_MAX_RESPONSE: usize = 101 << 20;
 const SUSPEND_COMMAND: &str = "force-suspend";
 const RESTRICTED: &str = "This route is disabled in the restricted Harness profile.";
-const LOGIN: &str = concat!(
-    "<form method=\"post\" action=\"/login\">",
-    "<label>Username <input name=\"username\" autocomplete=\"username\" required></label>",
-    "<label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>",
-    "<button>Sign in</button></form>",
-);
-const LOGOUT: &str = "<form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
 const READ: &[&str] = &[
     "session/list",
     "session/page",
@@ -137,22 +133,20 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
     web::check(&host, name)?;
     let path = args.get_one::<PathBuf>("config").unwrap();
     let mut errors = Vec::new();
-    let config = load_config(path, name, &mut errors)
+    let (config, tls) = load_config(path, name, &mut errors)
         .filter(|_| errors.is_empty())
         .ok_or_else(|| Failure::failed(errors.join("\n")))?;
-    let endpoint = config["origin"].as_str().unwrap();
-    let (_, port) = origin(endpoint).unwrap();
+    let (hostname, port) = origin(config["origin"].as_str().unwrap()).unwrap();
+    let endpoint = super::canonical_origin(&hostname, port);
     let address = config["listen"].as_str().unwrap();
-    let cert = regular(Path::new(config["certificate"].as_str().unwrap()))?;
-    let key = regular(Path::new(config["key"].as_str().unwrap()))?;
-    let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls(cert, key)?));
+    let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
     let store = host.gateway.join("users.yaml");
     let auth = match (
         store_exists(&store),
         config.get("password_file").and_then(Value::as_str),
     ) {
         (Ok(false), Some(password_file)) => {
-            let file = platform::open_owned(Path::new(password_file), 0o077, false)?;
+            let file = platform::open_owned(Path::new(password_file), 0o077, true)?;
             let bytes = platform::read_bounded(file, 64 << 10)?;
             let password = std::str::from_utf8(&bytes)
                 .ok()
@@ -168,7 +162,7 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
             }
         }
         (Ok(_), _) => Auth::Accounts(
-            Identity::open(&store, &host.gateway.join("session.key"), endpoint, name).map_err(
+            Identity::open(&store, &host.gateway.join("session.key"), &endpoint, name).map_err(
                 |error| {
                     Failure::failed(format!("Gateway identity unavailable ({})", error.outcome))
                 },
@@ -195,11 +189,11 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         .prefix("harness-")
         .tempdir_in("/run")?;
     let socket = directory.path().join("guest.sock");
-    let listener = TcpListener::bind((address, port))?;
+    let listener = crate::gateway::http_listener((address, port))?;
     let app = Arc::new(Gateway {
         name: name.to_owned(),
         host,
-        origin: endpoint.to_owned(),
+        origin: endpoint,
         auth,
         terminal_user,
         approval_user,
@@ -209,7 +203,6 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         event_clients: Mutex::new(HashMap::new()),
         startup: Mutex::new(None),
         startup_done: Notify::new(),
-        trial_files: crate::lifecycle::warm::enabled(name).then(Default::default),
         login_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         upload_slots: tokio::sync::Semaphore::new(2),
         invalid_audit: Mutex::new(HashMap::new()),
@@ -221,15 +214,9 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         let unix = UnixListener::bind(&app.socket)?;
         let router = Router::new().fallback(handle).with_state(app.clone());
         let shutdown = axum_server::Handle::new();
-        let mut server = axum_server::from_tcp_rustls(listener, tls).handle(shutdown.clone());
-        // A partial request line can otherwise hold the entire shutdown window.
-        // This timer ends at the headers, before upload or guest processing.
-        server
-            .http_builder()
-            .http1()
-            .timer(hyper_util::rt::TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(10));
-        let serve = server.serve(router.into_make_service_with_connect_info::<SocketAddr>());
+        let serve = super::http_server(axum_server::from_tcp_rustls(listener, tls)?)
+            .handle(shutdown.clone())
+            .serve(router.into_make_service_with_connect_info::<SocketAddr>());
         let relay = relay(&app, unix);
         tokio::pin!(serve, relay);
         platform::service_ready()?;
@@ -264,9 +251,6 @@ enum Auth {
     },
 }
 
-mod trial;
-
-// Keep the original HTML intact until the trial has verified its digest.
 fn add_workspace_controls(page: &mut Vec<u8>, name: &str) {
     if crate::inspect::vm_name(name)
         && let Some(head) = memchr::memmem::find(page, b"</head>")
@@ -293,7 +277,6 @@ struct Gateway {
     event_clients: Mutex<HashMap<String, Weak<EventClient>>>,
     startup: Mutex<Option<Startup>>,
     startup_done: Notify,
-    trial_files: Option<Mutex<trial::Cache>>,
     login_slots: Arc<tokio::sync::Semaphore>,
     upload_slots: tokio::sync::Semaphore,
     invalid_audit: Mutex<HashMap<(std::net::IpAddr, Option<String>), Instant>>,
@@ -306,7 +289,6 @@ struct Upstream {
     generation: String,
     cookie: String,
     client: reqwest::Client,
-    ready: Option<Arc<crate::lifecycle::warm::Prepared>>,
 }
 
 impl Upstream {
@@ -320,17 +302,6 @@ impl Upstream {
         target: &str,
         body: Option<(&'static str, Bytes)>,
     ) -> WebResult<Response> {
-        if target == "/api/session/list"
-            && request.client.method == Method::POST
-            && let Some((_, data)) = &body
-            && let Some(socket) = self
-                .ready
-                .as_ref()
-                .and_then(|p| p.take(&request.principal, false))
-        {
-            eprintln!("bench14 prepared list");
-            return prepared_list(socket, &self.cookie, data.clone()).await;
-        }
         let mut call = self
             .client
             .request(request.client.method.clone(), format!("{UPSTREAM}{target}"))
@@ -380,21 +351,8 @@ impl UpstreamCache {
         generation: &str,
         cookie: String,
     ) -> WebResult<Arc<Upstream>> {
-        self.publish(socket, process, generation, cookie, None)
-    }
-
-    fn publish(
-        &mut self,
-        socket: &Path,
-        process: Value,
-        generation: &str,
-        cookie: String,
-        ready: Option<Arc<crate::lifecycle::warm::Prepared>>,
-    ) -> WebResult<Arc<Upstream>> {
         let client = match &self.entry {
-            Some(current) if ready.is_none() && current.matches(&process, generation) => {
-                current.client.clone()
-            }
+            Some(current) if current.matches(&process, generation) => current.client.clone(),
             _ => reqwest::Client::builder()
                 .unix_socket(socket)
                 .no_proxy()
@@ -408,12 +366,8 @@ impl UpstreamCache {
             generation: generation.to_owned(),
             cookie,
             client,
-            ready,
         });
         self.entry = Some(entry.clone());
-        if let Some(prepared) = &entry.ready {
-            prepared.expire_unused();
-        }
         Ok(entry)
     }
 
@@ -430,13 +384,8 @@ impl UpstreamCache {
 }
 
 enum Startup {
-    Starting(Mode, Instant, Option<ResumePages>),
+    Starting(Mode, Instant),
     Failed(bool),
-}
-
-struct ResumePages {
-    binding: trial::Binding,
-    issued: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -691,98 +640,20 @@ impl Gateway {
         }
         let reply = reply?;
         self.validate(request)?;
-        if request.client.method == Method::GET
+        if document
+            && request.client.method == Method::GET
             && reply.status() == StatusCode::OK
-            && (document
-                || self.trial_files.is_some()
-                    && (target.starts_with("/assets/") || target.starts_with("/plugins/")))
+            && require_type(reply.headers(), "text/html").is_ok()
         {
-            let (mut parts, body) = reply.into_parts();
-            let original = to_bytes(body, MAX_RESPONSE)
+            let (parts, body) = reply.into_parts();
+            let mut page = to_bytes(body, MAX_RESPONSE)
                 .await
-                .map_err(|_| Error::Backend)?;
-            let mime = parts
-                .headers
-                .get(header::CONTENT_TYPE)
-                .ok_or(Error::Backend)?
-                .clone();
-            if let Some(files) = &self.trial_files
-                && trial::record(
-                    files,
-                    request,
-                    &upstream.process,
-                    target,
-                    &original,
-                    mime,
-                    &self.name,
-                )
-            {
-                parts
-                    .headers
-                    .insert("x-bench-verified", HeaderValue::from_static("1"));
-            }
-            if document && require_type(&parts.headers, "text/html").is_ok() {
-                let mut page = original.to_vec();
-                add_workspace_controls(&mut page, &self.name);
-                return Ok(Response::from_parts(parts, Body::from(page)));
-            }
-            return Ok(Response::from_parts(parts, Body::from(original)));
+                .map_err(|_| Error::Backend)?
+                .to_vec();
+            add_workspace_controls(&mut page, &self.name);
+            return Ok(Response::from_parts(parts, Body::from(page)));
         }
         Ok(reply)
-    }
-
-    fn trial_response(&self, user: &Authorized, path: &str) -> WebResult<Option<Response>> {
-        let Some(files) = &self.trial_files else {
-            return Ok(None);
-        };
-        self.validate(user)?;
-        let state = web::state(&self.host, &self.name).map_err(|_| Error::Backend)?;
-        if !matches!(
-            state["phase"].as_str(),
-            Some("saved" | "resuming" | "running")
-        ) {
-            return Ok(None);
-        }
-        let process = &state["process"];
-        if path == "/" {
-            // Only join an in-place wake of this user's saved process. Assets
-            // already issued to a page remain available after wake completes.
-            let mut startup = self.startup.lock().unwrap();
-            let Some(Startup::Starting(Mode::Resume, _, Some(pages))) = startup.as_mut() else {
-                return Ok(None);
-            };
-            if !pages.binding.matches(user, process) {
-                return Ok(None);
-            }
-            let page = files.lock().unwrap().page(user, process);
-            if page.is_some() {
-                pages.issued = pages.issued.saturating_add(1);
-            }
-            return Ok(page);
-        }
-        Ok(files.lock().unwrap().asset(user, process, path))
-    }
-
-    async fn trial_wait(&self, auth: &Authorized, bootstrap: bool) -> WebResult<()> {
-        let signal = {
-            let startup = self.startup.lock().unwrap();
-            matches!(*startup, Some(Startup::Starting(Mode::Resume, ..)))
-                .then(|| self.startup_done.notified())
-        };
-        if let Some(done) = signal {
-            // Only initial reads may wait for the full guest readiness budget.
-            // 120s readiness window + last 25s check + launch margin. The
-            // embedded client allows another 10s for the initial list response.
-            let seconds = if bootstrap { 155 } else { 10 };
-            tokio::time::timeout(Duration::from_secs(seconds), done)
-                .await
-                .map_err(|_| Error::Busy)?;
-        }
-        self.validate(auth)?;
-        if matches!(*self.startup.lock().unwrap(), Some(Startup::Failed(_))) {
-            return Err(Error::Backend);
-        }
-        Ok(())
     }
 
     // This read must also work during a long snapshot under exclusive admission.
@@ -804,12 +675,7 @@ impl Gateway {
         Ok(text(StatusCode::OK, state))
     }
 
-    async fn page(
-        self: &Arc<Self>,
-        request: Arc<Authorized>,
-        retry: bool,
-        accepts_trial: bool,
-    ) -> WebResult<Response> {
+    async fn page(self: &Arc<Self>, request: Arc<Authorized>, retry: bool) -> WebResult<Response> {
         // The first GET shows progress immediately. Hold the browser's next GET
         // through a short resume instead of rounding readiness up to a refresh.
         // Subscribe under the same lock used to publish the wake outcome.
@@ -820,18 +686,13 @@ impl Gateway {
         };
         let waited = resumed.is_some();
         if let Some(done) = resumed {
-            // An overlapping tab can load the same UI while live reads still
-            // wait for guest readiness. Cache misses keep the usual wait.
-            if accepts_trial && let Some(page) = self.trial_response(&request, "/")? {
-                return Ok(page);
-            }
             let _ = tokio::time::timeout(Duration::from_secs(4), done).await;
             self.validate(&request)?;
         }
         {
             let mut startup = self.startup.lock().unwrap();
             match *startup {
-                Some(Startup::Starting(mode, started, _)) => {
+                Some(Startup::Starting(mode, started)) => {
                     return Ok(starting_page(mode, started.elapsed()));
                 }
                 Some(Startup::Failed(limit)) if !retry || waited => {
@@ -862,7 +723,7 @@ impl Gateway {
             Err(error) => return Err(error),
         }
         let mut startup = self.startup.lock().unwrap();
-        if let Some(Startup::Starting(mode, started, _)) = *startup {
+        if let Some(Startup::Starting(mode, started)) = *startup {
             return Ok(starting_page(mode, started.elapsed()));
         }
         let phase = web::state(&self.host, &self.name).map_err(|_| Error::Backend)?;
@@ -871,15 +732,9 @@ impl Gateway {
             Some("suspended" | "restoring" | "saving" | "saved" | "resuming") => Mode::Resume,
             _ => Mode::Cold,
         };
-        let pages = (accepts_trial && phase["phase"] == "saved" && !phase["process"].is_null())
-            .then(|| ResumePages {
-                binding: trial::Binding::new(&request, &phase["process"]),
-                issued: 0,
-            });
-        *startup = Some(Startup::Starting(mode, Instant::now(), pages));
+        *startup = Some(Startup::Starting(mode, Instant::now()));
         let gateway = self.clone();
         tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
             let result = web::wake(
                 &gateway.host,
                 &gateway.name,
@@ -891,34 +746,12 @@ impl Gateway {
                         .map(|_| ())
                         .map_err(|_| Failure::refused("Gateway access changed"))
                 },
-                || gateway.upstream.blocking_lock().entry = None,
             );
-            if gateway.trial_files.is_some() {
-                eprintln!(
-                    "bench14 wake_ms={} ok={}",
-                    started.elapsed().as_millis(),
-                    result.is_ok()
-                );
-            }
-            // The wake still holds admission. Only a second issued page can
-            // request one extra pair, and only on the already verified mux.
-            if let Ok((_, process, _, Some(prepared))) = &result {
-                let second = matches!(gateway.startup.lock().unwrap().as_ref(),
-                    Some(Startup::Starting(Mode::Resume, _, Some(pages)))
-                        if pages.issued >= 2 && pages.binding.matches(&request, process));
-                if second
-                    && prepared
-                        .add_second_pair(&gateway.host, &gateway.name)
-                        .is_err()
-                {
-                    eprintln!("bench14 second pair unavailable");
-                }
-            }
             let outcome = match result {
-                Ok((_gate, process, cookie, ready)) => gateway
+                Ok((_gate, process, cookie)) => gateway
                     .upstream
                     .blocking_lock()
-                    .publish(&gateway.socket, process, &request.generation, cookie, ready)
+                    .refresh(&gateway.socket, process, &request.generation, cookie)
                     .err()
                     .map(|_| Startup::Failed(false)),
                 Err(error) => match gateway.authenticate(&request.client) {
@@ -956,22 +789,16 @@ async fn handle(
     let path = request.uri().path().to_owned();
     let upgrade = request.headers().contains_key(header::UPGRADE);
     let managed = matches!(gateway.auth, Auth::Accounts(_));
-    let validators = if path.starts_with(trial::PREFIX) {
-        request
-            .headers()
-            .get_all(header::IF_NONE_MATCH)
-            .iter()
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
     let credential = match &gateway.auth {
-        Auth::Accounts(accounts) => cookie(request.headers(), &accounts.cookie_name),
-        Auth::Legacy { .. } => field(request.headers(), header::AUTHORIZATION).unwrap_or_default(),
+        Auth::Accounts(accounts) => {
+            single_cookie(request.headers(), &accounts.cookie_name).unwrap_or_default()
+        }
+        Auth::Legacy { .. } => one_header(request.headers(), header::AUTHORIZATION.as_str())
+            .unwrap_or_default()
+            .to_owned(),
     };
     let client = Client {
-        credential: credential.to_owned(),
+        credential,
         remote: remote.ip(),
         method: request.method().clone(),
     };
@@ -984,10 +811,19 @@ async fn handle(
                 denial.outcome,
                 denial.principal.as_deref().or(principal.as_deref()),
             );
-            if matches!(
+            let unavailable = matches!(
                 denial.outcome,
                 "store_unavailable" | "key_unavailable" | "identity_required" | "login_busy"
-            ) {
+            );
+            if managed && client.method == Method::POST && path == "/login" {
+                AccountPage::Login(&gateway.name).render(if unavailable {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else if denial.outcome == "access_denied" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNAUTHORIZED
+                })
+            } else if unavailable {
                 text(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Gateway identity is temporarily unavailable.",
@@ -999,16 +835,6 @@ async fn handle(
                     HeaderValue::from_static("Basic realm=\"Harness\", charset=\"UTF-8\""),
                 );
                 reply
-            } else if client.method == Method::POST && path == "/login" {
-                form(
-                    if denial.outcome == "access_denied" {
-                        StatusCode::FORBIDDEN
-                    } else {
-                        StatusCode::UNAUTHORIZED
-                    },
-                    "Sign-in refused",
-                    LOGIN,
-                )
             } else if client.method == Method::GET && path == "/" && !upgrade {
                 redirect("/login")
             } else {
@@ -1041,9 +867,12 @@ async fn handle(
             "Harness is temporarily unavailable.",
         ),
     };
-    let policy = trial::browser_cache(&mut response, &validators);
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -1057,17 +886,12 @@ async fn route(
     request: Request,
     principal: &mut Option<String>,
 ) -> WebResult<Response> {
-    let host = field(request.headers(), header::HOST).or_else(|| {
-        request
-            .uri()
-            .authority()
-            .map(|authority| authority.as_str())
-    });
+    let host = authority(&request);
     if host != gateway.origin.strip_prefix("https://") {
         return Err(Error::Http(StatusCode::MISDIRECTED_REQUEST, ""));
     }
     let upgrade = request.headers().contains_key(header::UPGRADE);
-    let origin = field(request.headers(), header::ORIGIN);
+    let origin = one_header(request.headers(), header::ORIGIN.as_str());
     if (request.headers().contains_key(header::ORIGIN) || client.method == Method::POST || upgrade)
         && origin != Some(gateway.origin.as_str())
     {
@@ -1126,30 +950,6 @@ async fn route(
     if path == "/_vmnook/power" && client.method == Method::GET && !upgrade && query.is_empty() {
         return gateway.power();
     }
-    let trial = gateway.trial_files.is_some();
-    let accepts = trial
-        && request
-            .headers()
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.split(',').any(|v| v.trim() == "gzip"));
-    if trial && path.starts_with(trial::PREFIX) {
-        if accepts && client.method == Method::GET && !upgrade {
-            let key = request
-                .uri()
-                .path_and_query()
-                .ok_or(Error::Backend)?
-                .as_str();
-            if let Some(response) = gateway.trial_response(&authorized, key)? {
-                return Ok(response);
-            }
-        }
-        return Err(Error::Http(StatusCode::NOT_FOUND, ""));
-    }
-    if trial && (upgrade || client.method == Method::POST) {
-        let bootstrap = (upgrade && path == MUX) || path == "/api/session/list";
-        gateway.trial_wait(&authorized, bootstrap).await?;
-    }
     if upgrade {
         if path != MUX || client.method != Method::GET || !query.is_empty() {
             return Err(Error::Http(StatusCode::FORBIDDEN, ""));
@@ -1164,21 +964,9 @@ async fn route(
         if matches!(gateway.auth, Auth::Legacy { .. }) {
             gateway.audit(client, "legacy_access", principal.as_deref());
         }
-        let reply = gateway
-            .page(
-                authorized.clone(),
-                query.split('&').any(|p| p == "retry=1"),
-                accepts,
-            )
-            .await?;
-        if accepts
-            && reply.status() == StatusCode::ACCEPTED
-            && let Some(page) = gateway.trial_response(&authorized, "/")?
-        {
-            return Ok(page);
-        }
-        // Preserve the auto-refreshing progress document on every cache miss.
-        return Ok(reply);
+        return gateway
+            .page(authorized, query.split('&').any(|p| p == "retry=1"))
+            .await;
     }
     if matches!(client.method, Method::GET | Method::HEAD) && asset(&path) {
         let target = if path.starts_with("/plugins/") && !query.is_empty() {
@@ -1186,9 +974,6 @@ async fn route(
         } else {
             path
         };
-        if trial {
-            gateway.trial_wait(&authorized, false).await?;
-        }
         return gateway.proxy_running(&authorized, &target, None).await;
     }
     if client.method == Method::POST && path == UPLOAD {
@@ -1246,9 +1031,7 @@ async fn upload(
         .await
         .map_err(|_| Error::Backend)?;
     gateway.running_state(authorized)?;
-    let data = tokio::time::timeout(Duration::from_secs(60), body(request, MAX_UPLOAD))
-        .await
-        .map_err(|_| Error::Http(StatusCode::REQUEST_TIMEOUT, "Upload timed out"))??;
+    let data = body(request, MAX_UPLOAD, 60).await?;
     gateway
         .proxy_running(authorized, &target, Some((OCTET_STREAM, data)))
         .await
@@ -1263,9 +1046,9 @@ async fn account_route(
 ) -> WebResult<Response> {
     if client.method == Method::GET {
         return Ok(if path == "/login" {
-            form(StatusCode::OK, "Sign in to Harness", LOGIN)
+            AccountPage::Login(&gateway.name).render(StatusCode::OK)
         } else {
-            form(StatusCode::OK, "Sign out of Harness", LOGOUT)
+            AccountPage::Logout.render(StatusCode::OK)
         });
     }
     if client.method != Method::POST {
@@ -1281,7 +1064,7 @@ async fn account_route(
         (String::new(), 0, "/login")
     } else {
         require_type(request.headers(), "application/x-www-form-urlencoded")?;
-        let body = body(request, MAX_REQUEST).await?;
+        let body = body(request, MAX_REQUEST, super::LOGIN_BODY_SECONDS).await?;
         let mut pairs = reqwest::Url::parse("http://localhost").unwrap();
         pairs.set_query(std::str::from_utf8(&body).ok());
         let fields = pairs.query_pairs().collect::<Vec<_>>();
@@ -1360,7 +1143,7 @@ async fn rpc(
         return Err(restricted());
     }
     require_type(request.headers(), JSON)?;
-    let body = body(request, MAX_REQUEST).await?;
+    let body = body(request, MAX_REQUEST, 30).await?;
     let envelope: Value = serde_json::from_slice(&body)
         .map_err(|_| Error::Http(StatusCode::BAD_REQUEST, "Expected a Harness RPC envelope."))?;
     if envelope["type"] != "client-request"
@@ -1515,7 +1298,7 @@ async fn force_suspend_command(
     };
     let mut words = line.split_ascii_whitespace();
     if words.next().and_then(|word| word.strip_prefix('/')) != Some(SUSPEND_COMMAND)
-        || !args.as_object().is_some_and(|fields| fields.len() == 3)
+        || args.as_object().is_none_or(|fields| fields.len() != 3)
         || args["agentId"].as_str().is_none_or(str::is_empty)
         || !args["submittedAttachments"]
             .as_array()
@@ -1589,18 +1372,9 @@ async fn observe(
         HeaderValue::from_str(&upstream.cookie).map_err(|_| Error::Backend)?,
     );
     headers.insert(header::ORIGIN, HeaderValue::from_static(UPSTREAM));
-    let stream = if let Some(socket) = upstream
-        .ready
-        .as_ref()
-        .and_then(|p| p.take(&authorized.principal, true))
-    {
-        eprintln!("bench14 prepared websocket");
-        UnixStream::from_std(socket).map_err(|_| Error::Backend)?
-    } else {
-        UnixStream::connect(&gateway.socket)
-            .await
-            .map_err(|_| Error::Backend)?
-    };
+    let stream = UnixStream::connect(&gateway.socket)
+        .await
+        .map_err(|_| Error::Backend)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_RESPONSE))
         .max_frame_size(Some(MAX_RESPONSE));
@@ -1916,9 +1690,134 @@ fn admin_identity_operator(configured: Option<&str>, user: &str) -> bool {
     configured == Some(user)
 }
 
+fn asset(path: &str) -> bool {
+    if matches!(path, "/favicon.ico" | "/favicon.svg" | "/plugins/") {
+        return true;
+    }
+    path != "/plugins/events"
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "." | ".."))
+        && path
+            .strip_prefix("/assets/")
+            .or_else(|| path.strip_prefix("/plugins/"))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.@/-".contains(&byte))
+            })
+}
+
+fn store_exists(store: &Path) -> std::result::Result<bool, Denied> {
+    match symlink_metadata(store) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Denied::new("store_unavailable", None)),
+    }
+}
+
+async fn body(request: Request, limit: usize, seconds: u64) -> WebResult<Bytes> {
+    tokio::time::timeout(
+        Duration::from_secs(seconds),
+        to_bytes(request.into_body(), limit),
+    )
+    .await
+    .map_err(|_| Error::Http(StatusCode::REQUEST_TIMEOUT, "Request body timed out"))?
+    .map_err(|_| {
+        Error::Http(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Maximum request body size exceeded",
+        )
+    })
+}
+
+fn require_type(headers: &HeaderMap, expected: &str) -> WebResult<()> {
+    if one_header(headers, header::CONTENT_TYPE.as_str()).is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .eq_ignore_ascii_case(expected)
+    }) {
+        Ok(())
+    } else {
+        Err(Error::Http(StatusCode::UNSUPPORTED_MEDIA_TYPE, ""))
+    }
+}
+
+fn response(status: StatusCode, content: HeaderValue, body: impl Into<Body>) -> Response {
+    let mut reply = (status, body.into()).into_response();
+    reply.headers_mut().insert(header::CONTENT_TYPE, content);
+    reply
+}
+fn text(status: StatusCode, body: &'static str) -> Response {
+    response(
+        status,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+        body,
+    )
+}
+fn html(status: StatusCode, body: String) -> Response {
+    response(
+        status,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+        body,
+    )
+}
+fn redirect(path: &'static str) -> Response {
+    let mut reply = StatusCode::SEE_OTHER.into_response();
+    reply
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static(path));
+    reply
+}
+fn starting_page(mode: Mode, elapsed: Duration) -> Response {
+    let (message, budget, delay) = match mode {
+        Mode::Connect => ("VM работает, подключаюсь", 5, "всё ещё подключается"),
+        Mode::Resume => (
+            "VM просыпается, обычно 10–20 секунд",
+            15,
+            "всё ещё запускается, дольше обычного",
+        ),
+        Mode::Cold => (
+            "VM запускается, около минуты",
+            60,
+            "всё ещё запускается, дольше обычного",
+        ),
+    };
+    let remaining = (budget as f64 - elapsed.as_secs_f64()).max(0.0) as u64;
+    let delay = if elapsed >= Duration::from_secs(budget) {
+        format!("<p>{delay}</p>")
+    } else {
+        String::new()
+    };
+    html(
+        StatusCode::ACCEPTED,
+        format!(
+            concat!(
+                "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"1;url=/\">",
+                "<title>Starting VM</title><h1>{}</h1><p>Осталось примерно: {} с</p>{}"
+            ),
+            message, remaining, delay
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_request_bodies_time_out() {
+        let chunks = futures_util::stream::pending::<io::Result<Bytes>>();
+        let request = Request::new(Body::from_stream(chunks));
+        assert!(matches!(
+            body(request, MAX_REQUEST, 10).await,
+            Err(Error::Http(StatusCode::REQUEST_TIMEOUT, _))
+        ));
+    }
 
     #[test]
     fn workspace_identity_comes_from_the_gateway() {
@@ -1967,7 +1866,6 @@ mod tests {
                 event_clients: Mutex::new(HashMap::new()),
                 startup: Mutex::new(None),
                 startup_done: Notify::new(),
-                trial_files: None,
                 login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
                 upload_slots: tokio::sync::Semaphore::new(1),
                 invalid_audit: Mutex::new(HashMap::new()),
@@ -2063,194 +1961,4 @@ mod tests {
             Some(&mut streams)
         ));
     }
-}
-
-fn asset(path: &str) -> bool {
-    if matches!(path, "/favicon.ico" | "/favicon.svg" | "/plugins/") {
-        return true;
-    }
-    path != "/plugins/events"
-        && path
-            .split('/')
-            .all(|segment| !matches!(segment, "." | ".."))
-        && path
-            .strip_prefix("/assets/")
-            .or_else(|| path.strip_prefix("/plugins/"))
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.@/-".contains(&byte))
-            })
-}
-
-fn field(headers: &HeaderMap, key: header::HeaderName) -> Option<&str> {
-    headers.get(key)?.to_str().ok()
-}
-
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|field| field.trim().split_once('='))
-        .filter_map(|(key, value)| (key == name).then_some(value))
-        .last()
-        .unwrap_or_default()
-}
-
-fn store_exists(store: &Path) -> std::result::Result<bool, Denied> {
-    match symlink_metadata(store) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(Denied::new("store_unavailable", None)),
-    }
-}
-
-async fn body(request: Request, limit: usize) -> WebResult<Bytes> {
-    to_bytes(request.into_body(), limit).await.map_err(|_| {
-        Error::Http(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Maximum request body size exceeded",
-        )
-    })
-}
-
-fn require_type(headers: &HeaderMap, expected: &str) -> WebResult<()> {
-    if field(headers, header::CONTENT_TYPE).is_some_and(|value| {
-        value
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .eq_ignore_ascii_case(expected)
-    }) {
-        Ok(())
-    } else {
-        Err(Error::Http(StatusCode::UNSUPPORTED_MEDIA_TYPE, ""))
-    }
-}
-
-fn response(status: StatusCode, content: HeaderValue, body: impl Into<Body>) -> Response {
-    let mut reply = (status, body.into()).into_response();
-    reply.headers_mut().insert(header::CONTENT_TYPE, content);
-    reply
-}
-fn text(status: StatusCode, body: &'static str) -> Response {
-    response(
-        status,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-        body,
-    )
-}
-fn html(status: StatusCode, body: String) -> Response {
-    response(
-        status,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-        body,
-    )
-}
-fn redirect(path: &'static str) -> Response {
-    let mut reply = StatusCode::SEE_OTHER.into_response();
-    reply
-        .headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static(path));
-    reply
-}
-pub(super) fn form(status: StatusCode, title: &str, form: &str) -> Response {
-    let mut reply = html(
-        status,
-        format!(
-            "<!doctype html><meta charset=\"utf-8\"><title>{title}</title><h1>{title}</h1>{form}"
-        ),
-    );
-    reply.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; form-action 'self'; frame-ancestors 'none'"),
-    );
-    reply.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("same-origin"),
-    );
-    reply
-}
-fn starting_page(mode: Mode, elapsed: Duration) -> Response {
-    let (message, budget, delay) = match mode {
-        Mode::Connect => ("VM работает, подключаюсь", 5, "всё ещё подключается"),
-        Mode::Resume => (
-            "VM просыпается, обычно 10–20 секунд",
-            15,
-            "всё ещё запускается, дольше обычного",
-        ),
-        Mode::Cold => (
-            "VM запускается, около минуты",
-            60,
-            "всё ещё запускается, дольше обычного",
-        ),
-    };
-    let remaining = (budget as f64 - elapsed.as_secs_f64()).max(0.0) as u64;
-    let delay = if elapsed >= Duration::from_secs(budget) {
-        format!("<p>{delay}</p>")
-    } else {
-        String::new()
-    };
-    html(
-        StatusCode::ACCEPTED,
-        format!(
-            concat!(
-                "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"1;url=/\">",
-                "<title>Starting VM</title><h1>{}</h1><p>Осталось примерно: {} с</p>{}"
-            ),
-            message, remaining, delay
-        ),
-    )
-}
-
-// Only the initial read-only list uses this stream. On a partial reply return
-// an error; never retry a request on a different transport.
-async fn prepared_list(
-    socket: std::os::unix::net::UnixStream,
-    cookie: &str,
-    body: Bytes,
-) -> WebResult<Response> {
-    use http_body_util::{BodyExt, Full, Limited};
-    use hyper::client::conn::http1;
-    use hyper_util::rt::TokioIo;
-    let read = async {
-        let stream = UnixStream::from_std(socket).map_err(|_| Error::Backend)?;
-        let (mut client, conn) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| Error::Backend)?;
-        let mut pump = tokio::task::JoinSet::new();
-        pump.spawn(conn);
-        let req = hyper::Request::post("/api/session/list")
-            .header(header::HOST, "127.0.0.1:8765")
-            .header(header::ORIGIN, UPSTREAM)
-            .header(header::COOKIE, cookie)
-            .header(header::CONTENT_TYPE, JSON)
-            .header(header::CONNECTION, "close")
-            .body(Full::new(body))
-            .map_err(|_| Error::Backend)?;
-        let reply = client.send_request(req).await.map_err(|_| Error::Backend)?;
-        let status = reply.status();
-        if status.is_redirection() || status == StatusCode::UNAUTHORIZED {
-            return Err(Error::Backend);
-        }
-        let mime = reply
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
-        let data = Limited::new(reply.into_body(), MAX_RESPONSE)
-            .collect()
-            .await
-            .map_err(|_| Error::Backend)?
-            .to_bytes();
-        // Dropping the set also stops the driver on errors and timeout.
-        Ok(response(status, mime, data))
-    };
-    tokio::time::timeout(Duration::from_secs(10), read)
-        .await
-        .map_err(|_| Error::Backend)?
 }

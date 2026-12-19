@@ -240,10 +240,7 @@ fn validate_entries(host: &Host, record: &Record, entries: &[Egress], direct: bo
             "nfs"
                 if record.class == "member"
                     && entry.destination == record.gateway
-                    && entry.port == 2049 =>
-            {
-                ()
-            }
+                    && entry.port == 2049 => {}
             "nfs" => {
                 return Err(Failure::refused(
                     "NFS is only allowed for members to their gateway on TCP/2049",
@@ -252,10 +249,7 @@ fn validate_entries(host: &Host, record: &Record, entries: &[Egress], direct: bo
             "model-proxy"
                 if record.class != "service"
                     && entry.destination == record.gateway
-                    && entry.port == 18443 =>
-            {
-                ()
-            }
+                    && entry.port == 18443 => {}
             "model-proxy" => {
                 return Err(Failure::refused(
                     "The model proxy is only allowed to the VM gateway on TCP/18443 for member or test VMs",

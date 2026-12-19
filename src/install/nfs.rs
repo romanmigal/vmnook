@@ -54,20 +54,16 @@ pub fn dispatch(mut host: Host, args: &ArgMatches) -> Result<u8> {
         "/etc/systemd/system/nfs-kernel-server.service.d",
     );
     let refresh = args.get_flag("refresh");
-    let env_names = std::env::var("MEMBERS")
-        .ok()
-        .filter(|names| !names.is_empty())
-        .unwrap_or("alice bob carol".into());
-    let names: Vec<_> = if refresh {
-        args.get_many::<String>("members")
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect()
-    } else {
-        env_names.split_whitespace().collect()
+    let env_names = std::env::var("MEMBERS");
+    let names: Vec<_> = match args.get_many::<String>("members") {
+        Some(names) => names.map(String::as_str).collect(),
+        None => match &env_names {
+            Ok(names) => names.split_whitespace().collect(),
+            Err(std::env::VarError::NotPresent) if !refresh => vec!["alice", "bob", "carol"],
+            _ => Vec::new(),
+        },
     };
-    if !refresh && names.is_empty() {
+    if names.is_empty() {
         return Err(Failure::failed(
             "ERROR: MEMBERS must contain at least one VM name",
         ));
@@ -89,7 +85,7 @@ pub fn dispatch(mut host: Host, args: &ArgMatches) -> Result<u8> {
                 "ERROR: '{name}' is not a member VM"
             )));
         }
-        if !refresh && truthy(&row["slot_transaction"]) {
+        if truthy(&row["slot_transaction"]) {
             return Err(Failure::failed(format!(
                 "ERROR: '{name}' has a pending slot change; use vmnook slot reconcile"
             )));

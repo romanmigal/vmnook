@@ -1,8 +1,46 @@
 use crate::cli::Result;
-use serde::Serialize;
-use serde_json::Value;
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::ser::{Formatter, Serializer};
+use serde_json::{Map, Value};
+use std::fmt;
 use std::io::{self, Write};
+
+struct Object(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for Object {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Object;
+
+            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+                output.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> std::result::Result<Object, A::Error> {
+                let mut fields = Map::new();
+                while let Some((key, value)) = entries.next_entry::<String, Value>()? {
+                    if fields.insert(key.clone(), value).is_some() {
+                        return Err(Error::custom(format!("duplicate key {key:?}")));
+                    }
+                }
+                Ok(Object(fields))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+// Security decisions must not depend on which occurrence of a field wins.
+pub(crate) fn read_object(file: std::fs::File, limit: u64) -> io::Result<Map<String, Value>> {
+    let contents = crate::platform::read_bounded(file, limit)?;
+    let Object(config) = serde_json::from_slice(&contents)?;
+    Ok(config)
+}
 
 pub struct PythonJson {
     spaced: bool,

@@ -161,7 +161,9 @@ Use the [shared sign-in page](lan-gateway.md#shared-sign-in-on-one-host) on port
 
 ### 4.1. Trust the Gateway certificate
 
-If Gateway setup generated a self-signed certificate, copy its public `.crt` file from the host to the computer that runs your browser. Use the path printed by setup if it differs from the one below. Keep the private key on the host.
+If Gateway setup generated a self-signed certificate, install its public `.crt` file on each device you use to sign in. By default, one certificate covers the shared page on port `8440` and all direct Gateways on the same host. Repeat for each host. Use the certificate path printed by setup and keep the private key on the host.
+
+For a phone, skip to [Android and iPhone](#android-and-iphone). For a desktop browser, follow the steps below.
 
 On the VMNook host, make a readable copy of the public certificate in your SSH user's home directory.
 
@@ -203,6 +205,43 @@ sudo update-ca-certificates
 ```
 
 If your browser uses its own certificate store, import the same file there as a trusted authority for websites. [Ubuntu trust store guide](https://ubuntu.com/server/docs/how-to/security/install-a-root-ca-certificate-in-the-trust-store/)
+
+#### Android and iPhone
+
+On the VMNook host, export the public certificate in DER format and check its CA flag and SHA-256 fingerprint.
+
+```sh
+sudo openssl x509 -in /etc/harness-gateway/host.crt -outform DER > "$HOME/vmnook-mobile.crt"
+openssl x509 -inform DER -in "$HOME/vmnook-mobile.crt" -noout -ext basicConstraints
+openssl x509 -inform DER -in "$HOME/vmnook-mobile.crt" -noout -sha256 -fingerprint
+```
+
+Only proceed if the output includes `CA:TRUE`. If it is missing, [configure the Gateway](vmnook-cli.md#gateway-setup) with a certificate issued by a CA your phone trusts.
+
+On your computer, replace `USER@HOST` with your SSH login and download the file.
+
+```sh
+scp USER@HOST:vmnook-mobile.crt .
+```
+
+Transfer only `vmnook-mobile.crt` directly to your phone, for example over USB or AirDrop. Install one host at a time because all generated certificates have the name **VMNook Gateway**.
+
+Trusting a root certificate can affect other websites. If the phone shows a SHA-256 fingerprint, compare it with the host's output. Stop if they differ.
+
+##### Android
+
+1. Save the file in **Downloads**. In **Settings**, search for **Install a certificate**. On a [Pixel](https://support.google.com/pixelphone/answer/2844832?hl=en), look under **Security & privacy → More security settings → Encryption & credentials**.
+2. Tap **Install a certificate → CA certificate**. The **Wi-Fi certificate** option is for network access. Review the warning, tap **Install anyway** and unlock the phone if prompted.
+3. Select `vmnook-mobile.crt` in **Downloads**. Reopen Chrome and verify that the Gateway URL opens without a certificate warning.
+
+##### iPhone
+
+1. Open `vmnook-mobile.crt` on the iPhone. Allow the profile download if prompted.
+2. Within eight minutes, open **Settings → Profile Downloaded**. Check that the profile contains only the **VMNook Gateway** certificate. Tap **Install**, enter your passcode if prompted and confirm.
+3. Open **Settings → General → About → Certificate Trust Settings**. Under **Enable Full Trust for Root Certificates**, turn on **VMNook Gateway** and confirm.
+4. Reopen Safari and verify that the Gateway URL opens without a certificate warning.
+
+[Apple profile installation guide](https://support.apple.com/en-us/102400) · [Apple certificate trust guide](https://support.apple.com/en-us/102390)
 
 ### 4.2. Sign in and test
 
@@ -287,6 +326,6 @@ On a controller with paired nodes, name a host in the request or use `vmadm --ho
 vmnook uninstall
 ```
 
-Uninstall runs locally and asks for confirmation. If host administration is configured, uninstall disables it first and retains the `adm` VM and its data. It uses VMNook's safe suspend procedure for running guests. If a guest is busy, finish its work and retry. Uninstall waits for the disk backups started by suspend. The command removes the release binaries and stops and removes VMNook-owned unit files. It retains VM disks, snapshots, templates and kernels, backups, shared files, host settings and keys. It keeps the `storage` account so shared files retain their owner, along with apt packages and pre-existing fstab entries. It prints the saved storage location. Run the same release installer to restore the command, the systemd units and the saved storage mount.
+Uninstall runs locally and asks for confirmation. It uses VMNook's safe suspend procedure for running guests. If a guest is busy, finish its work and retry. Uninstall waits for the disk backups started by suspend. It then disables configured host administration without waking `adm` and removes the release binaries and VMNook-owned unit files. It retains VM disks (including `adm`), snapshots, templates and kernels, backups, shared files, host settings and keys. It keeps the `storage` account so shared files retain their owner, along with apt packages and pre-existing fstab entries. It prints the saved storage location. Run the same release installer to restore the command, the systemd units and the saved storage mount.
 
 If the managed model proxy was configured, uninstall also lists its saved settings and keys at `/etc/vmnook-model-proxy-managed`.

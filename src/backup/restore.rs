@@ -198,6 +198,7 @@ fn restore(
     let path = staging.path();
     let archive_root = host.vms.join(vm);
     for (relative, entry) in data["metadata"].as_object().unwrap() {
+        let bytes = verified_metadata(&entries, vm, relative, entry)?;
         let relative = Path::new(relative);
         if live_units.is_some()
             && relative.starts_with("vm")
@@ -216,18 +217,7 @@ fn restore(
                 format!("Unrecognized VM metadata: {}", relative.display()),
             ));
         }
-        let mode = entry["mode"]
-            .as_u64()
-            .filter(|mode| *mode <= 0o7777)
-            .ok_or_else(|| {
-                refuse(
-                    vm,
-                    format!(
-                        "Invalid metadata entry in backup manifest: {}",
-                        relative.display()
-                    ),
-                )
-            })? as u32;
+        let mode = entry["mode"].as_u64().unwrap() as u32;
         let (target, unit) = if let Ok(unit) = relative.strip_prefix("systemd") {
             (path.join("units").join(unit), true)
         } else if let Ok(relative) = relative.strip_prefix("vm") {
@@ -241,39 +231,24 @@ fn restore(
                 ),
             ));
         };
-        let checksum_error = || {
-            Failure::failed(format!(
-                "Backup metadata checksum mismatch: {}",
-                relative.display()
-            ))
-        };
-        let mut bundled = open_relative(&entries, relative, false).map_err(|_| checksum_error())?;
-        let expected = entry["sha256"].as_str().unwrap();
         fs::create_dir_all(target.parent().unwrap())?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(target)?;
-        if unit {
-            let bytes = platform::read_bounded(bundled, 4 * 1024 * 1024)?;
-            if crate::identity::sha256(&bytes) != expected {
-                return Err(checksum_error());
-            }
-            if live_units.is_some() {
-                output.write_all(&bytes)?;
-            } else {
-                let text = std::str::from_utf8(&bytes).map_err(|_| checksum_error())?;
-                output.write_all(
-                    text.replace(
-                        &*archive_root.to_string_lossy(),
-                        &destination.to_string_lossy(),
-                    )
-                    .as_bytes(),
-                )?;
-            }
-        } else if !copy_hash(&mut bundled, Some(&mut output), false, expected)? {
-            return Err(checksum_error());
+        if unit && live_units.is_none() {
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| refuse(vm, "Invalid systemd unit text"))?;
+            output.write_all(
+                text.replace(
+                    &*archive_root.to_string_lossy(),
+                    &destination.to_string_lossy(),
+                )
+                .as_bytes(),
+            )?;
+        } else {
+            output.write_all(&bytes)?;
         }
         // Keep archived unit and metadata data, but do not grant privilege bits.
         output.set_permissions(Permissions::from_mode(mode & 0o777))?;
@@ -281,12 +256,6 @@ fn restore(
     }
 
     let mut metadata = platform::read_json(&path.join("vm.json"))?;
-    if metadata["name"] != vm {
-        return Err(refuse(
-            vm,
-            "Backup VM metadata does not match the requested VM",
-        ));
-    }
     let config_file = path.join("firecracker.json");
     let mut config = platform::read_json(&config_file)?;
     let managed = metadata.get("assignment_generation").is_some();
@@ -655,43 +624,43 @@ pub(crate) fn verify_generation(store: &Path, vm: &str, id: &str, checksum: bool
     verify_archive(&opened, &source, vm, checksum)
 }
 
+// Verification and restoration must agree before a disk can be published.
+fn verified_metadata(entries: &File, vm: &str, relative: &str, entry: &Value) -> Result<Vec<u8>> {
+    let invalid = || Failure::failed(format!("Missing or corrupt backup metadata: {relative}"));
+    let file = open_relative(entries, Path::new(relative), false).map_err(|_| invalid())?;
+    let bytes =
+        platform::read_bounded(file, super::metadata_limit(relative)).map_err(|_| invalid())?;
+    if crate::identity::sha256(&bytes) != entry["sha256"].as_str().unwrap() {
+        return Err(invalid());
+    }
+    match relative {
+        "vm/vm.json" if serde_json::from_slice::<Value>(&bytes)?["name"] != vm => {
+            return Err(invalid());
+        }
+        "vm/firecracker.json"
+            if !serde_json::from_slice::<Value>(&bytes)?["drives"]
+                .as_array()
+                .is_some_and(|drives| drives.iter().any(|drive| drive["drive_id"] == "rootfs")) =>
+        {
+            return Err(invalid());
+        }
+        "vm/.lifecycle/registry.json" => {
+            let state: Value = serde_json::from_slice(&bytes)?;
+            if state["phase"] != "stopped" || crate::inspect::truthy(&state["snapshot"]) {
+                return Err(invalid());
+            }
+        }
+        _ => (),
+    }
+    Ok(bytes)
+}
+
 pub(super) fn verify_archive(opened: &File, source: &Path, vm: &str, checksum: bool) -> Result<()> {
     let manifest = open_relative(opened, Path::new("manifest.json"), false)?;
     let data = super::read_manifest_for_vm(source, manifest, vm)?;
     let entries = open_relative(opened, Path::new("metadata"), true)?;
     for (relative, entry) in data["metadata"].as_object().unwrap() {
-        let invalid = || Failure::failed(format!("Missing or corrupt backup metadata: {relative}"));
-        let file = open_relative(&entries, Path::new(relative), false).map_err(|_| invalid())?;
-        let limit = if relative.starts_with("systemd/") {
-            4
-        } else {
-            8
-        } << 20;
-        let bytes = platform::read_bounded(file, limit).map_err(|_| invalid())?;
-        if crate::identity::sha256(&bytes) != entry["sha256"].as_str().unwrap() {
-            return Err(invalid());
-        }
-        match relative.as_str() {
-            "vm/vm.json" if serde_json::from_slice::<Value>(&bytes)?["name"] != vm => {
-                return Err(invalid());
-            }
-            "vm/firecracker.json"
-                if !serde_json::from_slice::<Value>(&bytes)?["drives"]
-                    .as_array()
-                    .is_some_and(|drives| {
-                        drives.iter().any(|drive| drive["drive_id"] == "rootfs")
-                    }) =>
-            {
-                return Err(invalid());
-            }
-            "vm/.lifecycle/registry.json" => {
-                let state: Value = serde_json::from_slice(&bytes)?;
-                if state["phase"] != "stopped" || crate::inspect::truthy(&state["snapshot"]) {
-                    return Err(invalid());
-                }
-            }
-            _ => (),
-        }
+        verified_metadata(&entries, vm, relative, entry)?;
     }
     let mut verified = std::collections::BTreeSet::new();
     for (_, size, digest) in disk_chunks(&data) {
@@ -743,7 +712,7 @@ fn verify_chunk(
     digest: &str,
     output: Option<&mut File>,
 ) -> Result<()> {
-    if !copy_hash(&mut file.take(size), output, true, digest)? {
+    if !copy_hash(&mut file.take(size), output, digest)? {
         return Err(Failure::failed(format!(
             "Backup chunk checksum mismatch: {}",
             location.join("chunks").join(digest).display()
@@ -778,7 +747,6 @@ fn restore_disk(source: &File, location: &Path, data: &Value, staging: &Path) ->
 fn copy_hash(
     input: &mut impl Read,
     mut output: Option<&mut File>,
-    sparse: bool,
     expected: &str,
 ) -> io::Result<bool> {
     let mut hash = Context::new(&SHA256);
@@ -790,16 +758,12 @@ fn copy_hash(
         }
         hash.update(&buffer[..count]);
         if let Some(output) = output.as_mut() {
-            if sparse {
-                for block in buffer[..count].chunks(4096) {
-                    if block.len() == 4096 && block.iter().all(|byte| *byte == 0) {
-                        output.seek(SeekFrom::Current(4096))?;
-                    } else {
-                        output.write_all(block)?;
-                    }
+            for block in buffer[..count].chunks(4096) {
+                if block.len() == 4096 && block.iter().all(|byte| *byte == 0) {
+                    output.seek(SeekFrom::Current(4096))?;
+                } else {
+                    output.write_all(block)?;
                 }
-            } else {
-                output.write_all(&buffer[..count])?;
             }
         }
     }

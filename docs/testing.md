@@ -2,13 +2,18 @@
 
 Use a dedicated VM or an approved scratch copy. Choose free slots and ports. Keep test disks, kernels and backup stores separate from live artifacts. Record the date, versions, commands and observed results. Keep credentials and member data out of test evidence.
 
-## Short resume trial
+## Security checks
 
-Run `node tests/resume_client.cjs` to exercise the embedded client with simulated delays of 850 ms, 12.05 s and 145 s. Check that the session list is requested once and the first snapshot releases the client.
+CI audits the committed `Cargo.lock` against the [RustSec advisory database](https://rustsec.org/). Run the same check locally with Docker. It fetches the locked packages and the registry index so the audit can also reject versions withdrawn from crates.io.
 
-Use only the dedicated `latency` VM. Set `VMNOOK_TRIAL=resume14` on its Gateway, sign in and open the interface once to populate the in-memory cache. The trial requires a complete set of matching file hashes. A Gateway restart clears this cache and the login.
+```bash
+docker run --rm -v "$PWD:/repo:ro" -w /repo rust:1.88.0-alpine3.22 \
+  sh -ec 'apk add --no-cache ca-certificates git cargo-audit; cargo fetch --locked; cargo-audit audit --deny yanked'
+```
 
-For one manual test, run `sudo env VMNOOK_TRIAL=resume14 VMNOOK_TEST_HOLD=resume14 vmnook suspend latency` and reopen the page while the VM is paused. The controller saves a disk snapshot first and holds the paused process, memory and slot for up to 200 seconds. If no wake arrives, normal suspension completes. Keep the hold flag out of service units. Finish the series with an ordinary suspend to prune retained snapshots. Check the VM state and free space. Measure time to usable input in the browser separately from server readiness.
+Review advisories against the enabled features and rerun the Linux tests after updating dependencies. CI actions use full commit IDs. Check each release and its source commit before updating those pins.
+
+The Gateway and model proxy tests cover ambiguous headers, key permissions, linked files and provider transport. The admin tests use temporary disks and JSON stores to exercise grant checks. Template capture checks for nested credentials and verifies the source stays intact. Use synthetic credentials throughout.
 
 ## Release installation acceptance
 
@@ -253,6 +258,27 @@ On an isolated KVM host, repeat with two managed Firecracker VMs and a controlle
 | Suspend a prepared VM, change its grant, and attempt resume. Reboot the host and repeat after revocation. Release the slot and assign it to the other VM. | The old snapshot is rejected. Cold boot applies the persisted policy. The replacement VM keeps its own policy. |
 | Repeat the same grant, then send a grant with a URL, IP literal or mixed modes. | The repeated grant keeps the epoch. Invalid input leaves metadata and firewall policy intact. |
 
+## Administration and browser tests
+
+Run the following checks on Linux with Python 3.12, OpenSSL and Node.js. The Python tests use temporary directories, fake inventories, isolated terminals and a loopback TLS connection. No running VM, provider key or host credentials are needed.
+
+```sh
+python3 -B tests/admin_guest.py
+python3 -B tests/admin_host.py
+node --check src/admin/admin.js
+node tests/wake_client.cjs
+```
+
+For the portal test, install the Python Playwright package in a development environment. Use a local Chromium executable or install the browser supplied with Playwright. The test serves synthetic pages and intercepts the WebSocket connections.
+
+```sh
+python3 -m pip install playwright==1.66.0
+python3 -m playwright install chromium --only-shell
+python3 -B tests/admin_panel.py
+```
+
+For an existing browser, skip the browser installation and run `CHROMIUM=/path/to/chrome python3 -B tests/admin_panel.py`. Check that waking the guest leaves the host terminal connected and preserves unsubmitted input. The Linux tests below also exercise the compiled Gateway and verify that a slow session check leaves the terminal responsive.
+
 ## Rust ARM64 development checks
 
 This repository contains the Rust implementation. Run the operational procedures above to verify a live deployment.
@@ -261,7 +287,9 @@ Run from the repository root in an ARM64 Linux build container. The CI job uses 
 
 ```sh
 export CARGO_TARGET_DIR=/tmp/vmnook-target
+rustup component add clippy
 cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release --target aarch64-unknown-linux-musl --bin vmnook
 cargo test --locked --release --target aarch64-unknown-linux-musl --test tls
@@ -271,6 +299,7 @@ python3 tests/check_arm64_release.py /work/dist
 python3 tests/clean_root.py /work/dist/vmnook tests/fixtures/legacy/vm-disk-backup.py
 python3 tests/guest_protocol.py /work/dist/vmnook
 python3 tests/factory_protocol.py /work/dist/vmnook
+python3 tests/admin_gateway.py /work/dist/vmnook
 python3 tests/console_protocol.py /work/dist/vmnook
 python3 tests/alert_sink.py /work/dist/vmnook
 python3 tests/template_capture.py /work/dist/vmnook
@@ -283,5 +312,3 @@ sha256sum /work/dist/vmnook
 The host fixtures use synthetic systemd and mount responses. They use real PTYs, locks, Unix sockets, file operations, HTTPS and WebSocket connections. Use the KVM acceptance sections above to test on an isolated host with the matching Firecracker and systemd versions.
 
 To inspect generated unit files, set `VMNOOK_TEST_UNITS` to an empty output directory when running `tests/factory_protocol.py`. In a disposable Debian installation, copy the output and its drop-ins under `/etc/systemd/system`, install the tested ELF under `/usr/local/bin`, and run `systemd-analyze verify /etc/systemd/system/vm-lifecycle.service /etc/systemd/system/harness-gateway@.service /etc/systemd/system/firecracker-*.service`. Checking effective service properties after a reload requires running systemd.
-
-The SSH workstation bootstrap runs natively in an interactive macOS terminal. With the pinned Rust toolchain installed, invoke `cargo run --locked --bin vmnook -- host setup-pi-ssh`. The command accepts the original `HOSTS` and `SSH_KEY` overrides.

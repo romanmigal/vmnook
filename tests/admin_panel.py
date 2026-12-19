@@ -114,7 +114,8 @@ with sync_playwright() as pw:
     assert not any("input" in frame for frame in frames)
     page.locator(".xterm-helper-textarea").focus()
 
-    paste = "Meta+v" if sys.platform == "darwin" else "Control+v"
+    # On Linux, xterm sends Ctrl+V to the shell as a literal-next character.
+    paste = {"darwin": "Meta+v", "linux": "Control+Shift+v"}.get(sys.platform, "Control+v")
     page.evaluate("navigator.clipboard.writeText('pwd\\nid\\n')")
     page.keyboard.press(paste)
     page.wait_for_timeout(150)

@@ -186,8 +186,7 @@ pub(super) fn scan_tree(
         match read(WEB_PROFILE)? {
             None => findings.push(format!("Missing web profile: {WEB_PROFILE}")),
             Some(data) if profile::model(&data).is_none() => {
-                let has_model = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&data)
-                    .ok()
+                let has_model = profile::parse(&data)
                     .and_then(|value| {
                         value.as_sequence().map(|entries| {
                             entries.iter().any(|entry| {
@@ -312,7 +311,7 @@ pub(super) fn scan_tree(
     if !read("etc/machine-id")?.is_some_and(|data| data.trim().is_empty()) {
         findings.push("machine-id is missing or non-empty".into());
     }
-    if !read("etc/hostname")?.is_some_and(|data| data.trim() == "localhost") {
+    if read("etc/hostname")?.is_none_or(|data| data.trim() != "localhost") {
         findings.push("hostname is not localhost".into());
     }
     if read("etc/security/opasswd")?.is_some_and(|data| !data.trim().is_empty()) {

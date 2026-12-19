@@ -26,6 +26,49 @@ import setup
 import terminal
 
 
+class HostInputTests(unittest.TestCase):
+    def test_inventory_ignores_queue_activity_but_identifies_replaced_disks(self):
+        vm = dict(name="demo", network_slot=5, phase="stopped", queued=0)
+        slots = [dict(slot=5, state="assigned", vm="demo")]
+
+        def read(args, timeout):
+            if args == ["list", "--json"]:
+                return json.dumps([vm]).encode()
+            self.assertEqual(args, ["slot", "status", "--all", "--json"])
+            return json.dumps(slots).encode()
+
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(c, "call", side_effect=read):
+            disk = Path(root) / "demo/rootfs.ext4"
+            disk.parent.mkdir()
+            disk.touch(mode=0o600)
+            with mock.patch.object(c, "Path", return_value=Path(root)) as storage:
+                rows, actual = c.inventory()
+                storage.assert_called_once_with("/srv/ssd/vms")
+                self.assertEqual(rows, [("demo", 5, "stopped", disk.stat().st_ino)])
+                self.assertEqual(actual, slots)
+                before = c.fingerprint(rows, actual)
+                vm["queued"] = 2
+                self.assertEqual(before, c.fingerprint(*c.inventory()))
+                disk.rename(disk.with_suffix(".old"))
+                disk.touch(mode=0o600)
+                self.assertNotEqual(before, c.fingerprint(*c.inventory()))
+
+    def test_peer_rejects_duplicate_fields(self):
+        left, right = socket.socketpair()
+        with left, right:
+            left.sendall(b'{"operation":"status","operation":"approve"}\n')
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                peers.receive(right)
+
+    def test_peer_compatibility_checks_both_version_and_command_surface(self):
+        with mock.patch.object(c, "call", side_effect=[b"v1\n", b"list", b"v1\n", b"list stop",
+                                                      b"v2\n", b"list stop"]):
+            first, changed, upgraded = (peers.capabilities() for _ in range(3))
+        self.assertNotEqual(first["commands"], changed["commands"])
+        self.assertEqual(changed["commands"], upgraded["commands"])
+        self.assertNotEqual(changed["version"], upgraded["version"])
+
+
 class HostTests(unittest.TestCase):
     def setUp(self):
         journal = mock.patch.object(c.syslog, "syslog")
@@ -49,7 +92,7 @@ class HostTests(unittest.TestCase):
         self.addCleanup(env.stop)
         c.CONFIG.write_text(json.dumps(self.cfg))
         c.CONFIG.chmod(0o600)
-        self.actor = "web:ops"
+        self.actor = "cli:alice"
         self.proposal = secrets.token_hex(16)
         self.session = secrets.token_hex(16)
         snapshot = mock.patch.object(c, "inventory", return_value=([], []))
@@ -62,7 +105,7 @@ class HostTests(unittest.TestCase):
         self.addCleanup(cli.stop)
         self.mark = self.root / "executed"
         self.command = (
-            "printf approved > " + str(self.mark) + "\nprintf stdout; printf stderr >&2; exit 7"
+            "printf approved > " + str(self.mark) + "; printf stdout; printf stderr >&2; exit 7"
         )
 
     def perform(self, action, **data):
@@ -164,9 +207,32 @@ class HostTests(unittest.TestCase):
         self.assertFalse(self.mark.exists())
         self.assertIn("inventory", self.perform("status", job=uid)["output"])
 
+    def test_private_grants_reject_links_unsafe_modes_and_ambiguous_documents(self):
+        path = self.root / "private"
+        setup.atomic(path, b'{"ok":1}')
+        self.assertEqual(c.private_json(path), {"ok": 1})
+        alias = self.root / "alias"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            c.private_json(alias)
+        with self.assertRaises(OSError):
+            c.disk_inode(alias)
+        path.chmod(0o640)
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            c.private_json(path)
+        path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "large"):
+            c.private_json(path, limit=3)
+        path.write_text('{"sub":{"role":"disabled","role":"controller"}}')
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            c.private_json(path)
+        os.link(path, self.root / "hardlink")
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            c.private_json(path)
+
     def test_controller_can_suspend_adm_during_cli_review(self):
         disk = self.root / "adm-disk"
-        disk.touch()
+        disk.touch(mode=0o600)
         inode = disk.stat().st_ino
         self.cfg.update(role="controller", disk=inode)
         c.CONFIG.write_text(json.dumps(self.cfg))
@@ -288,6 +354,36 @@ class HostTests(unittest.TestCase):
             self.perform("reply", job=uid, token=prompt["token"], line=secrets.token_hex(12))
             done.result()
         self.assertEqual(self.perform("status", job=uid)["code"], 0)
+
+    def test_confirmation_after_large_output_keeps_only_complete_redacted_lines(self):
+        self.command = (
+            "read -srp 'Password: ' v; printf '%40000s%s\\n' '' \"$v\"; "
+            "echo \"target: demo $v\"; read -rp 'Proceed [y/N] ' ok; test \"$ok\" = y; echo done"
+        )
+        uid = self.plan()
+        secret = secrets.token_hex(80)
+        with ThreadPoolExecutor(1) as pool:
+            done = pool.submit(self.approve, uid)
+            first = self.wait_prompt(uid)
+            self.perform("reply", job=uid, token=first["token"], line=secret)
+            followup = self.wait_prompt(uid, first["token"])
+            self.assertIn("truncated", followup["prompt"])
+            self.assertTrue(followup["prompt"].endswith("target: demo [redacted]\nProceed [y/N] "))
+            self.assertNotIn(secret, followup["prompt"])
+            self.perform("reply", job=uid, token=followup["token"], line="y")
+            done.result()
+        final = self.perform("status", job=uid)
+        self.assertEqual(final["code"], 0)
+        self.assertIn("done", final["output"])
+        self.assertNotIn(secret, final["output"])
+
+    def test_oversized_prompt_without_a_safe_line_boundary_stops_with_a_hint(self):
+        self.command = "printf '%40000sProceed [y/N] ' ''; read -r answer"
+        uid = self.plan()
+        self.approve(uid)
+        result = self.perform("status", job=uid)
+        self.assertEqual(result["code"], 1)
+        self.assertIn("portal host terminal", result["output"])
 
     def test_confirmation_decline_cancel_expiry_and_grant_rotation(self):
         self.actor = "cli:alice"
@@ -586,7 +682,7 @@ class HostTests(unittest.TestCase):
         self.session = secrets.token_hex(16)
         with self.assertRaises(ValueError):
             self.approve(uid)
-        self.actor = "web:other"
+        self.actor = "cli:other"
         with self.assertRaises(ValueError):
             self.perform("status", job=uid)
         with self.assertRaises(ValueError):
@@ -626,7 +722,7 @@ class HostTests(unittest.TestCase):
             patch = mock.patch.object(c, key, self.root / key)
             path = patch.start()
             self.addCleanup(patch.stop)
-            path.touch()
+            path.touch(mode=0o600)
         accounts = dict(ops=dict(vms=["adm"], password_hash="old"))
         c.ACCOUNTS.write_text(json.dumps(accounts))
         self.cfg.update(
@@ -662,12 +758,31 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Account changed"):
             main.web(packet)
 
+    def test_browser_identity_cannot_use_cli_jobs_even_with_a_peer_grant(self):
+        self.actor = "web:ops"
+        with self.assertRaisesRegex(ValueError, "CLI"):
+            self.plan()
+        with self.assertRaisesRegex(ValueError, "CLI"):
+            peers.handle(self.cfg, "central", dict(
+                target="alpha", op="plan", cli=peers.capabilities(), actor=self.actor,
+                session=self.session, data=dict(command="true", id=self.proposal)
+            ))
+        self.assertFalse(self.mark.exists())
+
     def test_terminal_safety(self):
-        for command in ["\033[2J", "id\u202e", "   ", "a" * 16385, "command\rhidden"]:
+        for command in ["\033[2J", "id\u202e", "   ", "a" * 16385, "command\rhidden", "ls\nid"]:
             with self.assertRaises(ValueError):
                 c.script(command)
-        self.assertEqual(c.execute("false\nprintf skipped"), (1, ""))
-        self.assertEqual(c.execute("printf '\\033[2Jok'"), (0, "?[2Jok"))
+        self.assertEqual(c.execute("false; printf skipped", {}), (1, ""))
+        self.assertEqual(c.execute("printf '\\033[2Jok'", {}), (0, "?[2Jok"))
+
+    def test_job_timeout_still_applies_after_the_command_closes_its_terminal(self):
+        with mock.patch.object(c, "EXECUTE_SECONDS", 0.3):
+            start = time.monotonic()
+            code, output = c.execute("exec </dev/null >/dev/null 2>&1; sleep 6", {})
+            self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(code, 124)
+        self.assertIn("Timed out", output)
 
     def test_native_private_prompt_forms(self):
         for prompt in (
@@ -771,6 +886,31 @@ class HostTests(unittest.TestCase):
         self.assertEqual(
             next((self.root / ".dsh").glob("vmadm-backup-*/SKILL.md")).read_text(), "custom"
         )
+        marker = skill.with_name(".vmnook.json")
+        for damaged in (b"{", b"\xff"):
+            marker.write_bytes(damaged)
+            self.assertEqual(install(), b"custom")
+            self.assertEqual(marker.read_bytes(), damaged)
+            self.assertEqual(install(True), b"installed")
+            backups = (self.root / ".dsh").glob("vmadm-backup-*/.vmnook.json")
+            self.assertIn(damaged, [path.read_bytes() for path in backups])
+            self.assertEqual(install(), b"current")
+
+    def test_gateway_plan_uses_explicit_https_port_including_on_retry(self):
+        with (
+            mock.patch.object(c, "ACCOUNTS", self.root / "users.yaml"),
+            mock.patch.object(setup, "portal_port", return_value=8440),
+            mock.patch.object(setup, "address_choice", return_value="127.0.0.1"),
+            mock.patch.object(setup, "free_port", return_value="8443"),
+            mock.patch.object(setup, "choose", return_value="443"),
+            mock.patch.object(setup.socket, "socket") as sock,
+        ):
+            expected = (["adm", "127.0.0.1", "https://127.0.0.1:443"], 8440)
+            self.assertEqual(setup.gateway_plan({}), expected)
+            sock.return_value.__enter__.return_value.bind.assert_called_once_with(("127.0.0.1", 443))
+            gateway = dict(listen="127.0.0.1", origin="https://127.0.0.1")
+            (self.root / "adm.setup").write_text(json.dumps(dict(user="adm", config=gateway)))
+            self.assertEqual(setup.gateway_plan({}), expected)
 
     def test_setup_retry_existing_conflict_upgrade_and_disable(self):
         # The public lifecycle and Gateway are simulated. Exercise real setup
@@ -813,7 +953,7 @@ class HostTests(unittest.TestCase):
             changes.append(cmd)
             if cmd[0] == "create":
                 disk.parent.mkdir()
-                disk.touch()
+                disk.touch(mode=0o600)
                 (disk.parent / "vm.json").write_text('{"egress":false}')
             elif cmd[:2] == ("slot", "assign"):
                 self.assertEqual(cmd[2], "20")
@@ -826,6 +966,7 @@ class HostTests(unittest.TestCase):
                 account.write_text(
                     json.dumps({"ops": {"vms": ["adm"], "password_hash": "fixture"}})
                 )
+                account.chmod(0o600)
             elif cmd[0] != "access":
                 raise AssertionError(cmd)
 
@@ -897,9 +1038,78 @@ class HostTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "disabled"):
                 c.config()
 
+    def test_disable_retry_finishes_local_cleanup_without_waking_adm_on_uninstall(self):
+        unit = self.root / "peers.service"
+        unit.write_text(setup.SERVICE)
+        client = self.root / "vmadm"
+        client.write_text("managed")
+        with (
+            mock.patch.multiple(setup, UNIT=unit, CLIENT=client),
+            mock.patch.object(
+                setup, "run", side_effect=[subprocess.CalledProcessError(1, "systemctl"), None, None]
+            ) as run,
+            mock.patch.object(setup, "publish_hosts") as publish,
+        ):
+            setup.save(dict(self.cfg, role="controller", client=setup.client_hash()))
+            with self.assertRaises(subprocess.CalledProcessError):
+                setup.manage("disable", ["--uninstall"])
+            disabled = c.private_json(c.CONFIG)
+            self.assertEqual(disabled["role"], "disabled")
+            self.assertTrue(client.exists())
+            setup.manage("disable", ["--uninstall"])
+            stop = mock.call("systemctl", "disable", "--now", unit.name)
+            self.assertEqual(run.call_args_list, [stop, stop])
+            self.assertEqual(c.private_json(c.CONFIG), disabled)
+            self.assertFalse(client.exists())
+            self.assertEqual(next(self.root.glob("vmadm.disabled-*")).read_text(), "managed")
+            setup.save(dict(self.cfg, role="controller", client=disabled["client"]))
+            client.write_text("custom")
+            setup.manage("disable", ["--uninstall"])
+            self.assertEqual(client.read_text(), "custom")
+            publish.assert_not_called()
+
+    def test_pair_rejects_case_variants_of_existing_aliases(self):
+        (self.root / "host.crt").write_text("fixture")
+        cfg = dict(self.cfg, role="controller", address="127.0.0.1",
+                   peers={"beta": {"certificate": "01"}})
+        with (
+            mock.patch.object(setup.ssl, "PEM_cert_to_DER_cert", return_value=b"fixture"),
+            mock.patch.object(setup, "choose", return_value="identity"),
+            mock.patch.object(setup, "confirm", side_effect=AssertionError),
+            mock.patch.object(peers, "decode_identity") as decode,
+            mock.patch("builtins.print"),
+        ):
+            for name in ("ALPHA", "Beta"):
+                decode.return_value = name, {"certificate": "02", "address": "127.0.0.2"}
+                with self.assertRaisesRegex(ValueError, "Duplicate host"):
+                    setup.pair(cfg)
+
+    def test_node_accepts_gateway_account_with_at_sign_only_for_web(self):
+        (self.root / "host.crt").write_text("fixture")
+        cfg = dict(self.cfg, address="127.0.0.1")
+        operator = "ops@example.org"
+        with (
+            mock.patch.object(setup.ssl, "PEM_cert_to_DER_cert", return_value=b"fixture"),
+            mock.patch.object(setup, "choose", side_effect=["identity", operator, "alice"]),
+            mock.patch.object(setup, "confirm"),
+            mock.patch.object(peers, "decode_identity", return_value=(
+                "beta", {"certificate": "02", "address": "127.0.0.2"}
+            )),
+            mock.patch.object(setup, "service"),
+            mock.patch("builtins.print"),
+        ):
+            setup.pair(cfg)
+        self.assertEqual(c.config()["allow"], ["web:" + operator, "cli:alice"])
+        host_shell.validate(cfg, "web:" + operator)
+        with self.assertRaises(ValueError):
+            c.checked(operator, c.NAME)
+        with self.assertRaises(ValueError):
+            host_shell.validate(cfg, "web:ops")
+
     def test_create_plan_is_read_only_and_uses_live_host_resources(self):
         accounts = self.root / "users.yaml"
         accounts.write_text("{}")
+        accounts.chmod(0o600)
         config = dict(listen="127.0.0.1", origin="https://example.test:8443", certificate="a", key="b")
         (self.root / "other.json").write_text(json.dumps(config))
         pending = dict(config=dict(config, origin="https://example.test:8444"), user="reserved")
@@ -933,6 +1143,9 @@ class HostTests(unittest.TestCase):
             for options in [dict(host="wrong"), dict(user="reserved"), dict(name="vm; id")]:
                 with self.assertRaises(ValueError):
                     plan(**options)
+            (self.root / "stale.json.setup").write_text(json.dumps(pending))
+            with self.assertRaisesRegex(ValueError, "Gateway configuration"):
+                plan(name="stale")
             accounts.write_text(json.dumps({"other-login": {"vms": ["demo"]}}))
             with self.assertRaisesRegex(ValueError, "still have access"):
                 plan()
@@ -985,7 +1198,7 @@ class HostTests(unittest.TestCase):
             setup.publish_hosts(dict(role="node"), clear=True)
             call.assert_not_called()
 
-    def exercise_shell(self, cfg, actor, conn):
+    def exercise_shell(self, conn):
         conn.settimeout(4)
 
         def until(token):
@@ -1024,6 +1237,43 @@ class HostTests(unittest.TestCase):
         send(input="exit\r")
         until(b"exit")
 
+    def exercise_controller(self, home, remote):
+        # The controller relays its stdin/stdout to the node. Separate the two
+        # processes so each validates its own grant and operator on every turn.
+        disk = home / "adm.ext4"
+        disk.touch(mode=0o600)
+        users = home / "users.yaml"
+        users.write_text(json.dumps({"ops": {"vms": ["adm"], "password_hash": "fixture"}}))
+        users.chmod(0o600)
+        with mock.patch.object(c, "ACCOUNTS", users):
+            cfg = dict(remote, role="controller", name="central", operator="ops",
+                       disk=disk.stat().st_ino, account=c.operator_stamp("ops"), grant="fixture")
+        setup.atomic(home / "config.json", json.dumps(cfg).encode())
+        relay = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import control as c, peers
+c.ROOT = Path.cwd()
+c.CONFIG = c.ROOT / "config.json"
+c.ADMIN_DISK = c.ROOT / "adm.ext4"
+c.ACCOUNTS = c.ROOT / "users.yaml"
+peers.PORT = int(sys.argv[2])
+peers.capabilities = lambda: json.loads(sys.argv[3])
+peers.remote(c.config(), "alpha", "shell", actor="web:ops", data=[80, 24])
+"""
+        args = [sys.executable, "-I", "-B", "-c", relay, str(SOURCE),
+                str(peers.PORT), json.dumps(peers.capabilities())]
+        operator, bridge = socket.socketpair()
+        with operator, bridge, subprocess.Popen(args, cwd=home, stdin=bridge, stdout=bridge) as proc:
+            bridge.close()
+            try:
+                self.exercise_shell(operator)
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     def test_mutual_tls_and_revoke(self):
         def cert(directory):
             directory.mkdir(mode=0o700, exist_ok=True)
@@ -1056,6 +1306,17 @@ class HostTests(unittest.TestCase):
             return ssl.PEM_cert_to_DER_cert((directory / "host.crt").read_text())
 
         node = cert(self.root)
+        key = self.root / "host.key"
+        key.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            peers.context(True, {})
+        key.chmod(0o600)
+        actual = self.root / "real.key"
+        key.rename(actual)
+        key.symlink_to(actual)
+        with self.assertRaises(OSError):
+            peers.context(True, {})
+        actual.replace(key)
         home = self.root / "client"
         controller = cert(home)
         self.cfg["peers"]["central"] = {"certificate": controller.hex()}
@@ -1080,8 +1341,7 @@ class HostTests(unittest.TestCase):
                             peers.remote(remote, "alpha", "plan", **args)
                         self.assertEqual(old_node.call_count, 1)
                         self.assertEqual(old_node.call_args.args[-1]["op"], "capabilities")
-                    with mock.patch.object(host_shell, "forward", side_effect=self.exercise_shell):
-                        peers.remote(remote, "alpha", "shell", actor=self.actor, data=[80, 24])
+                    self.exercise_controller(home, remote)
                     answer = peers.remote(remote, "alpha", "plan", **args)
                     self.assertEqual(answer["target"], "alpha")
                     args["data"].update(job=answer["job"], replacement="id")

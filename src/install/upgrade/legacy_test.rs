@@ -2,9 +2,9 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use crate::{identity::sha256, network, platform::Host};
+use crate::{network, platform::Host};
 
-const NETWORK: &str = "c84636737b53d5ce587cbada0ba6f837038f53ceee41b9f3e5b618700f8e37d6";
+const NETWORK: &str = include_str!("../../../tests/fixtures/reference/network-legacy-test.txt");
 
 pub(super) fn metadata(row: &Value) -> Option<Value> {
     if !matches!(row["class"].as_str(), None | Some("test"))
@@ -45,28 +45,37 @@ pub(super) fn network(bytes: &[u8], row: &Value) -> Option<Value> {
     let tap = row["tap"].as_str()?;
     let gateway = row["gateway"].as_str()?;
     let guest = row["guest"].as_str()?;
-    let replacements = [
-        (name, "@VM@"),
-        (gateway, "@GATEWAY@"),
-        (guest, "@GUEST@"),
-        (tap, "@TAP@"),
-        (uplink, "@UPLINK@"),
-    ];
-    if replacements
-        .iter()
-        .any(|(_, placeholder)| script.contains(placeholder))
-    {
-        return None;
-    }
-    let normalized = replacements
-        .iter()
-        .fold(script.to_owned(), |body, (from, to)| body.replace(from, to));
-    (sha256(normalized.as_bytes()) == NETWORK).then(|| {
+    // Render the known fixture in one pass. A VM named "ip" must never
+    // change the ip command or another substitution in the script.
+    let fields = regex::Regex::new(r"historical|172\.16\.0\.1[34]|tap3|eth0").unwrap();
+    let expected = fields.replace_all(NETWORK, |m: &regex::Captures<'_>| match &m[0] {
+        "historical" => name,
+        "172.16.0.13" => gateway,
+        "172.16.0.14" => guest,
+        "tap3" => tap,
+        "eth0" => uplink,
+        _ => unreachable!(),
+    });
+    (script == expected).then(|| {
         json!({
             "schema": 1, "name": name, "slot": slot, "tap": tap, "gateway": gateway,
             "guest": guest, "mac": row["mac"], "class": "test", "uplink": uplink
         })
     })
+}
+
+#[cfg(test)]
+#[test]
+fn match_short_names_without_rewriting_script_commands() {
+    let mut row = network::addresses(3).unwrap();
+    row["slot"] = json!(3);
+    for name in ["ip", "in", "sh", "for", "tap3", "eth0"] {
+        row["name"] = json!(name);
+        let script = NETWORK.replace("historical", name);
+        assert_eq!(network(script.as_bytes(), &row).unwrap()["name"], name);
+        let altered = script.replacen("ip link", "ip  link", 1);
+        assert!(network(altered.as_bytes(), &row).is_none());
+    }
 }
 
 pub(super) fn stale(host: &Host, state: &Value) -> bool {

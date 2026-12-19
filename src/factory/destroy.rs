@@ -177,7 +177,12 @@ fn stop(host: &Host, name: &str, unit: &str) -> Result<()> {
             String::from_utf8_lossy(&result.stdout)
         );
         let lower = report.to_ascii_lowercase();
+        let removed = action == "disable"
+            && (report.contains(&format!("Unit file {unit} does not exist"))
+                || (unit.starts_with("harness-gateway@")
+                    && report.contains("Unit file harness-gateway@.service does not exist")));
         if !result.status.success()
+            && !removed
             && !lower.contains("not found")
             && !lower.contains("no such file")
             && !lower.contains("not loaded")
@@ -226,19 +231,18 @@ fn policy_path(host: &Host, name: &str) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-// Older versions left the policy behind on destroy. Only a fresh disk with no
-// remaining registration or grants may retire it. Enrollment never resets it.
-pub(super) fn retire_orphan_policy(host: &Host, name: &str) -> Result<()> {
-    let Some(path) = policy_path(host, name)? else {
-        return Ok(());
-    };
-    if inspect::config(host)?.contains_key(name) {
-        return Ok(());
+// A Gateway login names a VM, not its disk. Check even when no policy
+// survived, and keep the account store locked through disk publication.
+pub(super) fn fresh_name_guard(host: &Host, name: &str) -> Result<Option<File>> {
+    crate::enrollment::require_unregistered(host, name)?;
+    if !existing(&host.gateway)? {
+        return Ok(None);
     }
-    let _users = accounts::writer_lock(host)?;
-    if accounts::accounts(host)?
-        .iter()
-        .any(|(_, user)| user.vms[0] == name)
+    let users = accounts::writer_lock(host)?;
+    if (existing(&host.gateway.join("users.yaml"))?
+        && accounts::accounts(host)?
+            .iter()
+            .any(|(_, user)| user.vms[0] == name))
         || existing(&host.gateway.join(format!("{name}.json")))?
         || existing(&host.gateway.join(format!("{name}.setup")))?
         || existing(&host.gateway.join(format!("{name}.json.setup")))?
@@ -247,7 +251,23 @@ pub(super) fn retire_orphan_policy(host: &Host, name: &str) -> Result<()> {
             "{name}: review the remaining Gateway access before reusing this name"
         )));
     }
-    remove(&path, false)
+    Ok(Some(users))
+}
+
+// Older versions left the policy behind on destroy. Only retire it when
+// we can verify both the registration and the account store.
+pub(super) fn publish_disk(host: &Host, name: &str, staging: &Path) -> Result<()> {
+    let _guard = fresh_name_guard(host, name)?;
+    if let Some(path) = policy_path(host, name)? {
+        if !existing(&host.gateway.join("users.yaml"))? {
+            return Err(Failure::refused(format!(
+                "{name}: recover the Gateway user store before reusing this name"
+            )));
+        }
+        remove(&path, false)?;
+    }
+    platform::rename_new(staging, &host.vms.join(name))?;
+    Ok(())
 }
 
 pub fn run(host: &Host, name: &str) -> Result<u8> {

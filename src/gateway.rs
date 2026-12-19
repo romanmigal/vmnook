@@ -3,20 +3,72 @@ use crate::{
     identity,
     platform::{self, Host},
 };
+use axum::http::{HeaderMap, header};
 use clap::{Arg, ArgMatches, Command, value_parser};
-use serde::de::{Error, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File};
+use std::io;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
+mod form;
 pub mod portal;
 pub mod server;
 pub mod setup;
+
+// An accepted sign-in can finish while a separate incomplete header drains.
+const LOGIN_BODY_SECONDS: u64 = 15;
+
+pub(crate) fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
+fn authority(request: &axum::extract::Request) -> Option<&str> {
+    let uri = request.uri().authority().map(|value| value.as_str());
+    if !request.headers().contains_key(header::HOST) {
+        return uri;
+    }
+    let host = one_header(request.headers(), header::HOST.as_str())?;
+    uri.is_none_or(|value| value == host).then_some(host)
+}
+
+// The portal and per-VM Gateways must agree on which browser session is active.
+fn single_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut found = None;
+    for header in headers.get_all(header::COOKIE) {
+        let header = header.to_str().ok()?;
+        for part in header.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (key, value) = part.split_once('=')?;
+            let key = key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            if key != name {
+                continue;
+            }
+            if found.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+            {
+                return None;
+            }
+            found = Some(value.to_owned());
+        }
+    }
+    found
+}
 
 pub(crate) const GRANT_FIELDS: [&str; 2] = ["terminal_user", "approval_user"];
 
@@ -56,41 +108,12 @@ impl Defaults {
     }
 }
 
-struct Object(Map<String, Value>);
-
-impl<'de> Deserialize<'de> for Object {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Object;
-
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-                output.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut entries: A,
-            ) -> std::result::Result<Object, A::Error> {
-                let mut fields = Map::new();
-                while let Some((key, value)) = entries.next_entry::<String, Value>()? {
-                    if fields.insert(key.clone(), value).is_some() {
-                        return Err(Error::custom(format!("duplicate key {key:?}")));
-                    }
-                }
-                Ok(Object(fields))
-            }
-        }
-        deserializer.deserialize_map(Fields)
-    }
-}
-
 fn origin(raw: &str) -> Option<(String, u16)> {
     let authority = raw.strip_prefix("https://")?;
     if authority.is_empty()
         || authority
             .bytes()
-            .any(|byte| !byte.is_ascii() || byte.is_ascii_whitespace() || b"/?#@\\".contains(&byte))
+            .any(|byte| !byte.is_ascii_graphic() || b"/?#@\\".contains(&byte))
     {
         return None;
     }
@@ -99,29 +122,63 @@ fn origin(raw: &str) -> Option<(String, u16)> {
     Some((parsed.host_str()?.to_owned(), port))
 }
 
-fn regular(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
+// Browsers serialize HTTPS origins without the default port. Normalize the
+// configured endpoint, keeping incoming Host and Origin checks exact.
+fn canonical_origin(hostname: &str, port: u16) -> String {
+    if port == 443 {
+        format!("https://{hostname}")
+    } else {
+        format!("https://{hostname}:{port}")
     }
-    Ok(file)
+}
+
+fn regular(path: &Path) -> io::Result<File> {
+    platform::open_owned(path, 0o022, true)
+}
+
+const MAX_PEM: u64 = 1024 * 1024;
+
+fn certificates(file: File) -> Result<Vec<CertificateDer<'static>>> {
+    let bytes = platform::read_bounded(file, MAX_PEM)?;
+    let certs = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| Failure::failed(error.to_string()))?;
+    if certs.is_empty() {
+        return Err(Failure::failed("no certificate"));
+    }
+    Ok(certs)
 }
 
 pub(crate) fn tls(certificate: File, key: File) -> Result<rustls::ServerConfig> {
-    let certs =
-        rustls_pemfile::certs(&mut BufReader::new(certificate)).collect::<io::Result<Vec<_>>>()?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key))?
-        .ok_or_else(|| Failure::failed("no private key"))?;
+    tls_from_chain(certificates(certificate)?, key)
+}
+
+fn tls_from_chain(certs: Vec<CertificateDer<'static>>, key: File) -> Result<rustls::ServerConfig> {
+    let key = PrivateKeyDer::from_pem_slice(&platform::read_bounded(key, MAX_PEM)?)
+        .map_err(|error| Failure::failed(error.to_string()))?;
     rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|error| Failure::failed(error.to_string()))
+}
+
+// axum-server hands an existing socket straight to Tokio.
+pub(crate) fn http_listener(address: impl ToSocketAddrs) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+// Limit incomplete requests without timing out uploads or long-running streams.
+pub(crate) fn http_server<A>(
+    mut server: axum_server::Server<SocketAddr, A>,
+) -> axum_server::Server<SocketAddr, A> {
+    server
+        .http_builder()
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(std::time::Duration::from_secs(10));
+    server
 }
 
 pub fn check_command() -> Command {
@@ -197,7 +254,7 @@ pub fn check(host: &Host) -> Result<u8> {
             .to_string_lossy()
             .into_owned();
         configured.insert(name.clone());
-        let Some(config) = load_config(&path, &name, &mut errors) else {
+        let Some((config, _)) = load_config(&path, &name, &mut errors) else {
             continue;
         };
         for field in GRANT_FIELDS {
@@ -273,7 +330,7 @@ pub fn check(host: &Host) -> Result<u8> {
     let key = host.gateway.join("session.key");
     if let Some(error) = private_error(&key, "session.key") {
         errors.push(error);
-    } else if let Ok(file) = platform::open_owned(&key, 0o077, false) {
+    } else if let Ok(file) = platform::open_owned(&key, 0o077, true) {
         let size = file.metadata()?.len();
         if size != 32 {
             errors.push(format!("session.key: expected 32 bytes, found {size}"));
@@ -296,12 +353,14 @@ pub fn check(host: &Host) -> Result<u8> {
 }
 
 pub(crate) fn read_config(file: File) -> io::Result<Map<String, Value>> {
-    let contents = platform::read_bounded(file, 64 << 10)?;
-    let Object(config) = serde_json::from_slice(&contents)?;
-    Ok(config)
+    crate::json::read_object(file, 64 << 10)
 }
 
-fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<String, Value>> {
+fn load_config(
+    path: &Path,
+    name: &str,
+    errors: &mut Vec<String>,
+) -> Option<(Map<String, Value>, rustls::ServerConfig)> {
     let config = match regular(path).and_then(read_config) {
         Ok(config) => config,
         Err(error) => {
@@ -322,9 +381,11 @@ fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<
     {
         errors.push(format!("{name}.json: listen must be a non-empty string"));
     }
-    if let Some(value) = config.get("origin")
-        && value.as_str().and_then(origin).is_none()
-    {
+    let endpoint = config
+        .get("origin")
+        .and_then(Value::as_str)
+        .and_then(origin);
+    if config.contains_key("origin") && endpoint.is_none() {
         errors.push(format!(
             "{name}.json: origin must be https://host[:port] without a path, query or fragment"
         ));
@@ -347,7 +408,11 @@ fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<
             errors.push(format!("{name}.json: {field} must be a non-empty path"));
             return None;
         };
-        match regular(path) {
+        match platform::open_owned(
+            path,
+            if field == "key" { 0o077 } else { 0o022 },
+            field == "key",
+        ) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 errors.push(format!(
@@ -365,19 +430,24 @@ fn load_config(path: &Path, name: &str, errors: &mut Vec<String>) -> Option<Map<
             }
         }
     };
-    if let (Some(cert), Some(key)) = (open("certificate"), open("key"))
-        && let Err(error) = tls(cert, key)
+    let (cert, key) = (open("certificate"), open("key"));
+    let (hostname, _) = endpoint?;
+    let key = key?;
+    match setup::gateway_certificates(cert?, &hostname).and_then(|chain| tls_from_chain(chain, key))
     {
-        errors.push(format!(
-            "{name}.json: invalid certificate or key: {}",
-            error.message
-        ));
+        Ok(tls) => Some((config, tls)),
+        Err(error) => {
+            errors.push(format!(
+                "{name}.json: invalid certificate or key: {}",
+                error.message
+            ));
+            None
+        }
     }
-    Some(config)
 }
 
 fn private_error(path: &Path, label: &str) -> Option<String> {
-    match platform::open_owned(path, 0o077, false) {
+    match platform::open_owned(path, 0o077, true) {
         Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Some(format!("{label}: missing {}", path.display()))

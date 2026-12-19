@@ -18,7 +18,7 @@ use rcgen::{
 };
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    pki_types::{PrivateKeyDer, ServerName},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
@@ -131,9 +131,7 @@ pub async fn bind(record: &Record, state: &Path, grant: Arc<Grant>) -> Result<()
     ));
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Ok(file) = std::fs::File::open(BUNDLE) {
-        roots.add_parsable_certificates(
-            rustls_pemfile::certs(&mut io::BufReader::new(file)).flatten(),
-        );
+        roots.add_parsable_certificates(CertificateDer::pem_reader_iter(file).flatten());
     }
     let client = TlsConnector::from(Arc::new(
         ClientConfig::builder()

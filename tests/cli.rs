@@ -70,8 +70,8 @@ fn internet_requires_one_mode_and_exact_dns_names() {
         assert_eq!(output.status.code(), Some(code), "{args:?}: {error}");
         assert!(error.contains(message), "{error}");
     };
-    check(&[], 2, "--all --only --except is required");
-    check(&["--all", "--except", "example.org"], 2, "not allowed");
+    check(&[], 2, "--only");
+    check(&["--all", "--except", "example.org"], 2, "--except");
     for bad in [
         "https://example.org",
         "example.org:443",
@@ -92,4 +92,29 @@ fn internet_requires_one_mode_and_exact_dns_names() {
         1,
         "Run vmnook through sudo on the host",
     );
+}
+
+#[test]
+fn usage_errors_describe_the_selected_command() {
+    for (argv, details) in [
+        (vec!["host", "harness-gateway"], &["--config", "<name>"][..]),
+        (
+            vec!["model", "proxy", "unknown"],
+            &["unknown", "model proxy"],
+        ),
+        (vec!["host", "unknown"], &["unknown", "vmnook host"]),
+        (vec!["guest", "unknown"], &["unknown", "vmnook guest"]),
+        (vec!["admin", "unpair"], &["unpair", "<host>"]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vmnook"))
+            .args(&argv)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{argv:?}: {error}");
+        assert!(
+            details.iter().all(|detail| error.contains(detail)),
+            "{argv:?}: {error}"
+        );
+    }
 }

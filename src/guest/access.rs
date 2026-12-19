@@ -91,10 +91,7 @@ pub(crate) fn approved(method: &str, request: &Value, web: bool) -> bool {
         return true;
     }
     let payload = &request["payload"];
-    if !payload
-        .as_object()
-        .is_some_and(|payload| payload.len() == 1)
-    {
+    if payload.as_object().is_none_or(|fields| fields.len() != 1) {
         return false;
     }
     let args = &payload["args"];
@@ -149,7 +146,8 @@ pub fn run(argv: &[OsString]) -> AccessResult<u8> {
             let _lock = ssh_lock(true)?;
             println!("ready");
             io::stdout().flush()?;
-            io::stdin().read(&mut [0])?;
+            // Either a release byte or EOF ends the guard.
+            let _ = io::stdin().read(&mut [0])?;
             Ok(0)
         }
         Some("ready") => {

@@ -9,12 +9,33 @@ mkdir -p /run/systemd/system /etc/systemd/system /fixtures/releases/v0.1.0 /fixt
 sed -e 's/@VMNOOK_TAG@/v0.1.0/' \
     -e 's|^repo=.*|repo=file:///fixtures/releases|' \
     -e 's|/dev/kvm|/dev/vmnook-test-kvm|g' /source/scripts/install.sh > /fixtures/install.sh
+# Require the production HTTPS policy before substituting the local fixture transport.
+cat >/usr/local/bin/curl <<'EOF'
+#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5" = "-q --proto =https --proto-redir =https" ]
+shift 5
+exec /usr/bin/curl -q --proto '=file' "$@"
+EOF
+chmod +x /usr/local/bin/curl
+# The tiny bind-mount fixture shares the runner's root disk. Give it a
+# predictable 16 GiB and keep real df for the small ext4 volume below.
+cat >/usr/local/bin/df <<'EOF'
+#!/bin/sh
+if [ "$*" = "-PB1 /srv/ssd" ] && [ /srv/ssd -ef /var/lib/vmnook/data ]; then
+    printf '%s\n' 'Filesystem 1-blocks Used Available Capacity Mounted on' \
+        'fixture 17179869184 0 17179869184 0% /srv/ssd'
+    exit 0
+fi
+exec /usr/bin/df "$@"
+EOF
+chmod +x /usr/local/bin/df
 cat >/usr/local/bin/systemctl <<'EOF'
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >> /fixtures/systemctl.log
 case "$*" in
-    'enable --now srv-ssd.mount')
+    'enable --now srv-ssd.mount'|'start srv-ssd.mount')
         if ! findmnt -rnM /srv/ssd >/dev/null; then
             unit=/etc/systemd/system/srv-ssd.mount
             what=$(sed -n 's/^What=//p' "$unit")
@@ -114,6 +135,7 @@ case "$*" in
     'admin disable --uninstall')
         test -f /etc/vmnook/admin/config.json || exit 1
         test -x /usr/local/bin/vmnook || exit 1
+        test ! -f /fixtures/fail-admin-disable || exit 1
         printf 'disable\n' >> /fixtures/admin.log ;;
     uninstall) exec sh /usr/local/lib/vmnook/install.sh --uninstall ;;
 esac
@@ -344,6 +366,15 @@ run '' 'vmnook admin setup'
 grep -Fxq 'setup' /fixtures/admin.log
 
 : > /fixtures/admin.log
+touch /fixtures/fail-admin-disable
+if run 'y\n' 'vmnook uninstall'; then exit 1; fi
+grep -Fq 'Could not disable VMNook admin' /fixtures/output
+test -x /usr/local/bin/vmnook
+test -f /etc/systemd/system/vm-lifecycle.service
+test -f /etc/systemd/system/srv-ssd.mount
+findmnt -rnM /srv/ssd >/dev/null
+test ! -s /fixtures/admin.log
+rm /fixtures/fail-admin-disable
 run 'y\n' 'vmnook uninstall'
 grep -Fxq 'disable' /fixtures/admin.log
 test "$(cat /etc/vmnook/admin/config.json)" = '{"fixture":true}'

@@ -1,4 +1,4 @@
-use super::{Defaults, origin, tls};
+use super::{Defaults, origin};
 use crate::{
     cli::{Failure, Result},
     identity::{self, User, accounts},
@@ -22,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -134,6 +134,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     let old = read_optional(&path)?;
     let existing_config: Option<Config> = old.clone().map(serde_json::from_value).transpose()?;
     let (hostname, port) = origin(endpoint).unwrap();
+    let endpoint = super::canonical_origin(&hostname, port);
     if port == super::portal::DEFAULT_PORT && old.is_none() && pending.is_none() {
         return Err(Failure::refused(format!(
             "Port {port} is reserved for the shared sign-in page; choose another Gateway port"
@@ -151,13 +152,13 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
             Failure::refused(format!("Invalid Gateway config at {}", item.display()))
         })?;
         pairs.insert((config.certificate, config.key));
-        let (_, other_port) = origin(&config.origin)
+        let (other_host, other_port) = origin(&config.origin)
             .ok_or_else(|| Failure::refused("Invalid existing Gateway origin"))?;
         if item != path
-            && (config.origin == *endpoint
-                || (other_port == port
-                    && (config.listen == *listen
-                        || matches!(config.listen.as_str(), "0.0.0.0" | "::"))))
+            && other_port == port
+            && (other_host == hostname
+                || config.listen == *listen
+                || matches!(config.listen.as_str(), "0.0.0.0" | "::"))
         {
             return Err(Failure::refused(format!(
                 "Gateway origin or listener conflicts with {}",
@@ -178,10 +179,10 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     } else {
         (host.gateway.join("host.crt"), host.gateway.join("host.key"))
     };
-    let (terminal_user, approval_user) = match existing_config
+    let previous_config = existing_config
         .as_ref()
-        .or_else(|| pending.as_ref().map(|plan| &plan.config))
-    {
+        .or_else(|| pending.as_ref().map(|plan| &plan.config));
+    let (terminal_user, approval_user) = match previous_config {
         Some(config) => (config.terminal_user.clone(), config.approval_user.clone()),
         None => {
             let defaults = Defaults::read(&platform::read_json(&host.config)?)?;
@@ -192,7 +193,10 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         }
     };
     let config = Config {
-        origin: endpoint.clone(),
+        // Keep an equivalent pre-existing spelling when retrying a saved plan.
+        origin: previous_config
+            .filter(|cfg| origin(&cfg.origin).is_some_and(|(h, p)| h == hostname && p == port))
+            .map_or_else(|| endpoint.clone(), |cfg| cfg.origin.clone()),
         listen: listen.clone(),
         certificate,
         key,
@@ -343,7 +347,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
             .map_err(|error| error.error)?;
         File::open(&host.gateway)?.sync_all()?;
     }
-    let key = platform::open_owned(&session, 0o077, false)?;
+    let key = platform::open_owned(&session, 0o077, true)?;
     if key.metadata()?.len() != 32 {
         return Err(Failure::refused("Invalid Gateway session key"));
     }
@@ -385,7 +389,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
             )));
         }
         verify_endpoint(
-            endpoint,
+            &endpoint,
             &hostname,
             SocketAddr::from((listen_ip, port)),
             leaf,
@@ -615,7 +619,7 @@ fn read_certificate(
                 break;
             }
         }
-        let file = platform::open_owned(path, 0o022, false)?;
+        let file = platform::open_owned(path, 0o022, mode == 0o600)?;
         if file.metadata()?.mode() & 0o7777 != mode {
             return Err(Failure::refused(format!(
                 "Unsafe TLS file or mode: {}",
@@ -624,12 +628,19 @@ fn read_certificate(
         }
         Ok(file)
     };
-    let leaf = rustls_pemfile::certs(&mut BufReader::new(open(&config.certificate, 0o644)?))
-        .next()
-        .transpose()?
-        .ok_or_else(|| Failure::refused("Invalid Gateway certificate"))?;
-    tls(open(&config.certificate, 0o644)?, open(&config.key, 0o600)?)?;
-    let parsed = ParsedCertificate::try_from(&leaf)
+    let certs = gateway_certificates(open(&config.certificate, 0o644)?, hostname)?;
+    let leaf = certs[0].clone();
+    super::tls_from_chain(certs, open(&config.key, 0o600)?)?;
+    Ok(leaf)
+}
+
+pub(super) fn gateway_certificates(
+    file: File,
+    hostname: &str,
+) -> Result<Vec<CertificateDer<'static>>> {
+    let certs = super::certificates(file)?;
+    let leaf = &certs[0];
+    let parsed = ParsedCertificate::try_from(leaf)
         .map_err(|_| Failure::refused("Invalid Gateway certificate"))?;
     let subject = ServerName::try_from(hostname)
         .map_err(|_| Failure::refused("Invalid DNS name in HTTPS origin"))?;
@@ -645,7 +656,7 @@ fn read_certificate(
             "Gateway certificate is outside its validity period",
         ));
     }
-    Ok(leaf)
+    Ok(certs)
 }
 
 fn generate_certificate(host: &Host, config: &Config, hostname: &str) -> Result<()> {

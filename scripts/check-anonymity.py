@@ -97,22 +97,26 @@ def staged_files():
     return entries
 
 
+def scan_text(content):
+    # PNG and ICO pixel data can contain accidental UTF-8 letters. Keep looking
+    # for ASCII addresses, mailboxes and paths, even in image metadata.
+    if content.startswith((b"\x89PNG\r\n\x1a\n", b"\x00\x00\x01\x00")):
+        return content.decode("ascii", "replace")
+    return content.decode("utf-8", "replace")
+
+
 def sources(paths, staged):
     """(path, text) pairs to check: the index with --staged, otherwise disk."""
     if staged:
         for path, blob in staged_files():
             content = subprocess.run(["git", "cat-file", "blob", blob],
                                      capture_output=True, check=True).stdout
-            yield path, content.decode("utf-8", "replace")
+            yield path, scan_text(content)
         return
     for name in paths or tracked_files():
         file = pathlib.Path(name)
-        if not file.is_file():
-            continue
-        try:
-            yield name, file.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+        if file.is_file():
+            yield name, scan_text(file.read_bytes())
 
 
 def findings(line, path=""):

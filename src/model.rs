@@ -8,7 +8,6 @@ use crate::{
 use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serde_yaml_ng::{Mapping, Value as Yaml};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -17,6 +16,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+use yaml_serde::{Mapping, Value as Yaml};
 
 pub(crate) mod proxy_change;
 pub(crate) const DIRECT_MODEL_FILENAME: &str = ".vmnook-direct-model.json";
@@ -358,7 +358,7 @@ fn restore_model_profile(current: &[u8], original: Option<&[u8]>) -> Result<Opti
     if rows == saved {
         return Ok(original.map(<[u8]>::to_vec));
     }
-    serde_yaml_ng::to_string(&rows)
+    yaml_serde::to_string(&rows)
         .map(|yaml| Some(yaml.into_bytes()))
         .map_err(|_| Failure::failed("Could not restore the Harness web profile"))
 }
@@ -849,7 +849,7 @@ fn profile_entries(bytes: &[u8]) -> Result<Vec<Yaml>> {
     if !plain_yaml(bytes) {
         return Err(bad_yaml());
     }
-    let raw: Yaml = serde_yaml_ng::from_slice(bytes).map_err(|_| bad_yaml())?;
+    let raw: Yaml = yaml_serde::from_slice(bytes).map_err(|_| bad_yaml())?;
     let entries = match raw {
         Yaml::Null
             if bytes.split(|byte| *byte == b'\n').all(|line| {
@@ -1019,7 +1019,7 @@ fn configure_profile(
             provider.name
         )));
     }
-    serde_yaml_ng::to_string(&entries)
+    yaml_serde::to_string(&entries)
         .map(String::into_bytes)
         .map_err(|_| Failure::refused("Cannot safely serialize the Harness web profile"))
 }
@@ -1083,12 +1083,12 @@ fn model_ids(entries: &[Yaml], error: &str) -> Result<BTreeSet<String>> {
 // The profile deserializer resolves aliases before returning its value. Inspect
 // the scanner's token types first so anchors, aliases and explicit tags fail.
 pub(crate) fn plain_yaml(bytes: &[u8]) -> bool {
-    use std::mem::MaybeUninit;
-    use unsafe_libyaml::{
+    use libyaml_rs::{
         YAML_ALIAS_TOKEN, YAML_ANCHOR_TOKEN, YAML_STREAM_END_TOKEN, YAML_TAG_TOKEN,
         yaml_parser_delete, yaml_parser_initialize, yaml_parser_scan, yaml_parser_set_input_string,
         yaml_token_delete,
     };
+    use std::mem::MaybeUninit;
     unsafe {
         let mut parser = MaybeUninit::uninit();
         if yaml_parser_initialize(parser.as_mut_ptr()).fail {
@@ -1161,19 +1161,19 @@ mod tests {
         let navigation = entry(&mut rows, "navigation");
         navigation.insert(
             yaml_str("config"),
-            serde_yaml_ng::from_str("{mode: compact}").unwrap(),
+            yaml_serde::from_str("{mode: compact}").unwrap(),
         );
         let routes = entry(&mut rows, OPENCODE.entry);
         let config = mapping(routes, "config", "").unwrap();
         let providers = mapping(config, "providers", "").unwrap();
         providers.insert(
             yaml_str("other"),
-            serde_yaml_ng::from_str("{displayName: Other}").unwrap(),
+            yaml_serde::from_str("{displayName: Other}").unwrap(),
         );
         account
             .write(
                 &path,
-                serde_yaml_ng::to_string(&rows).unwrap().as_bytes(),
+                yaml_serde::to_string(&rows).unwrap().as_bytes(),
                 true,
             )
             .unwrap();
@@ -1202,7 +1202,7 @@ mod tests {
         let next = "https://172.16.0.253:18443/go/v1";
         let profile = configure_profile(b"", OPENCODE, OPENCODE.default, Some(first)).unwrap();
         let profile = configure_profile(&profile, OPENCODE, OPENCODE.default, Some(next)).unwrap();
-        let data: Yaml = serde_yaml_ng::from_slice(&profile).unwrap();
+        let data: Yaml = yaml_serde::from_slice(&profile).unwrap();
         assert_eq!(
             data[1]["config"]["providers"]["opencode-go"]["baseURL"].as_str(),
             Some(next)
@@ -1214,7 +1214,7 @@ mod tests {
     fn profile_preserves_existing_entries_and_refuses_unsafe_overrides() {
         let input = b"- id: navigation\n  config:\n    mode: regular\n";
         let result = configure_profile(input, OPENCODE, OPENCODE.default, None).unwrap();
-        let data: Yaml = serde_yaml_ng::from_slice(&result).unwrap();
+        let data: Yaml = yaml_serde::from_slice(&result).unwrap();
         assert_eq!(data[0]["config"]["mode"].as_str(), Some("regular"));
         assert_eq!(data[1]["config"]["model"].as_str(), Some(OPENCODE.default));
         assert_eq!(

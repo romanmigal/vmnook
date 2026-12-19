@@ -1,7 +1,6 @@
 """Exercise capture with real rsync, mkfs and e2fsck in a disposable ARM64 root."""
 import gzip
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -67,7 +66,9 @@ with tempfile.TemporaryDirectory() as temporary:
     put(f"{guest}/etc/ssh/harness-lifecycle.keys", b"fixture-controller-key")
     put(f"{guest}/home/capture-source/.ssh/authorized_keys", b"fixture-authorized-key")
     profile = put(f"{guest}/home/capture-source/.dsh/profiles/web/cordis.patch.yml",
-                  b"- id: agent-default-model\n  config:\n    provider: fixture\n    model: fixture-model\n    token: fixture-profile-secret\n")
+                  b"- id: agent-default-model\n  config:\n    provider: fixture\n    model: fixture-model\n    token: fixture-profile-secret\n"
+                  b"    max_tokens: 500\n    custom:\n      - headers:\n          Authorization: fixture-header-secret\n"
+                  b"        access_token: fixture-access-secret\n        clientSecret: fixture-client-secret\n")
     put(f"{guest}/var/lib/dpkg/info/base.list", b"/usr/bin/example\n")
     put(f"{guest}/usr/bin/example", b"fixture-package\n", 0o755)
     put(f"{guest}/opt/node/bin/node", b"fixture-node\n", 0o755)
@@ -154,7 +155,8 @@ esac""",
     assert "File not found" in debugfs("cat /etc/ssh/ssh_host_ed25519_key")
     assert "File not found" in debugfs("cat /home/capture-source/.ssh/authorized_keys")
     output = debugfs("cat /etc/vmnook/harness-profile/web/cordis.patch.yml")
-    assert "fixture-model" in output and "token" not in output, output
+    assert "fixture-model" in output and "max_tokens: 500" in output, output
+    assert "secret" not in output and "Authorization" not in output, output
     dump = root / "extracted"
     debugfs(f"dump /usr/local/bin/vmnook {dump}")
     assert dump.read_bytes() == payload

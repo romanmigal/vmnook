@@ -34,7 +34,7 @@
   "vms": {
     "alice": {
       "token_sha256": "REPLACE_WITH_SHA256_OF_VM_TOKEN",
-      "source_ip": "172.16.0.21"
+      "source_ip": "172.16.0.22"
     }
   },
   "routes": {

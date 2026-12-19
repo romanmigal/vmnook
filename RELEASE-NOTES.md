@@ -1,5 +1,13 @@
 # VMNook release notes
 
+## v0.2.15 · 2026-12-19
+
+- The direct Gateway sign-in page shows the VM name above the form and in the browser tab. The shared portal adds home screen icons. See [certificate setup for Android and iPhone](docs/quick-setup-guide.md#android-and-iphone). Some mobile browsers still use their own shortcut icon.
+- Gateway startup checks certificate dates and names. Run `sudo vmnook access check` and review [Gateway file permissions](docs/lan-gateway.md#protect-the-sign-in-endpoint) and [model proxy settings](docs/model-proxy.md#protect-provider-credentials) before upgrading.
+- VM creation checks for leftover Gateway access before reusing a name. Backup verification and restore check the same metadata. Recovery handles interrupted VM removal and admin setup.
+- Model usage reports now count valid records even when an earlier malformed record used the same ID. The legacy upgrade checks available disk space and mount state before migrating guest disks.
+- The experimental resume paths and the legacy `host bench-vm-ssd`, `host setup-pi-ssh` and `host wipe-old-vms` commands have been removed.
+
 ## v0.2.14 · 2026-12-18
 
 - The shared Gateway portal adds an interactive **root terminal** for the `adm` operator. Choose the host before connecting. Commands run as root when you press Enter, without a second approval. The Harness terminal still runs inside the guest.

@@ -44,11 +44,9 @@ async fn lookup(query: &Query) -> io::Result<Message> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
         .map_err(|_| io::Error::other("DNS transaction ID generation failed"))?;
     let id = u16::from_be_bytes(id);
-    let mut request = Message::new();
-    request
-        .set_id(id)
-        .set_recursion_desired(true)
-        .add_query(query.clone());
+    let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+    request.metadata.recursion_desired = true;
+    request.add_query(query.clone());
     let request = request.to_vec().map_err(io::Error::other)?;
     // Read the host's configured resolvers again when DHCP or resolved changes them.
     let config = std::fs::read_to_string("/etc/resolv.conf")?;
@@ -59,10 +57,10 @@ async fn lookup(query: &Query) -> io::Result<Message> {
     });
     let matched = |bytes: Vec<u8>| {
         Message::from_vec(&bytes).ok().filter(|reply| {
-            reply.id() == id
-                && reply.message_type() == MessageType::Response
-                && reply.op_code() == OpCode::Query
-                && reply.queries() == std::slice::from_ref(query)
+            reply.metadata.id == id
+                && reply.metadata.message_type == MessageType::Response
+                && reply.metadata.op_code == OpCode::Query
+                && reply.queries.as_slice() == std::slice::from_ref(query)
         })
     };
     for server in servers.take(3) {
@@ -70,17 +68,17 @@ async fn lookup(query: &Query) -> io::Result<Message> {
         let response = tokio::time::timeout(TIMEOUT, async {
             let response = matched(exchange_udp(address, &request).await?)
                 .ok_or_else(|| io::Error::other("Unexpected DNS response"))?;
-            if !response.truncated() {
+            if !response.metadata.truncation {
                 return Ok(response);
             }
             matched(exchange_tcp(address, &request).await?)
-                .filter(|reply| !reply.truncated())
+                .filter(|reply| !reply.metadata.truncation)
                 .ok_or_else(|| io::Error::other("Unexpected DNS response over TCP"))
         })
         .await;
         if let Ok(Ok(response)) = response
             && matches!(
-                response.response_code(),
+                response.metadata.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             )
         {
@@ -99,7 +97,7 @@ pub async fn ipv4(host: &str) -> io::Result<(BTreeSet<Ipv4Addr>, Instant)> {
     loop {
         let requested = Instant::now();
         let reply = lookup(&Query::query(name.clone(), RecordType::A)).await?;
-        if reply.response_code() != ResponseCode::NoError {
+        if reply.metadata.response_code != ResponseCode::NoError {
             return Err(io::Error::other("Host DNS did not return IPv4 records"));
         }
         loop {
@@ -109,11 +107,11 @@ pub async fn ipv4(host: &str) -> io::Result<(BTreeSet<Ipv4Addr>, Instant)> {
             let mut addresses = BTreeSet::new();
             let mut alias = None;
             for rr in reply
-                .answers()
+                .answers
                 .iter()
-                .filter(|rr| rr.name() == &name && rr.dns_class() == DNSClass::IN)
+                .filter(|rr| rr.name == name && rr.dns_class == DNSClass::IN)
             {
-                match rr.data() {
+                match &rr.data {
                     RData::A(address) => {
                         addresses.insert(address.0);
                     }
@@ -121,14 +119,14 @@ pub async fn ipv4(host: &str) -> io::Result<(BTreeSet<Ipv4Addr>, Instant)> {
                     RData::CNAME(_) => return Err(io::Error::other("Multiple DNS CNAME targets")),
                     _ => continue,
                 }
-                let expires = requested + Duration::from_secs(u64::from(rr.ttl()));
+                let expires = requested + Duration::from_secs(u64::from(rr.ttl));
                 deadline =
                     Some(deadline.map_or(expires, |previous: Instant| previous.min(expires)));
             }
             match alias {
                 Some(target) if addresses.is_empty() => {
                     name = target;
-                    if !reply.answers().iter().any(|rr| rr.name() == &name) {
+                    if !reply.answers.iter().any(|rr| rr.name == name) {
                         break;
                     }
                 }
@@ -159,19 +157,18 @@ pub async fn blocked(names: &[String]) -> io::Result<(BTreeSet<Ipv4Addr>, Instan
 
 async fn answer(raw: &[u8], grant: &Grant, tcp: bool) -> Option<Vec<u8>> {
     let message = Message::from_vec(raw).ok()?;
-    let [query] = message.queries() else {
+    let [query] = message.queries.as_slice() else {
         return None;
     };
-    if message.message_type() != MessageType::Query || message.op_code() != OpCode::Query {
+    if message.metadata.message_type != MessageType::Query
+        || message.metadata.op_code != OpCode::Query
+    {
         return None;
     }
-    let mut response = Message::new();
-    response
-        .set_id(message.id())
-        .set_message_type(MessageType::Response)
-        .set_recursion_desired(true)
-        .set_recursion_available(true)
-        .add_query(query.clone());
+    let mut response = Message::new(message.metadata.id, MessageType::Response, OpCode::Query);
+    response.metadata.recursion_desired = message.metadata.recursion_desired;
+    response.metadata.recursion_available = true;
+    response.add_query(query.clone());
     let permitted = query.query_class() == DNSClass::IN
         && !matches!(
             query.query_type(),
@@ -184,24 +181,22 @@ async fn answer(raw: &[u8], grant: &Grant, tcp: bool) -> Option<Vec<u8>> {
     if permitted {
         match lookup(query).await {
             Ok(reply) => {
-                response.set_response_code(reply.response_code());
-                response.add_answers(reply.answers().iter().cloned());
-                response.add_name_servers(reply.name_servers().iter().cloned());
-                response.add_additionals(reply.additionals().iter().cloned());
+                response.metadata.response_code = reply.metadata.response_code;
+                response.answers = reply.answers;
+                response.authorities = reply.authorities;
+                response.additionals = reply.additionals;
             }
-            Err(_) => {
-                response.set_response_code(ResponseCode::ServFail);
-            }
+            Err(_) => response.metadata.response_code = ResponseCode::ServFail,
         }
     } else {
-        response.set_response_code(ResponseCode::Refused);
+        response.metadata.response_code = ResponseCode::Refused;
     }
     let bytes = response.to_vec().ok()?;
     if !tcp && bytes.len() > 512 {
-        response.take_answers();
-        response.take_name_servers();
-        response.take_additionals();
-        response.set_truncated(true);
+        response.answers.clear();
+        response.authorities.clear();
+        response.additionals.clear();
+        response.metadata.truncation = true;
         return response.to_vec().ok();
     }
     Some(bytes)

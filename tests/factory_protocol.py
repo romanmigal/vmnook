@@ -4,6 +4,7 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -13,6 +14,7 @@ import select
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import subprocess
 import sys
@@ -21,7 +23,7 @@ import termios
 import threading
 import time
 
-from gateway_protocol import check_gateway, contend_with_exclusive_lock, during_automatic_backup
+from gateway_protocol import check_gateway, contend_with_exclusive_lock, during_automatic_backup, expect_open
 
 release = Path(sys.argv[1]).resolve()
 
@@ -234,6 +236,7 @@ elif [ "$1" = stop ]; then
         fi
         exit 0 ;;
     esac
+    if test -f /tmp/fail-stop-after-save; then exit 1; fi
     /bin/busybox rm -f "/tmp/active-$2"
     /bin/busybox rm -f /proc/9/stat
 elif [ "$1" = start ]; then
@@ -296,6 +299,10 @@ elif [ "$1" = enable ]; then
         /bin/busybox touch "/tmp/enabled-$3" ;;
     esac
 elif [ "$1" = disable ]; then
+    if [ -f /tmp/missing-units ] && [ ! -f "/etc/systemd/system/$2" ]; then
+        printf 'Failed to disable unit: Unit file %s does not exist.\\n' "$2" >&2
+        exit 1
+    fi
     /bin/busybox rm -f "/tmp/enabled-$2"
     case "$2" in
     firecracker-network-*) test ! -f /tmp/fail-destroy ;;
@@ -653,6 +660,20 @@ esac""",
     assert b"fixture: access granted to detached" in transcript, transcript
     assert stat.S_IMODE(account_path.stat().st_mode) == 0o600
 
+    # Even without a policy file, a new disk must never inherit an old login.
+    saved_store = account_path.read_bytes()
+    accounts = json.loads(saved_store)
+    accounts["former"] = dict(accounts["fixture"], vms=["reused"])
+    account_path.write_text(json.dumps(accounts))
+    for args in (["create", "reused", "--template", image_path],
+                 ["host", "create-personal-vm", "reused", "33", image_path]):
+        result = run(*args)
+        assert result.returncode == 3 and "remaining Gateway access" in result.stderr, result
+        assert not (root / "srv/ssd/vms/reused").exists()
+        assert not policy_path.with_name("reused.json").exists()
+        assert json.loads(account_path.read_bytes()) == accounts
+    account_path.write_bytes(saved_store)
+
     def account_hash(password):
         account = json.loads(account_path.read_text())["fixture"]
         method, iterations, salt, digest = account["password_hash"].split("$")
@@ -762,13 +783,31 @@ esac""",
     result = run("host", "export-storage-nfs", "--refresh", "memberone")
     assert result.returncode == 0, result
     before_exports = (root / "etc/exports").read_bytes()
+    lock = root / "srv/ssd/vms/.provision.lock"
+    with lock.open() as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        with expect_open(lock):
+            waiting = subprocess.Popen([*public, "host", "refresh-installed-storage"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert waiting.poll() is None
+    stdout, stderr = waiting.communicate(timeout=10)
+    assert waiting.returncode == 0, (stdout, stderr)
+    refresh = ("host", "export-storage-nfs", "--refresh")
+    result = run(*refresh, env={**os.environ, "MEMBERS": "memberone"})
+    assert result.returncode == 0 and (root / "etc/exports").read_bytes() == before_exports, result
+    for members in (None, "", "   "):
+        env = dict(os.environ)
+        env.pop("MEMBERS", None)
+        if members is not None:
+            env["MEMBERS"] = members
+        result = run(*refresh, env=env)
+        assert result.returncode == 1 and "MEMBERS" in result.stderr, result
+        assert (root / "etc/exports").read_bytes() == before_exports
     result = run("host", "export-storage-nfs", "--refresh", "memberone", "memberone")
     assert result.returncode == 1 and "share a guest address" in result.stderr, result
     assert (root / "etc/exports").read_bytes() == before_exports
     result = run("host", "setup-ssd", env={**os.environ, "DEV": "/dev/null"})
     assert result.returncode == 1 and "no block device /dev/null" in result.stderr, result
-    result = run("host", "bench-vm-ssd", env={**os.environ, "VM": "detached"})
-    assert result.returncode == 1 and "unmanaged benchmark VM" in result.stderr, result
     result = run("host", "build-guest-template", "/srv/ssd/vms")
     assert result.returncode == 1 and "Output already exists" in result.stderr, result
     assert run("enroll", "testtwo").returncode == 0
@@ -848,14 +887,14 @@ esac""",
     pending_path = assigned_config.with_suffix(".setup")
     cert, key = gateway_dir / "host.crt", gateway_dir / "host.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
                     "-out", cert, "-keyout", key], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     cert.chmod(0o644)
     key.chmod(0o600)
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         origin = f"https://localhost:{reservation.getsockname()[1]}"
-    setup = ["gateway", "setup", assigned, "--user", "fixture", "--listen", "127.0.0.1", "--origin", origin]
+    setup = ["gateway", "setup", assigned, "--user", "fixture", "--listen", "127.0.0.1", "--port", "443"]
     for port_option in (("--port", "8440"), ("--origin", "https://localhost:8440")):
         reserved = run(*setup[:-2], *port_option)
         assert reserved.returncode == 3 and "Port 8440 is reserved" in reserved.stderr, reserved
@@ -881,11 +920,21 @@ esac""",
     interrupted = (root / "tmp/interrupted-gateway.setup").read_bytes()
     put(root, pending_path.relative_to(root), interrupted, 0o600)
     planned = json.loads(interrupted)["config"]
+    assert planned["origin"] == "https://127.0.0.1", planned
     assert "terminal_user" not in planned and planned["approval_user"] is None, planned
     try:
-        result = run(*setup)
+        result = run(*setup[:-2], "--origin", "https://127.0.0.1:443")
         assert result.returncode == 0 and not pending_path.exists(), result
         assert json.loads(assigned_config.read_bytes()) == planned
+        # A browser omits the default port in both Host and Origin.
+        conn = http.client.HTTPSConnection("127.0.0.1", context=ssl.create_default_context(cafile=str(cert)), timeout=10)
+        try:
+            conn.request("POST", "/login", b"username=fixture&password=" + password,
+                         {"Origin": "https://127.0.0.1", "Content-Type": "application/x-www-form-urlencoded"})
+            reply = conn.getresponse()
+            assert reply.status == 303 and reply.getheader("Set-Cookie"), reply.status
+        finally:
+            conn.close()
         ident = assigned_config.stat().st_ino
         result = run(*setup)
         assert result.returncode == 0 and assigned_config.stat().st_ino == ident, result
@@ -896,6 +945,7 @@ esac""",
     account_path.write_bytes(before_accounts)
     gateway_policy.write_bytes(before_policy)
 
+    setup[-2:] = ["--origin", origin.replace("localhost:", "LOCALHOST:0")]
     try:
         try:
             transcript = password_pty([*public, *setup], b"Gateway password: ", password)
@@ -919,7 +969,11 @@ esac""",
             lifecycle_path.write_bytes(before_lifecycle)
         original_config = assigned_config.read_bytes()
         try:
+            assigned_config.write_text(json.dumps({**configured, "origin": "https://other.example:8443"}))
+            result = run("access", "check")
+            assert result.returncode == 3 and "SAN does not cover" in result.stderr, result
             config = json.loads(original_config)
+            config["origin"] = setup[-1]
             config["terminal_user"] = "fixture"
             assigned_config.write_text(json.dumps(config))
             result = run(*setup)
@@ -1501,12 +1555,15 @@ exec /usr/local/bin/vmnook host vm-lifecycle rpc "$1"
             power[0] = "Running"
             result = run("cold-boot", assigned)
             assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: cold boot running\n"), result
-            # The watcher must yield before reconciling a paused process.
+            # Simulate systemd failing after a successful snapshot. The watcher
+            # must not reconcile this paused process ahead of a queued wake.
+            failure = root / "tmp/fail-stop-after-save"
+            failure.touch()
             with (registry.parent / "wake.lock").open("a") as waiter:
                 fcntl.flock(waiter, fcntl.LOCK_SH)
-                result = run("suspend", assigned, env=dict(os.environ, VMNOOK_TRIAL="resume14-fixture",
-                                                          VMNOOK_TEST_HOLD="resume14"))
-                assert result.returncode == 0, result
+                result = run("suspend", assigned)
+                assert result.returncode != 0, result
+                failure.unlink()
                 saved = registry.read_bytes()
                 assert json.loads(saved)["phase"] == "saved" and power[0] == "Paused"
                 assert run(*tick).returncode == 0
@@ -1918,10 +1975,24 @@ cat /tmp/model-response
     assert result.returncode == 1 and "systemctl disable" in result.stderr and assigned_vm.is_dir(), result
     assert assigned_policy.read_bytes() == before_destroy
     interruption.unlink()
+    registered = config.read_bytes()
     result = destruction(assigned)
     assert result.returncode == 0 and result.stdout.endswith(f"{assigned}: destroyed\n"), result
     assert not assigned_vm.exists() and assigned not in json.loads(config.read_text())["vms"]
     assert not assigned_policy.exists()
+    # Interruption after deleting the disk and policy but before publishing
+    # the updated registry. Refuse a new disk and let destroy finish cleanup.
+    config.write_bytes(registered)
+    for args in (["create", assigned, "--template", image_path],
+                 ["host", "create-personal-vm", assigned, "33", image_path]):
+        result = run(*args)
+        assert result.returncode == 3 and "remaining lifecycle registration" in result.stderr, result
+        assert not assigned_vm.exists()
+    missing = root / "tmp/missing-units"
+    missing.touch()
+    result = destruction(assigned)
+    missing.unlink()
+    assert result.returncode == 0 and assigned not in json.loads(config.read_text())["vms"], result
     assert kept_backup.read_bytes() == b"backup" and kept_share.read_bytes() == b"share"
     before_manifest = (archived / "manifest.json").read_bytes()
     before_network = (archived / "metadata/vm/network.sh").read_bytes()
@@ -1992,6 +2063,25 @@ cat /tmp/model-response
     }).encode(), 0o600)
     proxy_unit = units / "vmnook-model-proxy.service"
     firewall_unit = units / "vmnook-model-proxy-firewall.service"
+    original_config = proxy_config.read_bytes()
+    budgeted = json.loads(original_config)
+    budgeted["routes"]["fixture"].update(method="POST", path="/v1/chat/completions")
+    budgeted["budget"] = {
+        "monthly_usd": 1,
+        "prices": {"fixture": {"input": 1, "output": 1}},
+        "state": "/var/log/vmnook-model-proxy/budget.json",
+        "event_log": "/var/log/vmnook-model-proxy/events.jsonl",
+    }
+    for field in ("state", "event_log"):
+        invalid = dict(budgeted, budget={**budgeted["budget"], field: "/var/lib/other.json"})
+        proxy_config.write_text(json.dumps(invalid))
+        result = run(*proxy)
+        assert result.returncode == 1 and f"budget.{field}" in result.stderr, result
+        assert not proxy_unit.exists() and not firewall_unit.exists()
+    proxy_config.write_text(json.dumps(budgeted))
+    result = run(*proxy, "--dry-run")
+    assert result.returncode == 0 and not proxy_unit.exists(), result
+    proxy_config.write_bytes(original_config)
     result = run(*proxy, "--dry-run")
     assert result.returncode == 0 and not proxy_unit.exists(), result
     assert "synthetic-private-test-token" not in result.stdout + result.stderr

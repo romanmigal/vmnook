@@ -12,8 +12,6 @@ use crate::{
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, BufReader};
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -54,7 +52,7 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         }
     };
     if !args.get_flag("check") {
-        return match server::serve(&data, &host, port) {
+        return match server::serve(&data, &host, port, tls) {
             Ok(code) => Ok(code),
             Err(error) => {
                 eprintln!("model-proxy: {error}");
@@ -62,14 +60,14 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
             }
         };
     }
-    let tls = if tls { "on" } else { "off" };
+    let tls = if tls.is_some() { "on" } else { "off" };
     println!("config ok: listen={host}:{port} vms={vms} routes={routes} tls={tls}");
     Ok(0)
 }
 
 fn read_config(path: &Path) -> std::result::Result<Value, String> {
     let error = |action, error| format!("cannot {action} {}: {error}", path.display());
-    let file = File::open(path)
+    let file = platform::open_owned(path, 0, true)
         .map_err(|detail| error("read", platform::path_error(detail, path).message))?;
     let info = file
         .metadata()
@@ -83,7 +81,9 @@ fn read_config(path: &Path) -> std::result::Result<Value, String> {
     serde_json::from_slice(&data).map_err(|detail| error("parse", detail.to_string()))
 }
 
-fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool), String> {
+type Validated = (String, u16, usize, usize, Option<rustls::ServerConfig>);
+
+fn check(data: &Value) -> std::result::Result<Validated, String> {
     require(data.is_object(), "configuration must be a JSON object")?;
     let (host, port) = parse_listen(&data["listen"])?;
     let log = Path::new(text(&data["log"]).ok_or("log must be a non-empty path")?);
@@ -145,18 +145,19 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
             paths.insert(path),
             format!("route {name} repeats path {path}"),
         )?;
+        let method = route.get("method").map_or(Some("POST"), Value::as_str);
         if let Some(model) = route.get("managed_default_model") {
             require(
                 managed_vms
+                    && method.is_some_and(|method| method.eq_ignore_ascii_case("POST"))
                     && path == format!("{}/chat/completions", managed::PREFIX)
                     && matches!(
                         model.as_str(),
                         Some("deepseek-v4.1-flash" | "deepseek-flash")
                     ),
-                "managed_default_model is only supported for the managed chat route",
+                "managed_default_model is only supported for the managed chat POST route",
             )?;
         }
-        let method = route.get("method").map_or(Some("POST"), Value::as_str);
         require(
             method.is_some_and(|method| {
                 method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("GET")
@@ -187,6 +188,18 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
         require(
             remote.username().is_empty() && remote.password().is_none(),
             format!("route {name} upstream must not carry credentials"),
+        )?;
+        let loopback = remote
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        require(
+            remote.scheme() == "https" || loopback,
+            format!("route {name} upstream requires HTTPS outside literal loopback addresses"),
+        )?;
+        require(
+            remote.fragment().is_none(),
+            format!("route {name} upstream must not have a fragment"),
         )?;
         headers(&route["headers"], &format!("route {name} headers"))?;
         if !route["forward"].is_null() {
@@ -260,13 +273,11 @@ fn check(data: &Value) -> std::result::Result<(String, u16, usize, usize, bool),
             }
         }
     }
-    if let Some((cert, key)) = tls {
-        check_tls(cert, key)?;
-    }
+    let tls = tls.map(|(cert, key)| check_tls(cert, key)).transpose()?;
     if let Some((_, state)) = budget {
-        check_state(&state)?;
+        budget::read_state(&state)?;
     }
-    Ok((host.into(), port, vms.len(), routes.len(), tls.is_some()))
+    Ok((host.into(), port, vms.len(), routes.len(), tls))
 }
 
 fn parse_listen(value: &Value) -> std::result::Result<(&str, u16), String> {
@@ -341,7 +352,7 @@ fn tls_paths(value: &Value) -> std::result::Result<Option<(&Path, &Path)>, Strin
     Ok(Some((path("cert")?, path("key")?)))
 }
 
-fn check_tls(cert: &Path, key: &Path) -> std::result::Result<(), String> {
+fn check_tls(cert: &Path, key: &Path) -> std::result::Result<rustls::ServerConfig, String> {
     let open = |path: &Path, name, private| {
         let unreadable = |error| {
             format!(
@@ -349,12 +360,9 @@ fn check_tls(cert: &Path, key: &Path) -> std::result::Result<(), String> {
                 platform::path_error(error, path).message
             )
         };
-        let file = File::open(path).map_err(unreadable)?;
+        let file = platform::open_owned(path, if private { 0 } else { 0o022 }, private)
+            .map_err(unreadable)?;
         let info = file.metadata().map_err(unreadable)?;
-        require(
-            info.is_file(),
-            format!("tls.{name} must be a regular file: {}", path.display()),
-        )?;
         let mode = info.mode() & 0o7777;
         if private {
             require(
@@ -362,24 +370,10 @@ fn check_tls(cert: &Path, key: &Path) -> std::result::Result<(), String> {
                 format!("tls.{name} must have mode 0600, not {mode:04o}"),
             )?;
         }
-        Ok::<_, String>(BufReader::new(file))
+        Ok::<_, String>(file)
     };
-    let (mut cert, mut key) = (open(cert, "cert", false)?, open(key, "key", true)?);
-    let invalid = |error: &dyn std::fmt::Display| format!("tls cert/key cannot be loaded: {error}");
-    let certs = rustls_pemfile::certs(&mut cert)
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(|error| invalid(&error))?;
-    let key = rustls_pemfile::private_key(&mut key)
-        .map_err(|error| invalid(&error))?
-        .ok_or("tls cert/key cannot be loaded: no private key")?;
-    #[allow(deprecated)]
-    rustls::ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-        .with_safe_default_protocol_versions()
-        .map_err(|error| invalid(&error))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|error| invalid(&error))?;
-    Ok(())
+    crate::gateway::tls(open(cert, "cert", false)?, open(key, "key", true)?)
+        .map_err(|error| format!("tls cert/key cannot be loaded: {}", error.message))
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -481,15 +475,6 @@ fn parse_budget<'a>(
     Ok(Some((prices, state)))
 }
 
-fn check_state(path: &Path) -> std::result::Result<(), String> {
-    let Some(state) = platform::optional_json(path)
-        .map_err(|error| format!("budget state cannot be read: {}", error.message))?
-    else {
-        return Ok(());
-    };
-    validate_state(&state)
-}
-
 fn validate_state(state: &Value) -> std::result::Result<(), String> {
     require(state.is_object(), "budget state must be an object")?;
     let money = ["limit_usd", "spent_usd", "reserved_usd", "held_usd"];
@@ -515,12 +500,13 @@ fn validate_state(state: &Value) -> std::result::Result<(), String> {
 }
 
 pub(crate) fn load_model_policy(path: &Path) -> Result<Option<(String, JsonMap)>> {
-    if !path.exists() {
-        return Ok(None);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(platform::path_error(error, path)),
+        Ok(_) => (),
     }
-    let data = platform::read_json(path).map_err(|error| {
-        Failure::refused(format!("Cannot read host proxy policy: {}", error.message))
-    })?;
+    let data = read_config(path)
+        .map_err(|error| Failure::refused(format!("Cannot read host proxy policy: {error}")))?;
     let models = &data["models"];
     if models.is_null() {
         return Ok(None);

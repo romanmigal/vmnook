@@ -4,7 +4,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions, create_dir_all};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -24,8 +24,9 @@ pub(super) fn append(path: &Path) -> io::Result<File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("expected regular log file"));
+    let info = file.metadata()?;
+    if !info.is_file() || info.uid() != unsafe { libc::geteuid() } || info.nlink() != 1 {
+        return Err(io::Error::other("expected a single owned log file"));
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -66,6 +67,35 @@ pub(super) struct Budget {
     prices: Value,
 }
 
+pub(super) fn read_state(path: &Path) -> Result<Option<Value>, String> {
+    let file = match platform::open_owned(path, 0o077, true) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("budget state cannot be read safely".into()),
+    };
+    let bytes =
+        platform::read_bounded(file, 64 << 10).map_err(|_| "budget state cannot be read")?;
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| "budget state cannot be read")?;
+    super::validate_state(&data)?;
+    let valid = data["period"].as_str().is_some_and(|period| {
+        let bytes = period.as_bytes();
+        bytes.len() == 7
+            && bytes[4] == b'-'
+            && bytes[..4].iter().all(u8::is_ascii_digit)
+            && period[5..]
+                .parse::<u8>()
+                .is_ok_and(|month| (1..=12).contains(&month))
+    });
+    if !valid
+        || !data["requests"].is_u64()
+        || !data["warnings"].is_u64()
+        || !data["warning_sent"].is_boolean()
+    {
+        return Err("budget state fields are invalid".into());
+    }
+    Ok(Some(data))
+}
+
 impl Budget {
     pub(super) fn open(config: &Value, log: &Path, now: Timestamp) -> Result<Option<Self>, String> {
         let Some((_, path)) = parse_budget(config, log)? else {
@@ -81,39 +111,8 @@ impl Budget {
         ));
         let lock = platform::lock_file(&lock_path, libc::LOCK_EX | libc::LOCK_NB, true)
             .map_err(|_| "budget state lock is unavailable")?;
-        let file = match platform::open_owned(&path, 0o077, true) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err("budget state cannot be read safely".into()),
-        };
         let monthly = number(&config["monthly_usd"]).unwrap();
-        let data = match file {
-            Some(file) => {
-                let bytes = platform::read_bounded(file, 64 << 10)
-                    .map_err(|_| "budget state cannot be read")?;
-                let data: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| "budget state cannot be read")?;
-                super::validate_state(&data)?;
-                let valid = data["period"].as_str().is_some_and(|period| {
-                    let bytes = period.as_bytes();
-                    bytes.len() == 7
-                        && bytes[4] == b'-'
-                        && bytes[..4].iter().all(u8::is_ascii_digit)
-                        && period[5..]
-                            .parse::<u8>()
-                            .is_ok_and(|month| (1..=12).contains(&month))
-                });
-                if !valid
-                    || !data["requests"].is_u64()
-                    || !data["warnings"].is_u64()
-                    || !data["warning_sent"].is_boolean()
-                {
-                    return Err("budget state fields are invalid".into());
-                }
-                data
-            }
-            None => new_state(&period(&zone, now), monthly),
-        };
+        let data = read_state(&path)?.unwrap_or_else(|| new_state(&period(&zone, now), monthly));
         let events = config["event_log"]
             .as_str()
             .map(PathBuf::from)
@@ -408,6 +407,18 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_log_does_not_change_permissions_through_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let alias = dir.path().join("usage.jsonl");
+        std::fs::write(&original, b"example").unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        assert!(append(&alias).is_err());
+        assert_eq!(original.metadata().unwrap().mode() & 0o777, 0o644);
+    }
+
+    #[test]
     fn a_clock_rollback_cannot_reopen_a_spent_month() {
         let dir = tempfile::tempdir().unwrap();
         let now = "2026-03-01T00:00:01Z".parse().unwrap();
@@ -416,6 +427,9 @@ mod tests {
         let hold = ledger
             .reserve("vm", Some("model"), 900, 1, "a", now)
             .unwrap();
+        // Other tests fork in parallel and can briefly inherit this descriptor
+        // before exec. Explicitly end this test's lock before simulating restart.
+        platform::flock(&ledger._lock, libc::LOCK_UN).unwrap();
         drop(ledger);
         let ledger = budget(dir.path(), earlier);
         for ts in [earlier, now] {

@@ -32,24 +32,17 @@ def ask(cfg, target, task):
     return raw.decode("utf-8")
 
 
-def unique_fields(pairs):
-    fields = dict(pairs)
-    c.require(len(fields) == len(pairs), INVALID)
-    return fields
-
-
 def parse(target, text):
     # Parse at the operator's end, even when a paired controller ran Harness.
     # Never extract executable text from prose, code fences or mixed replies.
     try:
-        answer = json.loads(text, object_pairs_hook=unique_fields)
+        answer = json.loads(text, object_pairs_hook=c.unique_fields)
         c.require(isinstance(answer, dict), INVALID)
         if set(answer) == {"hint"}:
             c.checked_text(answer["hint"], "hint")
         else:
             c.require(set(answer) == {"host", "command"} and answer["host"] == target, INVALID)
-            command = c.script(answer["command"])
-            c.require("\n" not in command, INVALID)
+            c.script(answer["command"])
         return answer
     except (ValueError, TypeError, RecursionError):
         raise ValueError(INVALID) from None

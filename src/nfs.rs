@@ -414,7 +414,7 @@ pub(crate) fn publish_exports(
             START | END => return Err(Failure::failed("Unbalanced managed exports markers")),
             _ if !inside => {
                 let export = line.split_whitespace().next();
-                if !export.is_some_and(|path| path.trim_end_matches('/') == share_path) {
+                if export.is_none_or(|path| path.trim_end_matches('/') != share_path) {
                     lines.push(line);
                 }
             }

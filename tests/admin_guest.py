@@ -2,6 +2,7 @@
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -73,11 +74,12 @@ class AdminGuestTests(unittest.TestCase):
                 request.parse("alpha", json.dumps({"host": "alpha", "command": line}))
 
     def test_controller_sends_only_one_ask_and_bounds_the_answer(self):
-        cfg = {"role": "controller", "disk": SOURCE.stat().st_ino}
         with (
-            mock.patch.object(c, "ADMIN_DISK", SOURCE),
+            tempfile.NamedTemporaryFile() as disk,
+            mock.patch.object(c, "ADMIN_DISK", Path(disk.name)),
             mock.patch.object(c, "call", return_value=b'{"host":"alpha","command":"id"}') as call,
         ):
+            cfg = {"role": "controller", "disk": Path(disk.name).stat().st_ino}
             result = peers.suggest(cfg, "alpha", "show identity")
             self.assertEqual(result["command"], "id")
             self.assertEqual(call.call_count, 1)

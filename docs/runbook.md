@@ -55,6 +55,8 @@ Use this runbook to operate, update and recover an installed host. Examples use 
 
 Follow the [quick setup guide](quick-setup-guide.md) to prepare the host, install VMNook and verify the first workspace.
 
+The installer accepts only HTTPS downloads and HTTPS redirects and ignores local curl configuration files. It checks the archive against the size and SHA-256 digest in the release manifest. Both files come from the same release. Use only a trusted release and installer. Keep local `--bundle-dir` assets under the same controls.
+
 ### VMNook CLI and movable slots
 
 > **When to use**
@@ -104,7 +106,7 @@ Skip slot release if the VM is unassigned. The CLI shows the disk path and asks 
 
 In `vmadm`, review the line and press Enter. Wait for the command's own prompt, verify the disk path and type the name in the same terminal. An empty or incorrect name cancels removal. If you see `Destroy cancelled`, check `sudo vmnook status demo` on the target. Stopping the VM and releasing the slot are separate changes and remain in effect. If the VM is stopped, has no active snapshot and has no slot, resume with only `sudo vmnook destroy demo` when you intend to delete the disk.
 
-Starting with v0.2.13, a new VM can reuse the name of a deleted VM with a different class. If an earlier release left a valid policy file behind, `create` checks for existing registration and Gateway access before retiring it. The new VM gets a fresh policy epoch.
+A new VM can reuse a deleted VM's name with a different class. Before creating a disk, VMNook checks for a lifecycle registration, Gateway accounts, configuration and unfinished setup for that name, even if the old policy is gone. If a previous removal was interrupted, verify that you still intend to remove the old VM and rerun `sudo vmnook destroy demo` with its exact name. This can finish removing a registration even when the disk and service files are already gone. For remaining Gateway access, review `sudo vmnook access list` and the matching files under `/etc/harness-gateway/`. A valid orphaned policy can be retired only after the account store and lifecycle registration have been checked. The new VM gets a fresh policy epoch.
 
 If a previous attempt already created a disk and stopped at `policy mismatch`, the upgrade keeps that disk. Check `sudo vmnook status demo`, `sudo vmnook policy status demo` and `sudo vmnook access list --vm demo`. Verify the class, outbound rules and grants. Only for a stopped VM with the intended settings and no snapshots, run `sudo vmnook policy bump demo` followed by `sudo vmnook enroll demo`. For an interrupted administrator setup, substitute `adm` for `demo` and then rerun `sudo vmnook admin setup`.
 
@@ -142,7 +144,9 @@ The Gateway allows 10 seconds to read HTTP/1 request headers during normal opera
 >
 > You administer an existing VMNook host and need to upgrade the controller manually, with a rollback path.
 
-Schedule a maintenance window and place the verified ARM64 ELF at `/root/vmnook-stage`. A suspended guest must first resume and shut down under its current controller. Wait for any backup or slot transaction to finish and run the read-only preflight.
+Schedule a maintenance window and place the verified ELF for the host architecture at `/root/vmnook-stage`. A suspended guest must first resume and shut down under its current controller. Wait for any backup or slot transaction to finish and run the read-only preflight.
+
+Check free space on the SSD before upgrading. The rollback journal keeps both the old and migrated disks. Allow twice the allocated size of all guest disks plus the largest disk for temporary replacement, space for the new binaries and a 64 MiB reserve. Use `du -h /srv/ssd/vms/*/rootfs.ext4` to see allocated sizes and `df -h /srv/ssd` for free space. Preflight estimates these requirements again under lock before preparing the journal. If a failed migration reports a retained preparation directory, check for a mounted guest filesystem there before handling the directory.
 
 ```bash
 sudo /root/vmnook-stage host install-vmnook-entry --upgrade --dry-run
@@ -690,7 +694,7 @@ sudo vmnook backup list demo --from /mnt/backup
 
 **Restore a scratch copy.** Restore the selected disk and metadata to `/srv/restore/demo` for inspection, without installing live systemd units.
 
-Use this to test the actual backup before moving the working VM aside. A generation can appear in `backup list` even if one of its disk chunks is missing or damaged. During the scratch restore, VMNook checks the sizes and SHA-256 checksums of the stored disk chunks, verifies the archived configuration files against the manifest and reconstructs `rootfs.ext4`. A successful restore confirms that the disk and metadata can be recovered. Check that Linux boots, Harness opens and shared folders are accessible after starting the restored VM.
+Use this to test the actual backup before moving the working VM aside. A generation can appear in `backup list` even if one of its disk chunks is missing or damaged. During the scratch restore, VMNook checks the sizes and SHA-256 checksums of the stored disk chunks, verifies the archived configuration files against the manifest and reconstructs `rootfs.ext4`. Both scratch and live restores require the archived VM name to match, a Firecracker root drive, and a stopped lifecycle record with no active memory snapshot. If one of these checks fails, leave the original disk in place and verify another generation. Check that Linux boots, Harness opens and shared folders are accessible after starting the restored VM.
 
 ```bash
 sudo vmnook backup restore demo --name before-update \
@@ -1015,7 +1019,7 @@ Setup shows the existing VM class, phase and slot and warns that member VMs may 
 
 ### Connect another host
 
-**Shared `adm`.** Use two local consoles or terminal sessions. On the second host, run setup and choose `2 Connect to an existing controller`. If prompted, choose the LAN or VPN IPv4 address the controller can reach. It installs the client, prints the local public identity and SHA-256 fingerprint, asks for the controller identity, and then asks for the controller's trusted Gateway operator and Linux `sudo` user (defaults `adm` and `root`).
+**Shared `adm`.** Use two local consoles or terminal sessions. On the second host, run setup and choose `2 Connect to an existing controller`. If prompted, choose the LAN or VPN IPv4 address the controller can reach. It installs the client, prints the local public identity and SHA-256 fingerprint, asks for the controller identity, and then asks for the controller's trusted Gateway operator and Linux `sudo` user (defaults `adm` and `root`). Enter the exact Gateway login, including any `@` in the account name. The Linux username is separate.
 
 ```bash
 sudo vmnook admin setup
@@ -1071,6 +1075,8 @@ sudo vmnook admin disable
 
 After confirmation, disable sets the role to `disabled`, removes all peers, rotates the grant, stops `vmnook-admin-peers.service` and moves a managed `vmadm` client into `/etc/vmnook/admin/`. It retains the VM and its data and tries to clear the guest alias list. If the disk is unavailable, the retained list is inactive. The host requests reciprocal revocation from each peer. Check the warning above for offline peers. To configure the host again later, run `sudo vmnook admin setup`.
 
+If the service fails to stop or the client cannot be moved, correct the reported problem and rerun `sudo vmnook admin disable`. A disabled role still allows local cleanup to finish. During `vmnook uninstall`, the installer leaves the inactive alias list in the suspended guest. If disabling administration fails, the installer tries to restore the storage mount and paused services. Revoked grants stay revoked. Resolve the error and retry the uninstall.
+
 For a single connection, run `admin unpair NAME`. Revocation or grant rotation terminates active terminal sessions and invalidates pending CLI scripts. Inspect any interrupted work before retrying.
 
 ### Update admin components
@@ -1081,7 +1087,7 @@ Use the same VMNook release on the controller and nodes. Before sending a task o
 sudo vmnook admin setup
 ```
 
-Rerunning setup on an existing controller adopts the configured `adm` VM, refreshes `/usr/local/bin/vmadm`, the `/vmadm` skill and its command reference, and preserves peer connections and settings. Setup rotates the local grant, so request a fresh preview for any pending or previously approved script. A locally modified `/vmadm` skill is backed up in the guest under `~/.dsh/` before replacement and setup asks first. A custom `/usr/local/bin/vmadm` that differs is backed up in `/etc/vmnook/admin/vmadm.backup-*` after confirmation; a previously managed client is replaced directly.
+Rerunning setup on an existing controller adopts the configured `adm` VM, refreshes `/usr/local/bin/vmadm`, the `/vmadm` skill and its command reference, and preserves peer connections and settings. Setup rotates the local grant, so request a fresh preview for any pending or previously approved script. If the local `/vmadm` skill was modified or its `.vmnook.json` marker is missing or unreadable, setup asks before replacing it and saves the previous directory under `~/.dsh/vmadm-backup-*`. A custom `/usr/local/bin/vmadm` that differs is backed up in `/etc/vmnook/admin/vmadm.backup-*` after confirmation; a previously managed client is replaced directly.
 
 On each node, rerun setup to refresh its `vmadm` client and restart the peer service:
 
@@ -1152,7 +1158,9 @@ A bundle contains `template.ext4.gz`, `template.json`, `vmlinux`, `versions.txt`
 >
 > A VM already has the software and model profile you want to reuse in new workspaces.
 
-Use a trusted, enrolled VM with no active snapshot and enough disk space. Capture needs at least 13 GiB free. It keeps software and a sanitized model profile and leaves out user files, keys and sessions.
+Use a trusted, enrolled VM with no active snapshot and enough disk space. Capture needs at least 13 GiB free. It keeps software and a sanitized model profile and leaves out user home directories and sessions.
+
+Inspect the profile before capture. The status reader, template checker and capture tool reject YAML anchors, aliases and explicit tags. Capture removes recognized credential fields at every level of `cordis.patch.yml`, including `Authorization`, `access_token` and `clientSecret`. Secrets in arbitrary values or custom fields can survive. Remove them at the source and verify the resulting template before sharing it.
 
 ```bash
 sudo vmnook stop demo

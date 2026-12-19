@@ -37,6 +37,11 @@ with tempfile.TemporaryDirectory() as temporary:
             log = root / "var/log/vmnook-alerts.jsonl"
             assert log.read_text() == '{"a": 1, "b": 2}\n'
             assert stat.S_IMODE(log.stat().st_mode) == 0o600
+            link = root / "log-link"
+            link.hardlink_to(log)
+            assert send("POST", "/alert", b'{}') == 500
+            assert link.read_bytes() == b'{"a": 1, "b": 2}\n'
+            link.unlink()
 
             vm = root / "srv/ssd/vms/watchme"
             vm.mkdir(parents=True)

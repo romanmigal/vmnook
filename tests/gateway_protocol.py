@@ -491,7 +491,9 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                     assert request()[0] == 303
                     power = "/_vmnook/power"
                     assert request(path=power)[0] == 401
+                    assert request(path="/login")[1]["referrer-policy"] == "same-origin"
                     assert request(path="/login", headers={"Host":"wrong.test"})[0] == 421
+                    assert request("POST", "/login", headers={"Origin":origin,"origin":origin})[0] == 403
                     assert request("POST", "/login", headers={"Origin":"https://wrong.test"})[0] == 403
                     check_portal()
                     status, headers, _ = sign_in()

@@ -66,7 +66,9 @@ def atomic(path, content, mode=0o600):
 
 def save(cfg):
     cfg["grant"] = secrets.token_hex(16)
-    atomic(c.CONFIG, json.dumps(cfg).encode())
+    payload = json.dumps(cfg).encode()
+    c.require(len(payload) <= c.CONFIG_LIMIT, "Administrator configuration exceeds 128 KiB")
+    atomic(c.CONFIG, payload)
 
 
 def publish_hosts(cfg, clear=False):
@@ -98,7 +100,7 @@ def run(*args):
 
 
 def service(cfg):
-    if cfg["peers"]:
+    if cfg["role"] != "disabled" and cfg["peers"]:
         c.require(
             not UNIT.is_symlink() and (not UNIT.exists() or UNIT.read_text() == SERVICE),
             "Existing admin service is not managed by VMNook",
@@ -126,7 +128,7 @@ def revoke_from_peer(name, certificate, conn):
                 run("systemctl", "disable", "--now", "--no-block", UNIT.name)
 
 
-def disconnect(cfg, names, disable=False):
+def disconnect(cfg, names, disable=False, *, update_guest=True):
     # Revoke locally even when the peer has gone offline.
     old = dict(cfg, peers=cfg["peers"].copy())
     for name in names:
@@ -143,7 +145,8 @@ def disconnect(cfg, names, disable=False):
                 f"Access revoked locally. On {name} verify or run: sudo vmnook admin unpair {cfg['name']}"
             )
     service(cfg)
-    publish_hosts(old if disable else cfg, clear=disable)
+    if update_guest:
+        publish_hosts(old if disable else cfg, clear=disable)
 
 
 def pair(cfg):
@@ -153,8 +156,8 @@ def pair(cfg):
     address = cfg.get("address") or address_choice()
     private = c.ROOT / "host.key"
     public = c.ROOT / "host.crt"
-    if not public.exists():
-        c.require(not private.exists(), "Incomplete peer identity. Recover host.crt first.")
+    if not os.path.lexists(public):
+        c.require(not os.path.lexists(private), "Incomplete peer identity. Recover host.crt first.")
         run(
             "openssl",
             "req",
@@ -176,22 +179,24 @@ def pair(cfg):
             "-out",
             str(public),
         )
-    der = ssl.PEM_cert_to_DER_cert(public.read_text())
+    with c.checked_file(public, 0o022) as source:
+        pem = source.read(1024 * 1024 + 1)
+    c.require(len(pem) <= 1024 * 1024, "Peer PEM file too large")
+    der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
     print("Public identity to paste on the other host:")
     print(peers.encode_identity(cfg["name"], address, der))
     print("Local SHA-256:", peers.identity(der))
     name, peer = peers.decode_identity(choose("Other host's public identity"))
     other = bytes.fromhex(peer["certificate"])
     c.require(
-        name != cfg["name"]
-        and name not in cfg["peers"]
+        name.lower() not in {alias.lower() for alias in c.hosts(cfg)}
         and der != other
-        and all(p["certificate"] != peer["certificate"] for p in cfg["peers"].values()),
+        and all(bytes.fromhex(p["certificate"]) != other for p in cfg["peers"].values()),
         "Duplicate host name or identity",
     )
     print(f"Peer {name} at {peer['address']}:{peers.PORT}. SHA-256: {peers.identity(other)}")
     if cfg["role"] == "node":
-        cfg["operator"] = c.checked(choose("Trusted controller Gateway operator", "adm"), c.NAME)
+        cfg["operator"] = c.checked(choose("Trusted controller Gateway operator", "adm"), c.GATEWAY_USER)
         cli = c.checked(choose("Trusted controller Linux sudo user", "root"), c.NAME)
         cfg["allow"] = ["web:" + cfg["operator"], "cli:" + cli]
         print("The controller Gateway operator can open an interactive root terminal here.")
@@ -291,18 +296,18 @@ def plan_create(cfg, name, host, kind, user):
         "Invalid or reserved VM name",
     )
     c.require(kind in ("member", "test", "service"), "Invalid class")
-    c.require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}", user), "Invalid Gateway user")
+    c.require(c.GATEWAY_USER.fullmatch(user), "Invalid Gateway user")
     if any(v["name"] == name for v in json.loads(c.call(["list", "--json"]))):
         print(f"{name} already exists on {host}. No creation commands generated.")
         print(c.call(["status", name]).decode().strip())
         return 1
     directory = c.ACCOUNTS.parent
     c.require(
-        not any((directory / (name + ext)).exists() for ext in (".json", ".setup")),
+        not any(os.path.lexists(directory / (name + ext)) for ext in (".json", ".setup", ".json.setup")),
         "Gateway configuration already exists. Inspect it before creating this VM.",
     )
-    if c.ACCOUNTS.exists():
-        accounts = json.loads(c.ACCOUNTS.read_bytes())
+    if os.path.lexists(c.ACCOUNTS):
+        accounts = c.private_json(c.ACCOUNTS)
         c.require(
             not any(name in account["vms"] for account in accounts.values()),
             "Gateway accounts still have access to this VM name. Inspect their grants first.",
@@ -350,7 +355,11 @@ def gateway_plan(current):
     if pending.exists():
         plan = json.loads(pending.read_bytes())
         gateway = plan["config"]
-        return [plan["user"], gateway["listen"], gateway["origin"]], reserved
+        # A saved HTTPS origin omits the default port. The CLI requires it.
+        origin = gateway["origin"]
+        if urlsplit(origin).port is None:
+            origin += ":443"
+        return [plan["user"], gateway["listen"], origin], reserved
     if current.get("gateway_url"):
         config = json.loads((directory / "adm.json").read_bytes())
         primary = configs[0]
@@ -371,7 +380,7 @@ def gateway_plan(current):
         port.isdigit() and 1 <= int(port) <= 65535 and int(port) not in (reserved, 8440),
         "Choose a valid HTTPS port other than the shared sign-in port",
     )
-    origin = "https://" + hostname + (":" + str(int(port)) if int(port) != 443 else "")
+    origin = f"https://{hostname}:{int(port)}"
     c.require(
         all(int(port) != (urlsplit(d["origin"]).port or 443) for d in configs),
         "Gateway port already configured",
@@ -514,7 +523,7 @@ def controller(cfg):
     cfg.update(
         operator=operator,
         account=account_stamp,
-        disk=Path(current["disk"]).stat().st_ino,
+        disk=c.disk_inode(Path(current["disk"])),
     )
     install_client(cfg)
     save(cfg)
@@ -544,7 +553,7 @@ def manage(verb, args):
 
 
 def manage_locked(verb, args):
-    cfg = json.loads(c.CONFIG.read_text()) if c.CONFIG.exists() else {}
+    cfg = c.private_json(c.CONFIG, c.CONFIG_LIMIT) if os.path.lexists(c.CONFIG) else {}
     if verb == "status":
         print("Role:", cfg.get("role", "disabled"), "Host:", cfg.get("name", "-"))
         print(
@@ -557,11 +566,17 @@ def manage_locked(verb, args):
             print("Controller grants:", ", ".join(cfg["allow"]))
         return
     if verb == "disable":
-        if not cfg or cfg["role"] == "disabled":
+        if not cfg:
             return
-        if not args:
-            confirm("Revoke administration, disconnect all peers and retain the guest?")
-        disconnect(cfg, list(cfg["peers"]), disable=True)
+        if cfg["role"] == "disabled":
+            # Revocation is durable even if systemctl or the client move failed.
+            service(cfg)
+        else:
+            uninstall = args == ["--uninstall"]
+            if not uninstall:
+                confirm("Revoke administration, disconnect all peers and retain the guest?")
+            # The installer has already suspended guests and detached storage.
+            disconnect(cfg, list(cfg["peers"]), disable=True, update_guest=not uninstall)
         if cfg.get("client") and cfg["client"] == client_hash():
             shutil.move(CLIENT, c.ROOT / ("vmadm.disabled-" + str(time.time_ns())))
         return

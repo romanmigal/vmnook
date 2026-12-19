@@ -320,7 +320,7 @@ fn seed_profile(source: &Path, tree: &Path, user: &str) -> Result<()> {
                     "Unsupported Harness profile YAML, tags or duplicate keys",
                 ));
             }
-            let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&bytes)
+            let mut yaml: yaml_serde::Value = yaml_serde::from_slice(&bytes)
                 .map_err(|_| Failure::refused("Unsupported Harness web profile"))?;
             let entries = yaml
                 .as_sequence()
@@ -329,7 +329,7 @@ fn seed_profile(source: &Path, tree: &Path, user: &str) -> Result<()> {
             for entry in entries {
                 let id = entry
                     .get("id")
-                    .and_then(serde_yaml_ng::Value::as_str)
+                    .and_then(yaml_serde::Value::as_str)
                     .filter(|id| ids.insert(*id))
                     .ok_or_else(|| Failure::refused("Unsupported Harness profile structure"))?;
                 if id == "agent-default-model" {
@@ -337,7 +337,7 @@ fn seed_profile(source: &Path, tree: &Path, user: &str) -> Result<()> {
                         if !entry
                             .get("config")
                             .and_then(|value| value.get(key))
-                            .and_then(serde_yaml_ng::Value::as_str)
+                            .and_then(yaml_serde::Value::as_str)
                             .is_some_and(|value| {
                                 !value.is_empty() && !value.chars().any(char::is_control)
                             })
@@ -348,25 +348,13 @@ fn seed_profile(source: &Path, tree: &Path, user: &str) -> Result<()> {
                 }
             }
             strip_keys(&mut yaml);
-            bytes = serde_yaml_ng::to_string(&yaml)
+            bytes = yaml_serde::to_string(&yaml)
                 .map_err(|_| Failure::refused("Unsupported Harness web profile"))?
                 .into_bytes();
             model = true;
         } else {
-            let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-            if [
-                "apikey",
-                "api_key",
-                "api-key",
-                "token",
-                "secret",
-                "password",
-                "cookie",
-                "x-opencode-session",
-            ]
-            .iter()
-            .any(|key| lower.contains(key))
-            {
+            let lower = normalize(&String::from_utf8_lossy(&bytes));
+            if CREDENTIAL_FIELDS.iter().any(|key| lower.contains(key)) {
                 return Err(Failure::refused(format!(
                     "Potential secret in profile file: {}",
                     name.to_string_lossy()
@@ -393,29 +381,42 @@ fn seed_profile(source: &Path, tree: &Path, user: &str) -> Result<()> {
     Ok(())
 }
 
-fn strip_keys(value: &mut serde_yaml_ng::Value) {
+// Match credential names across provider-specific prefixes and naming styles.
+const CREDENTIAL_FIELDS: &[&str] = &[
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passphrase",
+    "cookie",
+    "cookies",
+    "xopencodesession",
+    "authorization",
+    "privatekey",
+    "sessionkey",
+];
+
+fn normalize(key: &str) -> String {
+    key.chars()
+        .filter(|ch| !matches!(ch, '-' | '_' | ' '))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn strip_keys(value: &mut yaml_serde::Value) {
     match value {
-        serde_yaml_ng::Value::Mapping(fields) => {
+        yaml_serde::Value::Mapping(fields) => {
             fields.retain(|key, _| {
                 !key.as_str().is_some_and(|key| {
-                    matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "apikey"
-                            | "api_key"
-                            | "api-key"
-                            | "token"
-                            | "secret"
-                            | "password"
-                            | "cookie"
-                            | "x-opencode-session"
-                    )
+                    let name = normalize(key);
+                    CREDENTIAL_FIELDS.iter().any(|field| name.ends_with(field))
                 })
             });
             for (_, entry) in fields.iter_mut() {
                 strip_keys(entry);
             }
         }
-        serde_yaml_ng::Value::Sequence(entries) => entries.iter_mut().for_each(strip_keys),
+        yaml_serde::Value::Sequence(entries) => entries.iter_mut().for_each(strip_keys),
         _ => (),
     }
 }

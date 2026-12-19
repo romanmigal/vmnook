@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1120" height="592" viewBox="0 0 1120 592" role="img" aria-labelledby="title description">
+  <title id="title">Shared administration with one adm VM and two paired nodes</title>
+  <desc id="description">The unprivileged adm VM on the controller suggests a command to the operator.
+    In the browser, the operator selects worker-1 and runs vmnook start demo. The portal forwards
+    the terminal session over mutual TLS on TCP port 18444. The root shell on worker-1 starts its
+    own demo VM. Terminal output returns to the operator. The controller and worker-2 are alternative
+    targets. The adm guest has no direct access to other VMs or to the host terminals.</desc>
+  <defs>
+    <marker id="active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#0f766e"/>
+    </marker>
+    <marker id="other" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#64748b"/>
+    </marker>
+    <marker id="suggest" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#9c5e19"/>
+    </marker>
+    <g id="server" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <rect x="1" y="1" width="32" height="11" rx="3"/>
+      <rect x="1" y="17" width="32" height="11" rx="3"/>
+      <path d="M7 6.5h1m0 16H7m11-16h9m-9 16h9"/>
+    </g>
+    <g id="vm" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.8">
+      <path d="M12 1 23 7v12l-11 6-11-6V7Z M1 7l11 6 11-6M12 13v12"/>
+    </g>
+    <g id="terminal" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1" y="1" width="30" height="23" rx="4"/>
+      <path d="m8 8 5 4-5 4m9 0h6"/>
+    </g>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #17233c; font-size: 17px }
+    .title { font-size: 25px; font-weight: 700 }
+    .label { font-weight: 700; font-size: 19px }
+    .detail { fill: #475569; font-size: 16px }
+    .mono { font-family: Menlo, Consolas, monospace; font-size: 16px }
+    .host { fill: #eef4fb; stroke: #b4c6de; stroke-width: 1.5 }
+    .box { fill: #fff; stroke: #94a3b8; stroke-width: 1.5 }
+    .project { fill: #fff1d2; stroke: #9c5e19; stroke-width: 1.6 }
+    .selected { fill: #fff; stroke: #0f766e; stroke-width: 2 }
+    .teal { fill: #0f665f; color: #0f766e }
+    .session { fill: none; stroke: #0f766e; stroke-width: 3; marker-end: url(#active) }
+    .both { marker-start: url(#active) }
+    .option { fill: none; stroke: #64748b; stroke-dasharray: 6 5; stroke-width: 2; marker-end: url(#other) }
+  </style>
+
+  <rect width="1120" height="592" rx="14" fill="#f8fafc"/>
+  <text class="title" x="24" y="41">One adm VM, three hosts</text>
+  <use xlink:href="#vm" x="550" y="21" color="#476489"/>
+  <text class="detail" x="586" y="40">Guest VM</text>
+  <path class="session" d="M711 34h40"/>
+  <text class="detail" x="764" y="40">Selected route</text>
+  <path class="option" d="M900 34h40"/>
+  <text class="detail" x="954" y="40">Other targets</text>
+
+  <!-- The operator transfers the suggestion from chat to the host terminal. -->
+  <rect class="box" x="24" y="66" width="1072" height="84" rx="12"/>
+  <g fill="none" stroke="#334155" stroke-width="2.4" stroke-linecap="round">
+    <circle cx="66" cy="99" r="9"/>
+    <path d="M49 126v-3a17 12 0 0 1 34 0v3"/>
+  </g>
+  <text class="label" x="102" y="103">Operator</text>
+  <text class="detail" x="102" y="127">Browser · /admin</text>
+  <path d="M254 84v48" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="284" y="114">Reviews the command and selects <tspan font-weight="700" class="teal">worker-1</tspan></text>
+  <rect x="682" y="82" width="394" height="52" rx="8" fill="#17233c"/>
+  <text class="mono" x="703" y="114" style="fill:#85e0d1;font-size:18px">#</text>
+  <text class="mono" x="726" y="114" style="fill:#fff;font-size:18px">vmnook start demo</text>
+  <rect x="986" y="93" width="74" height="30" rx="5" fill="#354660"/>
+  <text x="1023" y="114" text-anchor="middle" style="fill:#fff;font-size:15px">Enter ↵</text>
+
+  <!-- Only the portal has a terminal connection. -->
+  <rect class="host" x="24" y="216" width="1072" height="128" rx="12"/>
+  <path d="M308 235V153" stroke="#9c5e19" stroke-width="2.5" marker-end="url(#suggest)"/>
+  <text x="324" y="189" style="fill:#854d0e">Suggested command</text>
+  <path class="session both" d="M572 154V233"/>
+  <text x="590" y="189" class="teal">Terminal input and output</text>
+
+  <g id="controller" color="#476489">
+    <use xlink:href="#server" x="48" y="238"/>
+    <text class="label" x="48" y="294">Controller</text>
+    <text class="mono" x="48" y="318">main</text>
+    <rect class="project" x="194" y="236" width="228" height="88" rx="9"/>
+    <use xlink:href="#vm" x="249" y="250" color="#854d0e"/>
+    <text class="label" x="286" y="270">adm VM</text>
+    <text x="308" y="303" text-anchor="middle">Harness · /vmadm</text>
+    <rect class="project" x="454" y="236" width="236" height="88" rx="9"/>
+    <text class="label" x="572" y="270" text-anchor="middle">Admin portal</text>
+    <text x="572" y="303" text-anchor="middle">Checks the operator</text>
+    <path class="option" d="M691 280H742"/>
+    <rect class="box" x="746" y="236" width="176" height="88" rx="9"/>
+    <use xlink:href="#terminal" x="818" y="250"/>
+    <text class="mono" x="834" y="303" text-anchor="middle">root@main</text>
+    <path class="option" d="M923 280H961"/>
+    <rect class="box" x="965" y="255" width="111" height="50" rx="8"/>
+    <use xlink:href="#vm" x="983" y="267"/>
+    <text x="1020" y="286">lab</text>
+  </g>
+
+  <!-- The controller forwards a session to one paired host at a time. -->
+  <rect x="24" y="426" width="520" height="142" rx="12" fill="#eaf7f4" stroke="#62aaa0" stroke-width="1.6"/>
+  <rect class="host" x="576" y="426" width="520" height="142" rx="12"/>
+  <path class="session both" d="M514 328V363Q514 373 504 373H292Q282 373 282 383V450"/>
+  <path class="option" d="M630 325V363Q630 373 640 373H824Q834 373 834 383V450"/>
+  <text x="558" y="405" text-anchor="middle" font-weight="700">Mutual TLS 1.3 · TCP 18444</text>
+
+  <g id="worker-1" color="#0f766e">
+    <use xlink:href="#server" x="48" y="455"/>
+    <text class="label" x="48" y="511">Paired node</text>
+    <text class="mono teal" x="48" y="535" font-weight="700">worker-1</text>
+    <rect class="selected" x="194" y="453" width="176" height="88" rx="9"/>
+    <use xlink:href="#terminal" x="266" y="467"/>
+    <text class="mono teal" x="282" y="520" text-anchor="middle">root@worker-1</text>
+    <path class="session" d="M371 465H410"/>
+    <path class="option" d="M371 529H410"/>
+    <rect class="selected" x="414" y="440" width="110" height="50" rx="8"/>
+    <use xlink:href="#vm" x="428" y="452"/>
+    <text class="teal" x="462" y="471" font-weight="700">demo</text>
+    <rect class="box" x="414" y="504" width="110" height="50" rx="8"/>
+    <use xlink:href="#vm" x="428" y="516" color="#476489"/>
+    <text x="462" y="535">docs</text>
+  </g>
+
+  <g id="worker-2" color="#476489">
+    <use xlink:href="#server" x="600" y="455"/>
+    <text class="label" x="600" y="511">Paired node</text>
+    <text class="mono" x="600" y="535">worker-2</text>
+    <rect class="box" x="746" y="453" width="176" height="88" rx="9"/>
+    <use xlink:href="#terminal" x="818" y="467"/>
+    <text class="mono" x="834" y="520" text-anchor="middle">root@worker-2</text>
+    <path class="option" d="M923 465H962"/>
+    <path class="option" d="M923 529H962"/>
+    <rect class="box" x="966" y="440" width="110" height="50" rx="8"/>
+    <use xlink:href="#vm" x="980" y="452"/>
+    <text x="1014" y="471">api</text>
+    <rect class="box" x="966" y="504" width="110" height="50" rx="8"/>
+    <use xlink:href="#vm" x="980" y="516"/>
+    <text x="1014" y="535">build</text>
+  </g>
+</svg>

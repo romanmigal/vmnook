@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import socket
 import socketserver
 import ssl
@@ -46,7 +47,11 @@ def context(server, peers):
         # Trust only the single, manually verified peer certificate.
         ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.load_cert_chain(c.ROOT / "host.crt", c.ROOT / "host.key")
+    # Load the checked inodes, even if a pathname is replaced.
+    with c.checked_file(c.ROOT / "host.crt", 0o022) as cert, c.checked_file(c.ROOT / "host.key") as key:
+        for source in (cert, key):
+            c.require(os.fstat(source.fileno()).st_size <= 1024 * 1024, "Peer PEM file too large")
+        ctx.load_cert_chain(f"/proc/self/fd/{cert.fileno()}", f"/proc/self/fd/{key.fileno()}")
     for item in peers.values():
         ctx.load_verify_locations(cadata=bytes.fromhex(item["certificate"]))
     return ctx
@@ -62,7 +67,7 @@ def receive(stream):
     with stream.makefile("rb") as source:
         data = source.readline(MAX_FRAME + 2)
     c.require(data.endswith(b"\n") and len(data) <= MAX_FRAME + 1, "Incomplete peer response")
-    return json.loads(data)
+    return json.loads(data, object_pairs_hook=c.unique_fields)
 
 
 def capabilities():

@@ -17,10 +17,14 @@ async fn tls_round_trip_and_reject_untrusted_certificate() {
     .await
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let router = axum::Router::new().route("/ready", axum::routing::get(|| async { "ready" }));
-    let server =
-        tokio::spawn(axum_server::from_tcp_rustls(listener, tls).serve(router.into_make_service()));
+    let server = tokio::spawn(
+        axum_server::from_tcp_rustls(listener, tls)
+            .unwrap()
+            .serve(router.into_make_service()),
+    );
 
     let url = format!("https://localhost:{port}/ready");
     let trusted = reqwest::Client::builder()
@@ -61,6 +65,7 @@ fn gateway_checker_loads_matching_pem_and_refuses_duplicate_users() {
     let keys = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     fs::write(&cert, keys.cert.pem()).unwrap();
     fs::write(&key, keys.key_pair.serialize_pem()).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     let gateway = config_dir.join("fixture.json");
     fs::write(
         &gateway,
@@ -94,6 +99,52 @@ fn gateway_checker_loads_matching_pem_and_refuses_duplicate_users() {
     let correct = check();
     assert!(correct.status.success(), "{correct:?}");
     assert_eq!(correct.stdout, b"gateway enrollment OK: 1 VMs, 1 users\n");
+    // Keep the key pair valid so only the SAN or dates can cause a refusal.
+    for (name, reason) in [
+        ("other.example", "SAN does not cover the origin"),
+        ("localhost", "outside its validity period"),
+    ] {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        if name == "localhost" {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        }
+        fs::write(&cert, params.self_signed(&keys.key_pair).unwrap().pem()).unwrap();
+        let result = check();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+    }
+    fs::write(&cert, keys.cert.pem()).unwrap();
+    assert!(check().status.success());
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(!check().status.success());
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let session_link = temp.path().join("second-session-key");
+    fs::hard_link(&session, &session_link).unwrap();
+    assert!(!check().status.success());
+    fs::remove_file(session_link).unwrap();
+    let mut oversized = keys.cert.pem();
+    oversized.push_str(&" ".repeat(1 << 20));
+    fs::write(&cert, oversized).unwrap();
+    assert!(!check().status.success());
+    fs::write(&cert, keys.cert.pem()).unwrap();
+    let real = temp.path().join("original.key");
+    fs::rename(&key, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &key).unwrap();
+    assert!(!check().status.success());
+    fs::rename(&real, &key).unwrap();
+    assert!(check().status.success());
+    let link = temp.path().join("copy.key");
+    fs::hard_link(&key, &link).unwrap();
+    assert!(!check().status.success());
+    fs::remove_file(&link).unwrap();
+    fs::set_permissions(&gateway, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(!check().status.success());
+    fs::set_permissions(&gateway, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(check().status.success());
     fs::write(
         &users,
         format!(r#"{{"fixture":{record},"fixture":{record}}}"#),

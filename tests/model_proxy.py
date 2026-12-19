@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import http.client
 import http.server
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -174,15 +175,33 @@ with tempfile.TemporaryDirectory() as temporary:
                                 env={**os.environ, "SSL_CERT_FILE": str(root / "ca.crt")})
         try:
             wait_for(available)
-        except BaseException:
+        except BaseException as exc:
             proc.kill()
-            raise AssertionError(proc.communicate())
+            raise AssertionError(proc.communicate()) from exc
         return proc
 
     process = None
     try:
         check = subprocess.run([*args, "--check"], capture_output=True, text=True)
         assert check.returncode == 0 and not ledger.exists(), check
+        route = config["routes"]["generation"]
+        original = route["upstream"]
+        for url, expected in (("http://provider.invalid/v1", 2), ("http://192.0.2.1/v1", 2),
+                              ("https://provider.invalid/v1#part", 2), ("http://127.0.0.1/v1", 0),
+                              ("http://[::1]:8000/v1", 0)):
+            route["upstream"] = url
+            config_path.write_text(json.dumps(config))
+            check = subprocess.run([*args, "--check"], capture_output=True, text=True)
+            assert check.returncode == expected and not ledger.exists(), (url, check)
+        route["upstream"] = original
+        config_path.write_text(json.dumps(config))
+        key = Path(config["tls"]["key"])
+        real_key = key.with_suffix(".original")
+        key.rename(real_key)
+        key.symlink_to(real_key)
+        check = subprocess.run([*args, "--check"], capture_output=True, text=True)
+        assert check.returncode == 2 and "tls.key" in check.stderr, check
+        real_key.replace(key)
         for route in ({"method": "GET"}, {"path": "/v1/responses"}):
             rejected = {**config, "routes": {"unsupported": {**config["routes"]["generation"], **route}}}
             config_path.write_text(json.dumps(rejected))
@@ -192,6 +211,13 @@ with tempfile.TemporaryDirectory() as temporary:
         config_path.write_text(json.dumps(config))
         process = run_proxy()
         assert request(secret="invalid-token")[0] == 401
+        with contextlib.closing(http.client.HTTPSConnection("127.0.0.1", port, context=ssl_client, timeout=7)) as conn:
+            conn.putrequest("POST", "/v1/chat/completions")
+            conn.putheader("Authorization", f"Bearer {token}")
+            conn.putheader("authorization", "Bearer invalid-token")
+            conn.putheader("Content-Length", "0")
+            conn.endheaders()
+            assert conn.getresponse().status == 401
         assert request(secret=other_token)[0] == 403
         managed_token = "workspace." + "a" * 64
         assert request(secret=managed_token)[0] == 401
@@ -315,9 +341,27 @@ with tempfile.TemporaryDirectory() as temporary:
         for secret in [token, managed_token, provider_key, "fixture-request-content", "fixture-local-session",
                        "guest-header-secret", "guest-cookie-secret"]:
             assert secret not in data, secret
+        saved = ledger.with_suffix(".saved")
+        ledger.rename(saved)
+        ledger.symlink_to(saved)
+        check = subprocess.run([*args, "--check"], capture_output=True, text=True)
+        assert check.returncode == 2 and "budget state" in check.stderr, check
+        saved.replace(ledger)
         ledger.write_text("invalid ledger")
         check = subprocess.run(args, capture_output=True, text=True, timeout=5)
         assert check.returncode == 2 and "budget state cannot be read" in check.stderr
+
+        # A model list needs authentication but does not select a model.
+        del config["budget"]
+        config["routes"]["list"] = dict(config["routes"]["generation"], method="GET", path="/v1/models")
+        config_path.write_text(json.dumps(config))
+        process = run_proxy()
+        assert request(method="GET", path="/v1/models", secret="invalid-token")[0] == 401
+        assert request(method="GET", path="/v1/models", secret=other_token)[0] == 403
+        status, _, reply = request(method="GET", path="/v1/models")
+        assert status == 200 and json.loads(reply) == {"data": []}, (status, reply)
+        assert request(payload={})[0] == 400
+        assert request(payload={"model": "not-allowed"})[0] == 403
     finally:
         if process is not None and process.poll() is None:
             process.kill()

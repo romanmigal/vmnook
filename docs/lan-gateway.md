@@ -6,6 +6,8 @@ The Gateway serves the Harness UI over HTTPS. One origin is assigned to one VM. 
 
 VMNook installs a shared sign-in page on HTTPS port `8440`. It starts when the host has a configured Gateway. For example, if the Gateway URLs use `https://192.0.2.10`, open `https://192.0.2.10:8440`. Enter the VM name, Gateway username and password. VMNook looks up the VM's current Gateway configuration, signs in there, and redirects the browser to the workspace.
 
+If setup generated a self-signed certificate, [install it on your Android phone or iPhone](quick-setup-guide.md#android-and-iphone) before signing in. The default certificate also covers direct Gateway URLs on this host.
+
 Use the same IPv4 listen address and the same IP address or DNS name in the Gateway origins on that host. At startup the portal uses the first Gateway with usable TLS files, in VM name order. The browser shares the session cookie across HTTPS ports on that address. Newly configured Gateways appear automatically. After changing the listen address, hostname or TLS certificate, run `sudo systemctl restart vmnook-gateway-portal.service`. Direct Gateway URLs also work.
 
 VMNook reserves port `8440` when setting up a new Gateway. Allow access to the portal port from trusted clients in the host firewall. If an existing Gateway or another service already uses `8440`, run `sudo systemctl edit vmnook-gateway-portal.service` and set a free port, for example `9440`.
@@ -17,6 +19,14 @@ ExecStart=/usr/local/bin/vmnook host harness-portal --config-dir /etc/harness-ga
 ```
 
 Run `sudo systemctl restart vmnook-gateway-portal.service` and open the sign-in page on the new port.
+
+### Protect the sign-in endpoint
+
+Reserve the hostname for services you trust. Browsers send cookies to other HTTPS ports on the same host. An unrelated application on another port can receive the session cookie even if it cannot read the portal page.
+
+Use root-owned regular files for the Gateway configuration and certificates. Disable group and other write access. Set public certificates to `0644` and private keys to `0600`. Give each private key and the Gateway session key a single filesystem link. VMNook rejects symlinks and limits each PEM file to 1 MiB. Setup, `vmnook access check` and Gateway startup verify the leaf certificate's validity dates and check that its subject alternative names cover the configured IP address or DNS name. Clients still need to trust the issuer or self-signed certificate. A certificate renewal tool should install files at the configured paths and restart the affected Gateways and shared portal.
+
+Preserve the external hostname and port when forwarding requests. Sign-in requires a single matching Origin and one Content-Type. HTTP/1 clients have 10 seconds to send headers. The body deadlines are 15 seconds for sign-in, 30 seconds for Harness RPCs and 60 seconds for uploads. These deadlines do not limit model generation time.
 
 ## Host administration panel
 
@@ -49,7 +59,7 @@ sudo vmnook access check
 sudo vmnook access list --vm demo
 ```
 
-Open the URL printed by setup. If setup created a self-signed certificate, trust the printed public certificate on the client before signing in. Use the exact origin, including its port. The Gateway uses a distinct session cookie name for each origin and VM. Account changes and revocation are in the [access runbook](runbook.md#grant-reset-or-revoke-browser-access).
+Open the URL printed by setup. If setup created a self-signed certificate, trust the printed public certificate on the client before signing in. Use the printed hostname and port. The browser and Gateway omit port `443` from HTTPS URLs and use lowercase DNS names. The Gateway uses a distinct session cookie name for each origin and VM. Account changes and revocation are in the [access runbook](runbook.md#grant-reset-or-revoke-browser-access).
 
 An authenticated workspace visit can cold-boot or resume the guest. The first request that starts a wake gets an HTTP 202 progress page. During resume, each subsequent workspace navigation waits up to four seconds for the guest to become ready before returning another progress page. The Gateway returns HTTP 503 when all runtime slots are occupied. Passive reads and observation streams do not wake an idle VM. The [runbook](runbook.md#interrupted-turns-and-connection-breaks) covers failed or uncertain turn delivery.
 

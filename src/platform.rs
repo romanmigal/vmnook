@@ -409,88 +409,6 @@ pub fn debugfs(host: &Host, disk: &Path, request: &str, seconds: u64) -> Option<
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn optional_json_only_treats_missing_files_as_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("optional.json");
-        assert_eq!(optional_json(&path).unwrap(), None);
-        fs::write(&path, "null").unwrap();
-        assert_eq!(optional_json(&path).unwrap(), Some(Value::Null));
-        fs::write(&path, "{").unwrap();
-        assert!(optional_json(&path).is_err());
-    }
-
-    #[test]
-    fn json_reads_are_buffered_and_validate_the_entire_document() {
-        struct CountReads<'a> {
-            bytes: &'a [u8],
-            calls: usize,
-        }
-        impl Read for CountReads<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.calls += 1;
-                self.bytes.read(buf)
-            }
-        }
-
-        let value = Value::String("∎".repeat(9000));
-        let text = value.to_string();
-        let mut reader = CountReads {
-            bytes: text.as_bytes(),
-            calls: 0,
-        };
-        assert_eq!(read_json_from(&mut reader).unwrap(), value);
-        assert!(reader.calls < 100, "{} reads", reader.calls);
-        assert!(read_json_from(format!("{text} null").as_bytes()).is_err());
-        assert!(read_json_from(&text.as_bytes()[..text.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn legacy_integers_and_unknown_fields_round_trip() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("activity.json");
-        let text =
-            r#"{"activity":340282366920938463463374607431768211455,"future":{"sample":"∎"}}"#;
-        fs::write(&file, text).unwrap();
-        let value = read_json(&file).unwrap();
-        let inode = fs::metadata(&file).unwrap().ino();
-        write_json(&file, &value).unwrap();
-        assert_ne!(fs::metadata(&file).unwrap().ino(), inode);
-        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(read_json(&file).unwrap(), value);
-        assert!(
-            fs::read_to_string(&file)
-                .unwrap()
-                .contains("340282366920938463463374607431768211455")
-        );
-    }
-
-    #[test]
-    fn assignment_lock_excludes_a_second_open_and_releases_on_drop() {
-        let directory = tempfile::tempdir().unwrap();
-        let lock = assignment_lock(directory.path()).unwrap();
-        let path = directory.path().join(".provision.lock");
-        assert!(lock_file(&path, libc::LOCK_EX | libc::LOCK_NB, false).is_err());
-        drop(lock);
-        // A concurrent test can fork just before this descriptor closes. The
-        // child releases its copy at exec via O_CLOEXEC.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while lock_file(&path, libc::LOCK_EX | libc::LOCK_NB, false).is_err() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let reader = assignment_read_lock(directory.path()).unwrap();
-        let reader2 = assignment_read_lock(directory.path()).unwrap();
-        assert!(lock_file(&path, libc::LOCK_EX | libc::LOCK_NB, false).is_err());
-        drop((reader, reader2));
-    }
-}
-
 pub fn create_private_json(path: &Path, value: &Value) -> Result<()> {
     let directory = path.parent().expect("managed paths have a parent");
     let mut staged = tempfile::NamedTempFile::new_in(directory)?;
@@ -645,4 +563,86 @@ fn read_secrets(prompts: &[&str]) -> Result<Vec<String>> {
     let values = prompts.iter().map(|prompt| read(prompt)).collect();
     drop(echo);
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn optional_json_only_treats_missing_files_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("optional.json");
+        assert_eq!(optional_json(&path).unwrap(), None);
+        fs::write(&path, "null").unwrap();
+        assert_eq!(optional_json(&path).unwrap(), Some(Value::Null));
+        fs::write(&path, "{").unwrap();
+        assert!(optional_json(&path).is_err());
+    }
+
+    #[test]
+    fn json_reads_are_buffered_and_validate_the_entire_document() {
+        struct CountReads<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+        }
+        impl Read for CountReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.bytes.read(buf)
+            }
+        }
+
+        let value = Value::String("∎".repeat(9000));
+        let text = value.to_string();
+        let mut reader = CountReads {
+            bytes: text.as_bytes(),
+            calls: 0,
+        };
+        assert_eq!(read_json_from(&mut reader).unwrap(), value);
+        assert!(reader.calls < 100, "{} reads", reader.calls);
+        assert!(read_json_from(format!("{text} null").as_bytes()).is_err());
+        assert!(read_json_from(&text.as_bytes()[..text.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn legacy_integers_and_unknown_fields_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("activity.json");
+        let text =
+            r#"{"activity":340282366920938463463374607431768211455,"future":{"sample":"∎"}}"#;
+        fs::write(&file, text).unwrap();
+        let value = read_json(&file).unwrap();
+        let inode = fs::metadata(&file).unwrap().ino();
+        write_json(&file, &value).unwrap();
+        assert_ne!(fs::metadata(&file).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(read_json(&file).unwrap(), value);
+        assert!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .contains("340282366920938463463374607431768211455")
+        );
+    }
+
+    #[test]
+    fn assignment_lock_excludes_a_second_open_and_releases_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = assignment_lock(directory.path()).unwrap();
+        let path = directory.path().join(".provision.lock");
+        assert!(lock_file(&path, libc::LOCK_EX | libc::LOCK_NB, false).is_err());
+        drop(lock);
+        // A concurrent test can fork just before this descriptor closes. The
+        // child releases its copy at exec via O_CLOEXEC.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while lock_file(&path, libc::LOCK_EX | libc::LOCK_NB, false).is_err() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reader = assignment_read_lock(directory.path()).unwrap();
+        let reader2 = assignment_read_lock(directory.path()).unwrap();
+        assert!(lock_file(&path, libc::LOCK_EX | libc::LOCK_NB, false).is_err());
+        drop((reader, reader2));
+    }
 }

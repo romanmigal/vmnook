@@ -1,4 +1,7 @@
-use super::{origin, read_config, server, setup, tls};
+use super::{
+    authority, canonical_origin, form::AccountPage, one_header, origin, read_config, setup,
+    single_cookie,
+};
 use crate::{
     cli::{Failure, Result},
     identity::{self, sessions::session_cookie_name},
@@ -12,14 +15,14 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::BufReader;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -27,17 +30,9 @@ mod terminal;
 
 pub(crate) const UNIT: &str = "vmnook-gateway-portal.service";
 pub(super) const DEFAULT_PORT: u16 = 8440;
-const LOGIN: &str = concat!(
-    "<form method=\"post\" action=\"/login\">",
-    "<p><label>VM name <input name=\"vm\" maxlength=\"20\" required></label></p>",
-    "<p><label>Username <input name=\"username\" autocomplete=\"username\" maxlength=\"64\" required></label></p>",
-    "<p><label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p>",
-    "<button>Sign in</button></form>",
-);
 pub(super) const ADMIN_VM: &str = "adm";
 const ADMIN_BODY_LIMIT: usize = 96 << 10;
 const ADMIN_IDENTITY_LIMIT: usize = 8 << 10;
-const FORM_CSP: &[u8] = b"default-src 'none'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Clone, Copy)]
 enum AdminAsset {
@@ -89,7 +84,7 @@ impl Endpoint {
             return None;
         }
         Some(Self {
-            url: url.into(),
+            url: canonical_origin(&hostname, port),
             hostname,
             socket: (address, port).into(),
             certificate: config["certificate"].as_str()?.into(),
@@ -139,7 +134,10 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
             let endpoint = Endpoint::read(directory, name)?;
             let config = platform::open_owned(&endpoint.certificate, 0o022, false)
                 .map_err(Failure::from)
-                .and_then(|cert| tls(cert, platform::open_owned(&endpoint.key, 0o077, false)?));
+                .and_then(|cert| setup::gateway_certificates(cert, &endpoint.hostname))
+                .and_then(|chain| {
+                    super::tls_from_chain(chain, platform::open_owned(&endpoint.key, 0o077, true)?)
+                });
             match config {
                 Ok(config) => Some((endpoint, config)),
                 Err(error) => {
@@ -153,16 +151,12 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         })?;
     let socket = SocketAddr::new(anchor.socket.ip(), port);
     let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
-    let listener = TcpListener::bind(socket).map_err(|error| {
+    let listener = crate::gateway::http_listener(socket).map_err(|error| {
         Failure::failed(format!(
             "Cannot bind the Gateway portal to {socket}: {error}"
         ))
     })?;
-    let origin = if port == 443 {
-        format!("https://{}", anchor.hostname)
-    } else {
-        format!("https://{}:{port}", anchor.hostname)
-    };
+    let origin = canonical_origin(&anchor.hostname, port);
     let app = Arc::new(Portal {
         directory: directory.clone(),
         hostname: anchor.hostname,
@@ -179,7 +173,7 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
             .layer(DefaultBodyLimit::max(16 << 10))
             .with_state(app.clone());
         let shutdown = axum_server::Handle::new();
-        let server = axum_server::from_tcp_rustls(listener, tls)
+        let server = super::http_server(axum_server::from_tcp_rustls(listener, tls)?)
             .handle(shutdown.clone())
             .serve(router.into_make_service_with_connect_info::<SocketAddr>());
         tokio::pin!(server);
@@ -221,7 +215,9 @@ async fn handle(
 ) -> Response {
     let mut response = route(&portal, remote, request).await;
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     headers.insert(
         header::REFERRER_POLICY,
         // A form with no-referrer sends Origin: null even on a same-origin POST.
@@ -231,15 +227,6 @@ async fn handle(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if headers
-        .get(header::CONTENT_SECURITY_POLICY)
-        .is_some_and(|value| value.as_bytes() == FORM_CSP)
-    {
-        // A successful form submission redirects to the same hostname on a different port.
-        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&format!(
-            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action https://{}:*", portal.hostname
-        )).expect("validated hostname"));
-    }
     response
 }
 
@@ -252,12 +239,7 @@ fn portal_target(portal: &Portal, name: &str) -> Option<Endpoint> {
 }
 
 async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Response {
-    let mut hosts = request.headers().get_all(header::HOST).iter();
-    let host = match (hosts.next(), hosts.next()) {
-        (Some(host), None) => host.to_str().ok(),
-        (None, _) => request.uri().authority().map(|value| value.as_str()),
-        _ => None,
-    };
+    let host = authority(&request);
     if host != portal.origin.strip_prefix("https://") {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
@@ -266,10 +248,22 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
     }
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    match (&method, path.as_str()) {
-        (&Method::GET, "/" | "/login") => {
-            return server::form(StatusCode::OK, "Sign in to VMNook", LOGIN);
+    if let Some((mime, bytes)) = shortcut_asset(&path) {
+        if !matches!(method, Method::GET | Method::HEAD) {
+            return method_not_allowed("GET, HEAD");
         }
+        return (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    let login = AccountPage::Portal(&portal.hostname);
+    match (&method, path.as_str()) {
+        (&Method::GET, "/" | "/login") => return login.render(StatusCode::OK),
         (&Method::POST, "/login") => (),
         (_, "/" | "/login") => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
         (&Method::GET, "/admin") => return admin_asset(portal, request, AdminAsset::Html).await,
@@ -281,30 +275,23 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
         (_, "/admin.js" | "/admin.css" | "/admin/terminal") => return method_not_allowed("GET"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     }
-    if request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        != Some(&portal.origin)
-    {
+    if !strict_origin(request.headers(), &portal.origin) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let denied = || {
-        server::form(
-            StatusCode::UNAUTHORIZED,
-            "Check the VM name, username and password",
-            LOGIN,
-        )
-    };
-    let unavailable = || {
-        server::form(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Gateway sign-in temporarily unavailable",
-            LOGIN,
-        )
-    };
-    let Ok(Form(values)) = Form::<SignIn>::from_request(request, &()).await else {
+    if one_header(request.headers(), header::CONTENT_TYPE.as_str()).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let denied = || login.render(StatusCode::UNAUTHORIZED);
+    let unavailable = || login.render(StatusCode::SERVICE_UNAVAILABLE);
+    let values = match tokio::time::timeout(
+        Duration::from_secs(super::LOGIN_BODY_SECONDS),
+        Form::<SignIn>::from_request(request, &()),
+    )
+    .await
+    {
+        Ok(Ok(Form(values))) => values,
+        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     if !identity::valid_name(&values.username)
         || values.password.is_empty()
@@ -344,14 +331,39 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
     }
 }
 
+// Some launchers fetch icons outside the browser's TLS trust context. Embed the
+// PNGs so adding a shortcut does not depend on another connection to the portal.
+const TOUCH_ICON: &[u8] = include_bytes!("portal/apple-touch-icon.png");
+const LARGE_ICON: &[u8] = include_bytes!("portal/icon-512.png");
+pub(super) static TOUCH_ICON_URL: LazyLock<String> = LazyLock::new(|| png_url(TOUCH_ICON));
+static MANIFEST: LazyLock<String> = LazyLock::new(|| {
+    include_str!("portal/manifest.webmanifest")
+        .replace("__ICON_192__", &TOUCH_ICON_URL)
+        .replace("__ICON_512__", &png_url(LARGE_ICON))
+});
+
+fn png_url(png: &[u8]) -> String {
+    format!("data:image/png;base64,{}", STANDARD.encode(png))
+}
+
+fn shortcut_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match path {
+        "/apple-touch-icon.png" => ("image/png", TOUCH_ICON),
+        "/icon-512.png" => ("image/png", LARGE_ICON),
+        "/favicon.ico" => ("image/x-icon", include_bytes!("portal/favicon.ico")),
+        "/vmnook.webmanifest" | "/manifest.webmanifest" => {
+            ("application/manifest+json", MANIFEST.as_bytes())
+        }
+        _ => return None,
+    })
+}
+
 fn pinned_client(target: &Endpoint) -> std::result::Result<reqwest::Client, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let file = platform::open_owned(&target.certificate, 0o022, false).map_err(|_| unavailable)?;
-    let leaf = rustls_pemfile::certs(&mut BufReader::new(file))
-        .next()
-        .transpose()
+    let leaf = setup::gateway_certificates(file, &target.hostname)
         .map_err(|_| unavailable)?
-        .ok_or(unavailable)?;
+        .remove(0);
     reqwest::Client::builder()
         .no_proxy()
         .resolve(&target.hostname, target.socket)
@@ -480,44 +492,6 @@ fn status_message(status: StatusCode) -> &'static str {
     }
 }
 
-fn single_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let mut found = None;
-    for header in headers.get_all(header::COOKIE) {
-        let header = header.to_str().ok()?;
-        for part in header.split(';') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let (key, value) = part.split_once('=')?;
-            let key = key.trim();
-            if key.is_empty() {
-                return None;
-            }
-            if key != name {
-                continue;
-            }
-            if found.is_some()
-                || value.is_empty()
-                || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-            {
-                return None;
-            }
-            found = Some(value.to_owned());
-        }
-    }
-    found
-}
-
-fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?;
-    if values.next().is_some() {
-        return None;
-    }
-    value.to_str().ok()
-}
-
 fn strict_origin(headers: &HeaderMap, expected: &str) -> bool {
     one_header(headers, header::ORIGIN.as_str()) == Some(expected)
 }
@@ -552,7 +526,7 @@ fn fetch_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<Option<&'a str
 
 fn strict_fetch(headers: &HeaderMap) -> bool {
     if let Some(site) = fetch_header(headers, "sec-fetch-site")
-        && !site.is_some_and(|site| site == "same-origin")
+        && site != Some("same-origin")
     {
         return false;
     }
@@ -562,7 +536,7 @@ fn strict_fetch(headers: &HeaderMap) -> bool {
         return false;
     }
     if let Some(destination) = fetch_header(headers, "sec-fetch-dest")
-        && !destination.is_some_and(|destination| destination == "empty")
+        && destination != Some("empty")
     {
         return false;
     }
@@ -777,6 +751,46 @@ mod tests {
         (status, headers, body)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sign_in_rejects_ambiguous_headers_and_stalled_bodies() {
+        let (_dir, portal) = test_portal();
+        let login = || {
+            admin_request(Method::POST, "/login")
+                .header(header::ORIGIN, &portal.origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        };
+        for (key, value, expected) in [
+            (
+                header::ORIGIN,
+                "https://other.invalid",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                header::HOST,
+                "other.invalid",
+                StatusCode::MISDIRECTED_REQUEST,
+            ),
+            (header::CONTENT_TYPE, "text/plain", StatusCode::BAD_REQUEST),
+        ] {
+            let req = login().header(key, value).body(Body::empty()).unwrap();
+            assert_eq!(response_status(&portal, req).await.0, expected);
+        }
+        let req = login()
+            .uri("https://other.invalid/login")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            response_status(&portal, req).await.0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        let chunks = futures_util::stream::pending::<std::io::Result<Bytes>>();
+        let req = login().body(Body::from_stream(chunks)).unwrap();
+        assert_eq!(
+            response_status(&portal, req).await.0,
+            StatusCode::REQUEST_TIMEOUT
+        );
+    }
+
     #[tokio::test]
     async fn admin_assets_are_closed_to_unauthenticated_and_duplicate_cookies() {
         let (_directory, portal) = test_portal();
@@ -881,10 +895,7 @@ mod tests {
                 status, expected,
                 "headers: {request_origin:?} {content_type:?} {fetch_site:?}"
             );
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap()["error"].is_string(),
-                true
-            );
+            assert!(serde_json::from_slice::<Value>(&body).unwrap()["error"].is_string());
         }
 
         let (status, _, _) = response_status(

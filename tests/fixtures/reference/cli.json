@@ -22,7 +22,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: the following arguments are required: COMMAND\n"
+    "stderr": "error: 'vmnook' requires a subcommand but one was not provided\n  [subcommands: access, acknowledge, ask, audit, backup, capacity, cold-boot, console, create, destroy, enroll, force-suspend, gateway, guest-password, health, help, idle, internet, list, model, policy, run, sh, slot, ssh, start, status, stop, suspend, template, uninstall, versions, admin, guest, host]\n\nUsage: vmnook [-h] COMMAND ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -61,7 +61,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook help [-h]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -100,7 +100,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook list [-h] [--json]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -141,7 +141,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook status [-h] [--json] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -180,7 +180,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook health [-h] [--json] [--nfs]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -221,7 +221,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook versions [-h] [--json] [--preflight] [--verify-backup] [--record] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -250,7 +250,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook audit [-h] ACTION ...\nvmnook audit: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook audit' requires a subcommand but one was not provided\n  [subcommands: log]\n\nUsage: vmnook audit [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -301,7 +301,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook audit log [-h] --vm NAME --since DURATION\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -346,7 +346,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password]\n                     [NAME]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -387,7 +387,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook enroll [-h] [--invalidate] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -428,7 +428,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook start [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -469,7 +469,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook cold-boot [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -510,7 +510,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook stop [-h] [--abandon-snapshot] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -551,7 +551,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook suspend [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -594,7 +594,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook force-suspend [-h] --below-priority N\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -635,7 +635,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook acknowledge [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -664,7 +664,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook idle [-h] ACTION ...\nvmnook idle: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook idle' requires a subcommand but one was not provided\n  [subcommands: get, set]\n\nUsage: vmnook idle [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -746,7 +746,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook idle set [-h] --after DURATION NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -775,7 +775,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook policy [-h] ACTION ...\nvmnook policy: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook policy' requires a subcommand but one was not provided\n  [subcommands: bump, check, init, prune-snapshots, recover, status]\n\nUsage: vmnook policy [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -820,7 +820,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook policy status [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -865,7 +865,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook policy check [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -910,7 +910,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook policy init [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -955,7 +955,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook policy bump [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1000,7 +1000,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook policy recover [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1041,7 +1041,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook destroy [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1070,7 +1070,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook slot [-h] ACTION ...\nvmnook slot: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook slot' requires a subcommand but one was not provided\n  [subcommands: assign, reconcile, release, status]\n\nUsage: vmnook slot [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1117,7 +1117,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook slot assign [-h] SLOT NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1162,7 +1162,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook slot release [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1207,7 +1207,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook slot reconcile [-h] SLOT\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1250,7 +1250,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook slot status [-h] [--all] [--json] [SLOT]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1279,7 +1279,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook backup [-h] ACTION ...\nvmnook backup: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook backup' requires a subcommand but one was not provided\n  [subcommands: copy, create, list, pin, restore, status, unpin]\n\nUsage: vmnook backup [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1324,7 +1324,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup create [-h] [--name LABEL] [--pin] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1369,7 +1369,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup list [-h] [--from STORE] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1414,7 +1414,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup status [-h] [--from STORE] [--max-age-hours N] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1461,7 +1461,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup pin [-h] [--store STORE] NAME GENERATION\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1508,7 +1508,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup unpin [-h] [--store STORE] NAME GENERATION\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1563,7 +1563,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup restore [-h] [--name LABEL] --from STORE --to PATH\n                             [--scratch]\n                             NAME [GENERATION]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1612,7 +1612,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook backup copy [-h] --to MOUNT NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1641,7 +1641,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook template [-h] ACTION ...\nvmnook template: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook template' requires a subcommand but one was not provided\n  [subcommands: capture]\n\nUsage: vmnook template [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1690,7 +1690,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook template capture SOURCE --name TEMPLATE\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1719,7 +1719,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook ssh [-h] ACTION ...\nvmnook ssh: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook ssh' requires a subcommand but one was not provided\n  [subcommands: authorize, revoke]\n\nUsage: vmnook ssh [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1768,7 +1768,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook ssh authorize [-h] --key KEY NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1817,7 +1817,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook ssh revoke [-h] --key KEY NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1858,7 +1858,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook console [-h] NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1887,7 +1887,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook gateway [-h] ACTION ...\nvmnook gateway: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook gateway' requires a subcommand but one was not provided\n  [subcommands: setup]\n\nUsage: vmnook gateway [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1940,7 +1940,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1969,7 +1969,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook access [-h] ACTION ...\nvmnook access: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook access' requires a subcommand but one was not provided\n  [subcommands: check, grant, list, reset-password, revoke]\n\nUsage: vmnook access [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2012,7 +2012,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook access list [-h] [--vm NAME]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2061,7 +2061,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook access grant [-h] --vm NAME USER\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2106,7 +2106,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook access revoke [-h] USER\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2151,7 +2151,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook access reset-password [-h] USER\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2194,7 +2194,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook access check [-h]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2223,7 +2223,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook model [-h] ACTION ...\nvmnook model: error: the following arguments are required: ACTION\n"
+    "stderr": "error: 'vmnook model' requires a subcommand but one was not provided\n  [subcommands: policy, set, proxy]\n\nUsage: vmnook model [-h] ACTION ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2266,7 +2266,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\nUsage: vmnook model policy [-h] [--vm NAME] [--json]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2315,7 +2315,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: unrecognized arguments: --bad-extra\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook model set [-h] --provider {opencode-go,deepseek} [--model MODEL]\n                        [--allow-ip IPV4] [--replace-key]\n                        NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2350,7 +2350,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook slot status [-h] [--all] [--json] [SLOT]\nvmnook slot status: error: argument SLOT: invalid choice: '64' (choose from 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63)\n"
+    "stderr": "error: invalid value '64' for '[SLOT]': expected a slot from 0 to 63\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2396,7 +2396,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: backup restore requires exactly one of GENERATION or --name LABEL\n"
+    "stderr": "error: the argument '[GENERATION]' cannot be used with '--name <LABEL>'\n\nUsage: vmnook backup restore [-h] [--name LABEL] --from STORE --to PATH\n                             [--scratch]\n                             NAME [GENERATION]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2411,7 +2411,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook [-h] COMMAND ...\nvmnook: error: backup restore requires exactly one of GENERATION or --name LABEL\n"
+    "stderr": "error: the following required arguments were not provided:\n  <GENERATION|--name <LABEL>>\n\nUsage: vmnook backup restore [-h] [--name LABEL] --from STORE --to PATH\n                             [--scratch]\n                             NAME [GENERATION]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2428,7 +2428,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\nvmnook gateway setup: error: argument --origin: not allowed with argument --port\n"
+    "stderr": "error: the argument '--port <PORT>' cannot be used with '--origin <ORIGIN>'\n\nUsage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2458,7 +2458,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook idle set [-h] --after DURATION NAME\nvmnook idle set: error: argument --after: Use a positive duration such as 180s, 3m or 1h\n"
+    "stderr": "error: invalid value '0' for '--after <DURATION>': Use a positive duration such as 180s, 3m or 1h\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2471,7 +2471,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook idle set [-h] --after DURATION NAME\nvmnook idle set: error: argument --after: Use a positive duration such as 180s, 3m or 1h\n"
+    "stderr": "error: invalid value '01s' for '--after <DURATION>': Use a positive duration such as 180s, 3m or 1h\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2544,7 +2544,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\nvmnook sh: error: the following arguments are required: NAME, COMMAND\n"
+    "stderr": "error: the following required arguments were not provided:\n  <NAME>\n  <COMMAND>\n\nUsage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2554,7 +2554,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\nvmnook sh: error: the following arguments are required: COMMAND\n"
+    "stderr": "error: the following required arguments were not provided:\n  <COMMAND>\n\nUsage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2576,7 +2576,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\nvmnook sh: error: argument COMMAND: Expected a non-empty Bash command\n"
+    "stderr": "error: invalid value '' for '<COMMAND>': Expected a non-empty Bash command\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2587,7 +2587,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\nvmnook sh: error: argument COMMAND: Expected a non-empty Bash command\n"
+    "stderr": "error: invalid value '   ' for '<COMMAND>': Expected a non-empty Bash command\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2626,7 +2626,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\nvmnook sh: error: argument --stop: not allowed with argument --suspend\n"
+    "stderr": "error: the argument '--suspend' cannot be used with '--stop'\n\nUsage: vmnook sh [-h] [--start] [--suspend | --stop] NAME COMMAND\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2646,7 +2646,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook run [-h] NAME COMMAND\nvmnook run: error: the following arguments are required: COMMAND\n"
+    "stderr": "error: the following required arguments were not provided:\n  <COMMAND>\n\nUsage: vmnook run [-h] NAME COMMAND\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2686,7 +2686,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\nvmnook ask: error: the following arguments are required: NAME, PROMPT\n"
+    "stderr": "error: the following required arguments were not provided:\n  <NAME>\n  <PROMPT>\n\nUsage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2696,7 +2696,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\nvmnook ask: error: the following arguments are required: PROMPT\n"
+    "stderr": "error: the following required arguments were not provided:\n  <PROMPT>\n\nUsage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2718,7 +2718,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\nvmnook ask: error: argument PROMPT: Expected a non-empty prompt\n"
+    "stderr": "error: invalid value '' for '<PROMPT>': Expected a non-empty prompt\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2729,7 +2729,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\nvmnook ask: error: argument PROMPT: Expected a non-empty prompt\n"
+    "stderr": "error: invalid value '   ' for '<PROMPT>': Expected a non-empty prompt\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2768,6 +2768,6 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "usage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\nvmnook ask: error: argument --stop: not allowed with argument --suspend\n"
+    "stderr": "error: the argument '--suspend' cannot be used with '--stop'\n\nUsage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\n\nFor more information, try '--help'.\n"
   }
 ]

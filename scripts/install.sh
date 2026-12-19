@@ -11,7 +11,6 @@ mount=/srv/ssd
 units=/etc/systemd/system
 mount_unit=$units/srv-ssd.mount
 exports=/etc/exports.d/vmnook-release.exports
-install_path=$(realpath -- "$0")
 mode=install
 path_fallback=no
 bundle_dir=
@@ -29,6 +28,7 @@ elif [ "${1-}" = --sudo-install ]; then
 fi
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
+install_path=$(realpath -- "$0")
 umask 077
 
 if [ "$mode" = uninstall ]; then
@@ -317,6 +317,12 @@ uninstall() {
         fi
     fi
 
+    # Keep rollback available if local admin cleanup fails. Never wake adm here.
+    if [ -f /etc/vmnook/admin/config.json ] && [ -x "$bin" ]; then
+        "$bin" admin disable --uninstall ||
+            fail 'Could not disable VMNook admin. Resolve it and retry uninstall.'
+    fi
+
     # Keep unit files and enablement intact until the storage can be detached.
     trap - EXIT
     rm -f -- "$state/previous.exports" "$state/previous.legacy-exports"
@@ -353,12 +359,6 @@ uninstall() {
         rm -- "$mount_unit"
     fi
     systemctl daemon-reload
-    if [ -f /etc/vmnook/admin/config.json ]; then
-        if [ -x "$bin" ]; then
-            "$bin" admin disable --uninstall ||
-                fail 'Could not disable VMNook admin. Resolve it and retry uninstall.'
-        fi
-    fi
     for command in "$fallback" "$bin"; do
         if [ "$(readlink -- "$command" || :)" = "$lib/vmnook" ]; then
             rm -- "$command"
@@ -591,6 +591,9 @@ with open("/dev/kvm", "r+b", buffering=0) as kvm:
     os.close(fcntl.ioctl(kvm, 0xAE01, 0))  # KVM_CREATE_VM
 PY
 
+download() {
+    curl -q --proto '=https' --proto-redir '=https' "$@"
+}
 bundle=vmnook-linux-$arch.tar
 release=release-$tag-$arch
 url=$repo/$tag
@@ -602,7 +605,7 @@ if [ -n "$bundle_dir" ]; then
         fail "Expected $bundle and $bundle.manifest in $bundle_dir."
     cp -- "$bundle_dir/$bundle.manifest" "$manifest.new"
 else
-    curl -fsSL --retry 3 "$url/$bundle.manifest" -o "$manifest.new"
+    download -fsSL --retry 3 "$url/$bundle.manifest" -o "$manifest.new"
 fi
 mv -fT "$manifest.new" "$manifest"
 read -r digest bytes filename extra < "$manifest"
@@ -643,9 +646,9 @@ if [ -n "$bundle_dir" ]; then
     cp -- "$bundle_dir/$bundle" "$part"
 elif [ "$partial" -ne "$bytes" ]; then
     if [ "$partial" -eq 0 ]; then
-        curl -fL --retry 3 "$url/$bundle" -o "$part"
+        download -fL --retry 3 "$url/$bundle" -o "$part"
     else
-        curl -fL --retry 3 --continue-at - "$url/$bundle" -o "$part"
+        download -fL --retry 3 --continue-at - "$url/$bundle" -o "$part"
     fi
 fi
 if [ "$(stat -c %s "$part")" -ne "$bytes" ] ||

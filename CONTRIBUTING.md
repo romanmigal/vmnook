@@ -17,7 +17,7 @@ python3 scripts/check-anonymity.py
 python3 scripts/check-forbidden-strings.py
 ```
 
-The Python reference files in `tests/fixtures/legacy/` support migration and compatibility tests. To regenerate the CLI fixtures, use `tests/capture_reference.py` in a disposable Linux container with a checkout of the original Python project.
+The Python reference files in `tests/fixtures/legacy/` support migration and compatibility tests. The original Python examples can be captured with `tests/capture_reference.py` in a disposable Linux container. Keep the current CLI fixtures in sync with the Rust parser, including its usage errors. Update the [command index](docs/vmnook-cli.md#command-index) when adding or removing commands.
 
 The forbidden-strings check uses an optional untracked `forbidden-strings.txt` or a list supplied by the CI administrator. The anonymity check works without a local list. To run both checks against staged content on every commit, enable the repository hook once per clone.
 

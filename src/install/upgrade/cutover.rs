@@ -286,6 +286,36 @@ fn plan(host: &Host, vms: Vec<String>, release: String, adopt: Option<&str>) -> 
     }
 }
 
+fn check_disk_space(host: &Host, ssd: &Path, entries: &[Value]) -> Result<()> {
+    let mut total = 0;
+    let mut largest = 0;
+    for row in entries {
+        let disk = host
+            .vms
+            .join(row["name"].as_str().unwrap())
+            .join("rootfs.ext4");
+        let allocated = u128::from(
+            platform::open_owned(&disk, 0o077, true)?
+                .metadata()?
+                .blocks(),
+        ) * 512;
+        total += allocated;
+        largest = largest.max(allocated);
+    }
+    // Both sparse images stay in the journal. Publication replaces one disk
+    // at a time, and each migrated image may gain a copy of the new binary.
+    let binary = u128::from(fs::metadata("/proc/self/exe")?.len());
+    let required = 2 * total + largest + binary * (entries.len() as u128 + 2) + (64 << 20);
+    let available = platform::available_space(&File::open(ssd)?)?;
+    if available < required {
+        return Err(Failure::refused(format!(
+            "Insufficient space on {} for upgrade and rollback: need {required} bytes, have {available}",
+            ssd.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn check_plan(host: &Host, ssd: &Path, adopt: Option<&str>) -> Result<()> {
     let entries = inspect::inventory(host)?;
     let config = inspect::config(host)?;
@@ -316,6 +346,9 @@ pub(super) fn check_plan(host: &Host, ssd: &Path, adopt: Option<&str>) -> Result
             "Unrecognized controller at {BIN}"
         )));
     }
+    if !ssd.join(".vmnook-upgrade").try_exists()? {
+        check_disk_space(host, ssd, &entries)?;
+    }
     Ok(())
 }
 
@@ -334,6 +367,8 @@ fn prepare(
             "Lifecycle config contains a VM without a private disk",
         ));
     }
+    // Recheck after acquiring the upgrade and VM locks, before staging files.
+    check_disk_space(host, ssd, &entries)?;
     let stage = tempfile::Builder::new()
         .prefix(".vmnook-prepare-")
         .tempdir_in(ssd)?;
@@ -362,13 +397,17 @@ fn prepare(
     }
     let staged_bin = platform::read_bounded(File::open("/proc/self/exe")?, 64 << 20)?;
     for row in &entries {
-        if let Err(error) = stage_disk(
-            host,
-            root,
-            row,
-            config.get(row["name"].as_str().unwrap()),
-            &mut journal,
-        ) {
+        let name = row["name"].as_str().unwrap();
+        let guest = root.join(format!("guest-{name}"));
+        if let Err(error) = stage_disk(host, root, &guest, name, config.get(name), &mut journal) {
+            // A copy failure cannot leave a mount. Only retain the staging
+            // tree if the guest may still be mounted after a migration error.
+            let mount = guest.join(".lifecycle/enroll-root");
+            if matches!(mount.try_exists(), Ok(false))
+                || matches!(crate::enrollment::mount_source(host, &mount), Ok(None))
+            {
+                return Err(error);
+            }
             let path = stage.keep();
             return Err(Failure::failed(format!(
                 "{}; preparation retained at {}",
@@ -777,23 +816,22 @@ fn legacy_vm(native: &str) -> String {
 fn stage_disk(
     host: &Host,
     root: &Path,
-    row: &Value,
+    next: &Path,
+    name: &str,
     config: Option<&Value>,
     journal: &mut Journal,
 ) -> Result<()> {
-    let name = row["name"].as_str().unwrap();
     let path = host.vms.join(name).join("rootfs.ext4");
     let old = platform::open_owned(&path, 0o077, true)?;
     let mode = old.metadata()?.mode() & 0o7777;
     let index = journal.files.len();
-    let next = root.join(format!("guest-{name}"));
     let state = next.join(".lifecycle");
-    fs::DirBuilder::new().mode(0o700).create(&next)?;
+    fs::DirBuilder::new().mode(0o700).create(next)?;
     fs::DirBuilder::new().mode(0o700).create(&state)?;
     let new_disk = next.join("rootfs.ext4");
     copy_sparse(host, &path, &root.join(format!("{index}.old")), mode)?;
     copy_sparse(host, &path, &new_disk, mode)?;
-    crate::enrollment::with_guest_disk(host, &next, &state, name, |guest| {
+    crate::enrollment::with_guest_disk(host, next, &state, name, |guest| {
         migrate_guest(host, guest, name, config)
     })?;
     fs::rename(new_disk, root.join(format!("{index}.new")))?;

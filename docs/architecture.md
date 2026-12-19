@@ -1,6 +1,6 @@
 # VMNook architecture
 
-VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux host with KVM and systemd. Each VM has its own Linux user, writable disk and Harness sessions. Members open Harness in a browser. The operator manages VMs from the host with [the VMNook CLI](vmnook-cli.md), and can optionally confirm host commands proposed from an `adm` guest.
+VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux host with KVM and systemd. Each VM has its own Linux user, writable disk and Harness sessions. Members open Harness in a browser. The operator manages VMs from the host with [the VMNook CLI](vmnook-cli.md), or from the optional [admin interface](#host-administration-optional). The portal opens an interactive root terminal on the selected host. The `vmadm` CLI previews a single editable command.
 
 ![VMNook architecture, optional host administration and alert delivery to Synology Web Station](images/architecture.svg)
 
@@ -37,17 +37,19 @@ The optional shared storage serves the same host directories over SMB to LAN cli
 
 ## Browser access and lifecycle
 
-A Gateway serves one VM on its own LAN HTTPS origin. A host-side account is bound to one VM. Gateway sessions are checked against that binding, and the [restricted Harness profile](lan-gateway.md#restricted-profile) limits browser RPCs and observation streams. Harness listens on guest loopback. The controller reaches it through a pinned SSH host key and a forced guest command. The controller key can run only the managed helper.
+A Gateway serves one VM on its own LAN HTTPS origin. Each host-side account is bound to one VM. Several accounts can share a workspace and its guest identity. The administrative workspace requires one dedicated operator. Gateway sessions are checked against that binding, and the [restricted Harness profile](lan-gateway.md#restricted-profile) limits browser RPCs and observation streams. Harness listens on guest loopback. The controller reaches it through a pinned SSH host key and a forced guest command. The controller key can run only the managed helper.
 
 Enrollment creates a separate Ed25519 key for [`vmnook sh`](vmnook-cli.md#run-a-guest-command) in the VM's root-only `.lifecycle/ssh-shell` file on the host. The guest accepts this key for the tracked user shell with no PTY or forwarding. The operator can also authorize owner keys for interactive SSH. Both kinds of shell take the same lock against stop and suspend.
 
 Opening the Gateway page or submitting a chat command can wake a VM. The Gateway shows progress while the guest starts and returns a retry page if the start fails. The controller admits work and checks for idleness before saving state. It rechecks admission before suspending so a request arriving during the check can cancel the stop or wait for wake. A failed connection after handoff can leave the request outcome uncertain. The operator checks the session before clearing that state.
 
-The controller reserves runtime capacity from the beginning of a start or restore until Firecracker exits. The default limit is two active VMs. Use [`vmnook capacity`](runbook.md#set-the-running-vm-limit) to set it from 1 to 64. At capacity, a new start is refused. Priority is used by the operator's forced suspend command. A suspend snapshot saves memory and device state against the existing disk and checks compatibility on resume. A backup restores the disk and configuration for a cold boot.
+The controller reserves runtime capacity from the beginning of a start or restore until Firecracker exits. The default limit is two active VMs. Use [`vmnook capacity`](runbook.md#set-the-running-vm-limit) to set it from 1 to 64. At capacity, a new start is refused. Priority is used by the operator's forced suspend command. A suspend snapshot saves memory and device state against the existing disk. Resume checks compatibility before starting work. A policy report can reuse the Firecracker hash across manifests after reopening and checking the executable for each one. The cache ends with the report. A backup restores the disk and configuration for a cold boot.
 
 ## Host administration (optional)
 
 Host administration combines an unprivileged `adm` guest with a trusted operator interface. The host assigns the role separately from the VM name. See [setup](quick-setup-guide.md#5-optional-admin-access) and the [runbook](runbook.md#administer-hosts-from-the-adm-vm).
+
+![The adm VM suggests a command. The operator selects worker-1 in the controller portal and starts the demo VM on that paired node.](images/host-administration.svg)
 
 - **Independent topology.** Each controller has an `adm` VM. The shared portal at `/admin` embeds Harness in a separate origin. The `/vmadm` skill reads host aliases from `~/.dsh/vmnook-hosts.json` and returns copyable Bash. Only the operator can open the host terminal and enter commands.
 - **Shared topology.** One controller has the `adm` VM. Additional nodes trust only the operator and sudo identity chosen at pairing. The peers pin certificates exchanged manually and checked by SHA-256 over an independent channel. The controller forwards terminal traffic over mutual TLS 1.3 on TCP `18444` to the selected node. Unavailable targets fail without fallback.

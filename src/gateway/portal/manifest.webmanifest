@@ -1,0 +1,10 @@
+{
+  "name": "VMNook",
+  "short_name": "VMNook",
+  "start_url": "/",
+  "display": "browser",
+  "icons": [
+    { "src": "__ICON_192__", "sizes": "192x192", "type": "image/png" },
+    { "src": "__ICON_512__", "sizes": "512x512", "type": "image/png" }
+  ]
+}

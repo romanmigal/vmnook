@@ -2,7 +2,6 @@ pub mod control;
 pub mod power;
 mod retention;
 pub use retention::prune_snapshots;
-pub(crate) mod warm;
 pub mod web;
 
 use crate::{
@@ -183,7 +182,7 @@ impl<'a> Vm<'a> {
         Ok((power, identity))
     }
 
-    fn require_start(&self, launch: bool, release: &mut policy::ReleaseDigest) -> Result<()> {
+    fn require_start(&self, launch: bool) -> Result<()> {
         self.require_enrollment()?;
         let name = self.name;
         let _reservation = if launch {
@@ -204,7 +203,7 @@ impl<'a> Vm<'a> {
                 )));
             }
         }
-        if policy::report_with_release(self.host, &self.root, name, release)?.is_mismatch() {
+        if policy::report(self.host, &self.root, name)?.is_mismatch() {
             return Err(Failure::refused(format!(
                 "{name}: policy mismatch; run sudo vmnook policy status {name}, stop the VM, then run sudo vmnook policy bump {name}"
             )));
@@ -285,14 +284,6 @@ impl<'a> Vm<'a> {
     }
 
     fn snapshot(&self, state: &Value) -> Result<PathBuf> {
-        self.snapshot_with_release(state, &mut policy::ReleaseDigest::default())
-    }
-
-    fn snapshot_with_release(
-        &self,
-        state: &Value,
-        release: &mut policy::ReleaseDigest,
-    ) -> Result<PathBuf> {
         let mismatch = || {
             Failure::refused(format!(
                 "{}: snapshot or its backing files changed; run sudo vmnook cold-boot {} or sudo vmnook policy recover {}",
@@ -304,7 +295,7 @@ impl<'a> Vm<'a> {
             .filter(|name| policy::valid_snapshot(name))
             .ok_or_else(mismatch)?;
         let directory = self.state.join(name);
-        let report = policy::active_report(self.host, &self.root, self.name, release)?;
+        let report = policy::active_report(self.host, &self.root, self.name)?;
         if report.is_mismatch()
             || !report
                 .snapshots
@@ -408,14 +399,6 @@ impl<'a> Vm<'a> {
     }
 
     fn resume_api(&self, process: Value) -> Result<Value> {
-        self.resume_with_release(process, &mut policy::ReleaseDigest::default())
-    }
-
-    fn resume_with_release(
-        &self,
-        process: Value,
-        release: &mut policy::ReleaseDigest,
-    ) -> Result<Value> {
         let (power, observed) = self.actual(true)?;
         if process != observed || !matches!(power, Power::Paused | Power::Running) {
             return Err(Failure::refused(format!(
@@ -424,7 +407,7 @@ impl<'a> Vm<'a> {
             )));
         }
         if power == Power::Paused {
-            self.snapshot_with_release(&self.state()?, release)?;
+            self.snapshot(&self.state()?)?;
             self.api(Method::PATCH, "/vm", Some(json!({"state":"Resumed"})), 5)?;
         }
         self.record(json!({"phase":"running","snapshot":null,"idle_since":null,"process":process}))
@@ -492,33 +475,7 @@ impl<'a> Vm<'a> {
                 crate::model::proxy_change::apply(self.host, &self.root, &self.state, self.name)?;
             }
         }
-        let trial_clock = Instant::now();
-        // Only the saved-process resume below shares this digest across checks.
-        // Each check still reopens the release and verifies its metadata.
-        let mut release = policy::ReleaseDigest::default();
-        self.require_start(false, &mut release)?;
-        if warm::enabled(self.name) && self.root == Path::new("/srv/ssd/vms").join(self.name) {
-            let saved = self.state()?;
-            if saved["phase"] == "saved" {
-                let process = saved["process"].clone();
-                if self.actual(false)? != (Power::Paused, process.clone())
-                    || control::unresolved(&saved)
-                {
-                    return Err(Failure::refused("Test suspend process changed"));
-                }
-                // Validate snapshot BEFORE allowing a transition, keep all regular resume checks.
-                self.snapshot_with_release(&saved, &mut release)?;
-                let checked = trial_clock.elapsed().as_millis();
-                self.record(json!({"phase":"resuming","process":process}))?;
-                self.resume_with_release(process, &mut release)?;
-                eprintln!(
-                    "bench14 same_process checked_ms={} resumed_ms={}",
-                    checked,
-                    trial_clock.elapsed().as_millis()
-                );
-                return Ok(());
-            }
-        }
+        self.require_start(false)?;
         let before_start = self.reconcile()?;
         if before_start["phase"] == "running" {
             return Ok(());
@@ -733,7 +690,7 @@ fn read_slots_with(mut open: impl FnMut() -> io::Result<File>) -> Result<Value> 
 
 pub fn launch(host: &Host, name: &str) -> Result<u8> {
     let vm = Vm::open(host, name)?;
-    vm.require_start(true, &mut policy::ReleaseDigest::default())?;
+    vm.require_start(true)?;
     let state = vm.state()?;
     let mut process = Command::new(&host.firecracker);
     process.arg("--api-sock").arg(&vm.socket);
@@ -778,7 +735,7 @@ pub fn start(host: &Host, name: &str, cold: bool, show_result: bool) -> Result<u
                 )));
             }
             if state["phase"] == "suspended" {
-                vm.require_start(false, &mut policy::ReleaseDigest::default())?;
+                vm.require_start(false)?;
                 // Keep the capacity lock through retirement and launch.
                 capacity = Some(vm.available_slots()?);
                 vm.retire_snapshot(&state)?;
@@ -969,7 +926,7 @@ pub(crate) fn firecracker_api(
     timeout: u64,
 ) -> Result<Value> {
     let request_error = |error: reqwest::Error| {
-        Failure::failed(format!("{}: Firecracker {verb} {path}: {error}", name))
+        Failure::failed(format!("{name}: Firecracker {verb} {path}: {error}"))
     };
     let client = Client::builder()
         .unix_socket(socket.to_owned())

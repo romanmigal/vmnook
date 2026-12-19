@@ -1,8 +1,12 @@
 {
-  "version": "2026-12-05",
+  "version": "2026-12-19",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "models": {
+    "deepseek-flash": {
+      "input": 0.15,
+      "output": 0.60
+    },
     "deepseek-v4.1-flash": {
       "input": 0.15,
       "output": 0.60

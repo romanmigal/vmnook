@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  {icons}
+  <style>{css}</style>
+</head>
+<body>
+  <svg class="sky" width="100%" height="100%" aria-hidden="true">
+    <pattern id="stars" width="413" height="307" patternUnits="userSpaceOnUse" patternTransform="rotate(-17)" fill="#fff1d9">
+      <circle cx="45" cy="138" r="1.1"/><circle cx="279" cy="117" r="1"/>
+      <circle cx="217" cy="280" r="1.4"/><circle cx="174" cy="55" r=".7"/>
+      <circle cx="385" cy="261" r=".8"/><circle cx="106" cy="201" r=".7"/>
+      <path d="M343 37l1 4 4 1-4 1-1 4-1-4-4-1 4-1Z"/>
+    </pattern>
+    <rect width="100%" height="100%" fill="url(#stars)"/>
+  </svg>
+  <svg class="hills" viewBox="0 0 1440 440" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+    <path fill="#465780" d="M0 113l110 38 102-40 111 73 145-30 297 91 206-76 97 19 123-65 41 6 95-52 113 35v328H0Z"/>
+    <path fill="#2c4168" d="M0 68l133 32 148 83 92 19 233 90 314-48 114 8 233-73 173-50v311H0Z"/>
+    <path fill="#1d3153" d="M0 172q174 8 448 121t992-118v265H0Z"/>
+    <g fill="#101b32">
+      <defs><path id="pine" d="M0 0l-15 44 6-2-14 34 8-3-15 38h60L15 73l8 3L9 42l6 2Z"/></defs>
+      <use href="#pine" x="1257" y="146"/>
+      <use href="#pine" transform="translate(1306 84) scale(1.48)"/>
+      <use href="#pine" transform="translate(1385 46) scale(1.62)"/>
+      <use href="#pine" transform="translate(72 68) scale(1.93)"/>
+      <use href="#pine" transform="translate(137 155) scale(1.29)"/>
+      <use href="#pine" transform="translate(212 225) scale(.9)"/>
+      <path d="M1110 306v-65h-13l42-42h48v-11h10v11l35 42h-13v65Z"/>
+      <path fill="#203151" d="M1139 209l30 32v31h-60v-31Z"/>
+      <path fill="#ffbf59" d="M1126 243h9v13h-9zm13 0h9v13h-9zm48 3h12v10h-12z"/>
+      <path d="M0 238c184 54 291 121 553 130s657-88 887-190v262H0Z"/>
+    </g>
+  </svg>
+  <main>
+    <header>
+      <img alt="" width="68" height="68" src="data:image/svg+xml;base64,{logo}">
+      <h1>{heading}</h1>
+      <p>{subtitle}</p>
+    </header>
+    {alert}
+    <form method="post" action="{action}">
+      {vm}{credentials}
+      <button type="submit">{button}
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+      </button>
+    </form>
+  </main>
+</body>
+</html>

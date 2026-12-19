@@ -6,6 +6,20 @@ The proxy admits four requests at a time, with two slots per guest IP. This lets
 
 Up to eight more requests can wait for a slot for up to 15 seconds. If the queue is full or the wait expires, the proxy returns HTTP 503 with `Retry-After: 1`. Once admitted, a request has a separate 15-second deadline to send its body, capped at 32 MiB. The upstream timeout governs the response stream.
 
+## Protect provider credentials
+
+Use HTTPS for provider URLs. HTTP is accepted only for a literal loopback IP such as `http://127.0.0.1:8000` or `http://[::1]:8000`. An HTTP URL with `localhost`, a LAN address or a remote hostname fails validation. Remove URL fragments and embedded credentials. Put provider authentication in the route's private headers. Requests with multiple copies of the configured authentication header are rejected.
+
+Keep the configuration and TLS private key as root-owned, single-link regular files with mode `0600`. Use a regular root-owned certificate without group or other write permission. Replace symlinks with installed files. For a custom configuration, check it before restarting the service.
+
+```bash
+sudo vmnook host model-proxy --config /etc/vmnook-model-proxy.json --check
+```
+
+When using `vmnook host install-model-proxy`, put `log`, `budget.state` and `budget.event_log` directly in `/var/log/vmnook-model-proxy/`. The systemd unit grants write access there. Use the installer's `--dry-run` to check the service configuration. The standalone proxy can use other absolute paths.
+
+For a monthly estimate, run `sudo vmnook host model-usage-report --month 2026-01`. Use four digits for the year and two for the month. The bundled table estimates `deepseek-flash` at the [DeepSeek off-peak rates](https://api-docs.deepseek.com/quick_start/pricing/) for uncached input and output. It does not account for cache discounts or peak hours. Use `--prices FILE` for custom rates and the provider's records for actual charges.
+
 ## Enable automatic setup
 
 The first activation defaults to **OpenCode Go** and prompts for its API key with hidden input.
@@ -35,6 +49,8 @@ sudo vmnook slot assign 2 model-demo
 If the guest template or Harness profile is incompatible with the proxy, slot assignment stops before reserving the slot. Fix the profile or detach the VM before assigning a slot for direct access.
 
 ## Requests with a monthly budget
+
+Without a budget, an authenticated GET route such as `/v1/models` can coexist with a model allowlist. The allowlist applies to POST requests. A GET route returns the upstream response, which may list models the VM cannot use.
 
 When `budget` is configured, all configured routes must accept JSON POST requests and end in `/chat/completions` or `/messages`. The config check rejects other routes. Use an upstream that implements the corresponding protocol. Chat Completions requires exactly one of `max_tokens` and `max_completion_tokens`. Messages requires `max_tokens`. Use the field supported by your upstream.
 

@@ -1,7 +1,7 @@
 use crate::platform::{self, Host};
-use serde_yaml_ng::Value;
 use std::collections::HashSet;
 use std::path::Path;
+use yaml_serde::Value;
 
 pub fn configured_model(host: &Host, disk: &Path, name: &str) -> Option<String> {
     platform::open_owned(disk, 0o077, false).ok()?;
@@ -23,8 +23,15 @@ pub fn configured_model(host: &Host, disk: &Path, name: &str) -> Option<String> 
     model(&guest_file(host, disk, &path)?)
 }
 
+pub(crate) fn parse(profile: &str) -> Option<Value> {
+    if !crate::model::plain_yaml(profile.as_bytes()) {
+        return None;
+    }
+    yaml_serde::from_str(profile).ok()
+}
+
 pub(crate) fn model(profile: &str) -> Option<String> {
-    let parsed = serde_yaml_ng::from_str::<Value>(profile).ok()?;
+    let parsed = parse(profile)?;
     let entries = parsed.as_sequence()?;
     let mut ids = HashSet::new();
     let mut result = None;
@@ -74,6 +81,13 @@ mod tests {
         let profile = "- id: agent-default-model\n  config:\n    provider: deepseek\n    model: 'deepseek-chat'\n";
         assert_eq!(model(profile).as_deref(), Some("deepseek/deepseek-chat"));
         assert_eq!(model(&profile.repeat(2)), None);
+        for provider in ["&source deepseek", "!!str deepseek"] {
+            assert!(
+                model(&profile.replace("provider: deepseek", &format!("provider: {provider}")))
+                    .is_none()
+            );
+        }
+        assert!(parse("- &base {id: foo}\n- *base").is_none());
         assert!(model(&format!("{profile}    model: twice\n")).is_none());
     }
 }

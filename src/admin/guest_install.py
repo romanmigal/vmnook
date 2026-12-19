@@ -28,7 +28,11 @@ if target.exists():
         if path.is_file() and path.name != ".vmnook.json":
             actual[str(path.relative_to(target))] = hashlib.sha256(path.read_bytes()).hexdigest()
     marker = target / ".vmnook.json"
-    if not marker.is_file() or json.loads(marker.read_text()) != actual:
+    try:
+        recorded = json.loads(marker.read_text(encoding="utf-8")) if marker.is_file() else None
+    except (OSError, ValueError, RecursionError):
+        recorded = None
+    if recorded != actual:
         if not data["adopt"]:
             print("custom")
             sys.exit(0)

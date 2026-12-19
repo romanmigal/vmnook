@@ -80,7 +80,6 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`health --nfs`](#inspect-vms)
 - [`help`](#inspect-vms)
 - [`host backup-to-synology`](#backups-1)
-- [`host bench-vm-ssd`](#storage-and-network)
 - [`host build-guest-template`](#provisioning-and-templates)
 - [`host check-gateway-enrollment`](#installation-and-checks)
 - [`host check-guest-template`](#provisioning-and-templates)
@@ -88,6 +87,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`host create-personal-vm`](#provisioning-and-templates)
 - [`host export-storage-nfs`](#storage-and-network)
 - [`host harness-gateway`](#services-and-reports)
+- [`host harness-portal`](#services-and-reports)
 - [`host install-backup-to-synology`](#backups-1)
 - [`host install-harness-audit-rsyslog`](#installation-and-checks)
 - [`host install-harness-web`](#provisioning-and-templates)
@@ -97,12 +97,12 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`host install-vmnook-alerts`](#installation-and-checks)
 - [`host install-vmnook-entry`](#installation-and-checks)
 - [`host install-vmnook-isolation`](#storage-and-network)
+- [`host internet-worker`](#services-and-reports)
 - [`host model-proxy`](#services-and-reports)
 - [`host model-proxy-firewall`](#installation-and-checks)
 - [`host model-usage-report`](#services-and-reports)
 - [`host prune-harness-sessions`](#provisioning-and-templates)
 - [`host refresh-installed-storage`](#storage-and-network)
-- [`host setup-pi-ssh`](#services-and-reports)
 - [`host setup-ssd`](#storage-and-network)
 - [`host smb-share`](#storage-and-network)
 - [`host vm-disk-backup`](#backups-1)
@@ -111,8 +111,8 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`host vmnook-alerts`](#services-and-reports)
 - [`host vmnook-console`](#services-and-reports)
 - [`host vmnook-template`](#provisioning-and-templates)
-- [`host wipe-old-vms`](#storage-and-network)
-- [`idle get` and `idle set`](#start-stop-and-suspend)
+- [`idle get`](#start-stop-and-suspend)
+- [`idle set`](#start-stop-and-suspend)
 - [`internet grant`](#internet-access)
 - [`internet revoke`](#internet-access)
 - [`internet status`](#internet-access)
@@ -314,7 +314,7 @@ sudo vmnook policy recover demo && sudo vmnook cold-boot demo
 
 For a new Gateway, setup grants the initial account web terminal access and manual tool approvals. Set the [host defaults](lan-gateway.md#web-terminal-access) to configure these permissions independently.
 
-Use `--port` to select the port on the host's LAN address. An explicit `--origin` must include HTTPS and a port. Use `--listen` for a DNS origin or when the host has multiple candidate addresses. A preissued certificate and key must reside under `/etc/harness-gateway/` and cover the origin.
+Use `--port` to select the port on the host's LAN address. An explicit `--origin` must include HTTPS and a port, including `:443` for standard HTTPS. Setup prints the browser URL without the default port. Use `--listen` for a DNS origin or when the host has multiple candidate addresses. A preissued certificate and key must reside under `/etc/harness-gateway/` and cover the origin.
 
 ```sh
 sudo vmnook gateway setup demo --user demo-user --port 8443
@@ -331,7 +331,7 @@ Set the new account's password at the prompt. Trust the generated certificate on
 | `access grant USER --vm NAME` | Adds a Gateway account for one stopped VM with a configured Gateway and matching policy. Prompts for a password. |
 | `access reset-password USER` | Sets a new password and requires existing sessions to sign in again. |
 | `access revoke USER` | Removes the grant. Live HTTP and WebSocket sessions lose access at the next authorization check. |
-| `access check` | Checks Gateway config, host defaults, accounts, session key and enrollment. Exits `3` on a failed check. |
+| `access check` | Checks Gateway config, TLS certificate names and validity dates, host defaults, accounts, session key and enrollment. Exits `3` on a failed check. |
 
 After revoking an account on a running VM, stop the VM and run `policy bump` to record the new policy. Use `policy init` if policy is missing.
 
@@ -421,7 +421,7 @@ sudo vmnook guest-password set demo
 | --- | --- |
 | `admin setup` | Interactive setup. Choice `1` creates or adopts an `adm` controller on this host, with its VM, model route, Gateway and `/vmadm` skill. Choice `2` installs only the host executor and `vmadm` client on a node and pairs it with a controller. Rerunning setup refreshes the installed client and, on a controller, the guest skill and command reference. |
 | `admin status` | Shows the local role, host alias, operator and paired hosts. |
-| `admin pair` | Exchanges public identities with another host and adds it as a peer. Prints the local public identity and SHA-256 fingerprint, asks for the peer identity, shows the peer fingerprint and asks for confirmation. A node can have one controller; unpair it first to replace the controller. |
+| `admin pair` | Exchanges public identities with another host and adds it as a peer. Prints the local public identity and SHA-256 fingerprint, asks for the peer identity, shows the peer fingerprint and asks for confirmation. Host aliases must be unique regardless of case. A node can have one controller. Unpair it first to replace the controller. |
 | `admin unpair NAME` | Revokes local trust, requests reciprocal revocation, rotates the local grant and stops the peer listener when no peers remain. |
 | `admin disable` | Confirms, then revokes local administrative access: clears peers, rotates the grant, stops the peer listener and moves a managed `vmadm` to `/etc/vmnook/admin/`. The `adm` VM, its disk and data are retained. |
 | `admin plan-create NAME --host ALIAS [--class CLASS] [--user LOGIN]` | Prints a creation script for this host. Requires its own configured alias. No remote execution or resource reservation. |
@@ -476,7 +476,7 @@ The controller's registered `adm` VM can go from `running` to `suspended` while 
 - **Missing details.** If the host is ambiguous, unknown or conflicts with `--host`, the CLI prints a hint before contacting DeepSeek. If the task needs more detail, the model can return a hint instead of a command. Rerun `vmadm` with the missing detail. There is no follow-up prompt and nothing runs.
 - **Program confirmations.** After Enter, the command can ask you to type the VM name or answer a yes/no prompt in the same terminal, including on a paired host. Check the target and the displayed disk path. Type the answer only after the prompt appears. Ctrl+C cancels the pending confirmation. Each prompt expires after three minutes and accepts one visible line of up to 256 bytes. For a full interactive program, use the [portal host terminal](lan-gateway.md#host-administration-panel).
 - **Hidden input.** After Enter, VMNook can ask for a password or API key in the same terminal, including on a paired host. For a new Gateway account, type the password at `Gateway password:` and enter it again at `Repeat password:`. Neither entry is shown. If the account already exists, setup skips these prompts. Each prompt accepts a fresh answer and expires after three minutes. Ctrl+C cancels the pending input. Keep passwords and keys out of the request and command.
-- **Output.** The CLI shows up to 32 KiB of output and exits with the command's status. Successful runs omit the operation ID. If the command fails or you interrupt it after launch, the CLI prints `sudo vmnook admin result --host NAME ID` with the target and ID filled in. If the terminal disconnects first, find the ID in the [target host's audit log](audit.md). Check the outcome before retrying. Edits, passwords, exit status and output stay outside the model conversation.
+- **Output.** The CLI shows up to 32 KiB of output and exits with the command's status. If a prompt follows a longer log, the CLI marks the truncation and shows recent complete lines with the prompt. Cancel if the context is unclear. If the prompt itself is too long to display safely, check the operation status and use the portal host terminal. Successful runs omit the operation ID. If the command fails or you interrupt it after launch, the CLI prints `sudo vmnook admin result --host NAME ID` with the target and ID filled in. If the terminal disconnects first, find the ID in the [target host's audit log](audit.md). Check the outcome before retrying. Edits, passwords, exit status and output stay outside the model conversation.
 - **No terminal.** When either stdin or stdout is redirected, the CLI only prints a suggested command or a hint. It cannot run commands.
 - **Custom prompts.** Use the portal host terminal for programs with their own interactive prompts. After three minutes without a recognized prompt, `vmadm` prints a reminder and keeps waiting. Check the operation before retrying.
 - **Limits and errors.** Requests and commands are limited to 16 KiB each. Use a single printable command line without tabs. Each hidden answer accepts up to 1024 bytes of printable text. A hint returns `2`, cancellation returns `130`, and an invalid model reply or transport error fails without automatic retries. Jobs have a one-hour time limit.
@@ -561,7 +561,7 @@ At `Type the VM name to confirm:`, enter `demo` only if you intend to delete tha
 
 ### Uninstall
 
-`uninstall` runs the release installer's removal path and is available only for installations made by that installer. After confirmation it disables configured host administration while keeping the `adm` VM and its data, suspends running guests, waits for queued backups, removes the entry units, timers, CLI links and any data mount unit it owns, and keeps guest disks, backups, shared storage, `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle` and `/etc/harness-gateway`. To remove one VM instead, use `destroy NAME`.
+`uninstall` runs the release installer's removal path and is available only for installations made by that installer. After confirmation it suspends running guests, waits for queued backups and disables configured host administration without waking `adm`. It removes the entry units, timers, CLI links and any data mount unit it owns. It keeps guest disks (including `adm`), backups, shared storage, `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle` and `/etc/harness-gateway`. To remove one VM instead, use `destroy NAME`.
 
 ```sh
 sudo vmnook uninstall
@@ -576,13 +576,14 @@ sudo vmnook uninstall
 | Command | What it does |
 | --- | --- |
 | `host vm-lifecycle network\|launch\|tick\|rpc\|start\|cold-boot\|acknowledge\|status\|watch\|health\|policy\|force-suspend` | Lifecycle controller behind `vm-lifecycle.service` and the per-VM units. `network`, `launch`, `tick` and `rpc` are unit-side operations; `watch` runs the periodic watcher (`--interval`, default 5 seconds); `policy` takes the same actions as `vmnook policy`; `start`, `cold-boot`, `acknowledge`, `status` and `force-suspend` mirror the public commands; `health` prints the controller's health summary. |
+| `host harness-portal [--config-dir DIR] [--port PORT]` | Shared HTTPS sign-in and admin terminal (`vmnook-gateway-portal.service`). Defaults to `/etc/harness-gateway` and TCP 8440. |
 | `host harness-gateway NAME --config PATH` | Per-VM HTTPS and WebSocket Gateway (`harness-gateway@NAME.service`). `--lifecycle` overrides `/etc/vm-lifecycle.json`. |
 | `host vmnook-console serve --vm NAME --socket PATH PROGRAM...` | Serial console relay started by the VM unit. `attach --socket PATH` connects one local client and backs `vmnook console`. |
+| `host internet-worker NAME --config PATH` | Internal service for one VM’s internet access. The network controller starts it through systemd. |
 | `host model-proxy --config PATH [--check]` | Host model proxy service. `--check` validates the configuration and exits. |
 | `host model-usage-report --month YYYY-MM` | Builds the monthly token and cost report from proxy logs. `--proxy-log`, `--provider-csv`, `--tz`, `--prices`, `--json-out` and `--markdown-out` override the defaults. |
 | `host vmnook-alerts check\|status` | Evaluates failed VMs, probe streaks and stale backups. `check` delivers the configured webhook; `status` prints the current state. |
 | `host vmnook-alert-sink` | Local webhook receiver on `127.0.0.1:18080`; appends JSON alerts to `/var/log/vmnook-alerts.jsonl`. |
-| `host setup-pi-ssh` | macOS workstation bootstrap for SSH hosts and keys. `HOSTS` and `SSH_KEY` override the defaults. |
 
 ### Backups
 
@@ -616,12 +617,10 @@ journalctl -u backup-to-synology.service -n 20 --no-pager
 
 | Command | What it does |
 | --- | --- |
-| `host export-storage-nfs [--refresh] [MEMBERS...]` | Rewrites the managed member and exchange NFS exports for the `MEMBERS` environment list or the named accounts. `--refresh` also verifies the active exports. |
+| `host export-storage-nfs [--refresh [MEMBERS...]]` | Rewrites the managed member and exchange NFS exports. With `--refresh`, explicit names take precedence over the `MEMBERS` environment variable. Refresh requires at least one member and verifies the active exports. |
 | `host refresh-installed-storage` | Rebuilds the NFS exports for every installed member VM from the current slot table and verifies them. |
 | `host smb-share` | Configures the Samba member and exchange shares. `MEMBERS`, `LAN_NET`, `MOUNT`, `SMB_CONF` and `SMB_DROPIN_DIR` override the defaults. |
 | `host setup-ssd` | Partitions an empty data device and creates the ext4 mount unit. `DEV`, `MOUNT` and `LABEL` override the defaults; a foreign filesystem or partition table is refused. |
-| `host bench-vm-ssd` | Runs the disk benchmark against an unmanaged VM. `VM`, `GUEST`, `BENCH_SSD` and `BENCH_SD` override the defaults. |
-| `host wipe-old-vms [--yes] [--reboot]` | Destructive legacy teardown: removes old VM units and data below `VMS_DIR` and `OLD_BASE`. Preview without `--yes`. |
 | `host install-vmnook-isolation [--vm NAME] [--dry-run] [--remove]` | Installs or removes the systemd isolation drop-in for a VM unit. |
 
 ### Installation and checks

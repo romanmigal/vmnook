@@ -133,10 +133,12 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
 
 pub(crate) fn web_operator() -> Option<String> {
     let file = platform::open_owned(Path::new(CONFIG), 0o077, true).ok()?;
-    let config: serde_json::Value =
-        serde_json::from_slice(&platform::read_bounded(file, 128 * 1024).ok()?).ok()?;
+    let config = serde_json::Value::Object(crate::json::read_object(file, 128 * 1024).ok()?);
     let host = platform::Host::default();
-    let disk = std::fs::metadata("/srv/ssd/vms/adm/rootfs.ext4").ok()?;
+    let disk = platform::open_owned(Path::new("/srv/ssd/vms/adm/rootfs.ext4"), 0o077, true)
+        .ok()?
+        .metadata()
+        .ok()?;
     if config["role"] != "controller" || config["disk"].as_u64() != Some(disk.ino()) {
         return None;
     }

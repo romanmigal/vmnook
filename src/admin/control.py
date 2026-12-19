@@ -1,5 +1,6 @@
 """Host-side review and execution. Guest messages are never authority to run."""
 
+import errno
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ import syslog
 import tempfile
 import termios
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 ROOT = Path("/etc/vmnook/admin")
@@ -28,12 +29,15 @@ ADMIN_DISK = Path("/srv/ssd/vms/adm/rootfs.ext4")
 ACCOUNTS = Path("/etc/harness-gateway/users.yaml")
 BIN = os.environ.get("VMNOOK_BINARY", "/usr/local/bin/vmnook")
 LIMIT = 16 * 1024
+CONFIG_LIMIT = 128 * 1024
 MAX_OUTPUT = 32 * 1024
 CONFIRM_SECONDS = 180
+EXECUTE_SECONDS = 3500
 HIDDEN_LIMIT = 1024
 PUBLIC_LIMIT = 256
 ID = re.compile(r"[0-9a-f]{32}")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+GATEWAY_USER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._@-]{0,63}")
 
 
 def require(ok, message):
@@ -55,16 +59,45 @@ def private(path):
     )
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "Duplicate JSON field")
+    return fields
+
+
+@contextmanager
+def checked_file(path, forbidden=0o077):
+    # Check the open descriptor, including for repeated grant checks on a live PTY.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        require(
+            stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_nlink == 1 and not info.st_mode & forbidden,
+            f"Unsafe file {path}",
+        )
+        yield source
+
+
+def private_json(path, limit=64 * 1024):
+    with checked_file(path) as source:
+        data = source.read(limit + 1)
+    require(len(data) <= limit, f"File too large: {path}")
+    result = json.loads(data, object_pairs_hook=unique_fields)
+    require(isinstance(result, dict), f"Invalid configuration: {path}")
+    return result
+
+
+def disk_inode(path):
+    with checked_file(path) as disk:
+        return os.fstat(disk.fileno()).st_ino
+
+
 def config():
-    if not CONFIG.exists():
+    if not os.path.lexists(CONFIG):
         raise ValueError("No administrator configured. Run sudo vmnook admin setup.")
     private(ROOT)
-    s = CONFIG.lstat()
-    require(
-        stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid() and not s.st_mode & 0o077,
-        "Unsafe administrator configuration",
-    )
-    cfg = json.loads(CONFIG.read_bytes())
+    cfg = private_json(CONFIG, CONFIG_LIMIT)
     require(cfg["role"] in ("controller", "node"), "Administrative access disabled")
     return cfg
 
@@ -128,7 +161,9 @@ def checked_text(value, what):
 
 
 def script(value):
-    return checked_text(value, "script")
+    checked_text(value, "script")
+    require("\n" not in value, "Enter one command line.")
+    return value
 
 
 def inventory():
@@ -140,7 +175,7 @@ def inventory():
         require(re.fullmatch("[a-z][a-z0-9-]{0,19}", name), "Invalid local VM inventory")
         disk = Path("/srv/ssd/vms") / name / "rootfs.ext4"
         rows.append(
-            (name, vm["network_slot"], vm["phase"], disk.stat().st_ino if disk.exists() else None)
+            (name, vm["network_slot"], vm["phase"], disk_inode(disk) if os.path.lexists(disk) else None)
         )
     slots = json.loads(call(["slot", "status", "--all", "--json"], timeout=12))
     return rows, slots
@@ -206,7 +241,7 @@ def database():
 
 
 def operator_stamp(operator):
-    accounts = json.loads(ACCOUNTS.read_bytes())
+    accounts = private_json(ACCOUNTS)
     owners = [name for name, row in accounts.items() if "adm" in row["vms"]]
     require(owners == [operator], "Check the dedicated adm Gateway account and rerun admin setup")
     return hashlib.sha256(accounts[operator]["password_hash"].encode()).hexdigest()
@@ -214,7 +249,7 @@ def operator_stamp(operator):
 
 def check_guest(cfg):
     if cfg["role"] == "controller":
-        require(ADMIN_DISK.stat().st_ino == cfg["disk"], "Admin VM changed. Run admin setup again.")
+        require(disk_inode(ADMIN_DISK) == cfg["disk"], "Admin VM changed. Run admin setup again.")
 
 
 def grant(cfg, actor):
@@ -232,6 +267,7 @@ def grant(cfg, actor):
 
 
 def local(cfg, actor, session, action, data):
+    require(actor.startswith("cli:"), "Only CLI operators can submit or read jobs")
     with closing(database()) as db:
         return job_request(db, cfg, actor, session, action, data)
 
@@ -273,7 +309,7 @@ def job_request(db, cfg, actor, session, action, data):
     require(row is not None, "No matching operation on this host")
     if action in ("status", "reply"):
         owner = row["session"] == session and row["proposal"] == data.get("id")
-        live = owner and row["state"] == "running" and actor.startswith("cli:")
+        live = owner and row["state"] == "running"
         if action == "reply":
             require(live, "No confirmation for this session")
             return contact(row, {"token": checked(data["token"]), "line": data["line"]})
@@ -510,12 +546,12 @@ def captured(out, redactions, *, prompt=False):
             start = match.end()
         data.extend(out[start:MAX_OUTPUT])
     truncated = max(len(out), len(data)) > MAX_OUTPUT
-    require(not (prompt and truncated), "Prompt exceeds the output limit.")
+    require(not (prompt and truncated), "Prompt exceeds the output limit. Use the portal host terminal.")
     text = data[:MAX_OUTPUT].decode(errors="replace").replace("\r\n", "\n")
     return printable(text) + ("\n[truncated]" if truncated else "")
 
 
-def execute(command, row=None):
+def execute(command, row):
     # Give the command its own PTY, never the operator's login terminal.
     def child():
         os.chdir("/")
@@ -533,32 +569,18 @@ def execute(command, row=None):
             },
         )
 
-    tty = row is not None
-    if tty:
-        pid, fd = pty.fork()
-        if pid == 0:
-            try:
-                child()
-            finally:
-                os._exit(126)
-    else:
-        fd, write = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            try:
-                os.setsid()
-                os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
-                os.dup2(write, 1)
-                os.dup2(write, 2)
-                child()
-            finally:
-                os._exit(126)
-        os.close(write)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            child()
+        finally:
+            os._exit(126)
     out = bytearray()
     tail = b""
     redactions = set()
 
-    deadline = time.monotonic() + 3500
+    deadline = time.monotonic() + EXECUTE_SECONDS
+    status = None
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(fd, selectors.EVENT_READ)
@@ -566,14 +588,20 @@ def execute(command, row=None):
                 try:
                     chunk = os.read(fd, 8192)
                 except OSError as exc:
-                    if not tty or exc.errno != 5:
+                    if exc.errno != errno.EIO:
                         raise
                     break
                 if not chunk:
                     break
                 out.extend(chunk[: max(0, MAX_OUTPUT + HIDDEN_LIMIT - len(out))])
-                tail = (tail + chunk)[-256:]
-                if tty and (kind := prompt_kind(tail)):
+                tail = (tail + chunk)[-4096:]
+                if kind := prompt_kind(tail):
+                    if len(out) > MAX_OUTPUT:
+                        # Hidden replies cannot contain newlines. Drop the first
+                        # (possibly partial) line before redacting the suffix.
+                        recent = tail.partition(b"\n")[2]
+                        require(recent, "Prompt line too long. Use the portal host terminal.")
+                        out = bytearray(b"[Earlier output truncated. Cancel if unsure.]\n" + recent)
                     text = captured(out, redactions, prompt=True)
                     answered = confirm(row, fd, text, deadline, kind, redactions)
                     if answered is False:
@@ -583,9 +611,18 @@ def execute(command, row=None):
                         if kind == "prompt":
                             out.extend(b"\n")
                         tail = b""
-            else:
+        # EOF only closes the PTY. The process may still be running with all
+        # three descriptors redirected, so keep the same deadline while waiting.
+        while True:
+            finished, result = os.waitpid(pid, os.WNOHANG)
+            if finished:
+                status = result
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
                 os.killpg(pid, signal.SIGKILL)
-                out.extend(b"\nTimed out. Check host state.")
+                return 124, captured(out, redactions) + "\nTimed out. Check host state."
+            time.sleep(min(left, 0.05))
     except BaseException:
         try:
             os.killpg(pid, signal.SIGKILL)
@@ -594,7 +631,8 @@ def execute(command, row=None):
         raise
     finally:
         os.close(fd)
-        _, status = os.waitpid(pid, 0)
+        if status is None:
+            os.waitpid(pid, 0)
     code = os.waitstatus_to_exitcode(status)
     return code if code >= 0 else 128 - code, captured(out, redactions)
 
@@ -619,6 +657,7 @@ def run_job(db, data):
         )
     actor, name = row["actor"], row["host"]
     try:
+        require(actor.startswith("cli:"), "Only CLI operators can run jobs")
         current = inventory()
         cfg = config()
         require(
@@ -631,7 +670,7 @@ def run_job(db, data):
             inventory_matches(cfg, row["fingerprint"], *current),
             "VM inventory changed. Review a new plan.",
         )
-        code, output = execute(row["script"], row if actor.startswith("cli:") else None)
+        code, output = execute(script(row["script"]), row)
     except Exception as exc:
         code, output = (
             1,
