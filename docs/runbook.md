@@ -294,7 +294,7 @@ To find the shared sign-in URL, read the latest portal startup entry from this b
 sudo journalctl -u vmnook-gateway-portal.service -b --no-pager -o cat --grep='Gateway sign-in URL:' -n 1
 ```
 
-Open the reported URL and enter the VM name, Gateway username and password. [Shared sign-in setup](lan-gateway.md#shared-sign-in-on-one-host)
+Open the reported URL and enter your Gateway username and password. If you have multiple workspaces, select one to open in a new tab. [Shared sign-in setup](lan-gateway.md#shared-sign-in-on-one-host)
 
 To find the direct Gateway URL for one VM, check its status.
 
@@ -318,22 +318,22 @@ Use separate Gateway accounts for members. Choose the command for the task at ha
 sudo vmnook access list --vm demo
 ```
 
-**Grant access.** Create the `demo-helper` account for `demo` and set its password at the prompt. The VM must be stopped, with a configured Gateway and matching policy.
+**Grant access.** If `demo-helper` exists, this adds `demo` to that account. For a new login, set the password at the prompt. The VM must be stopped, with a configured Gateway and matching policy.
 
 ```bash
 sudo vmnook access grant demo-helper --vm demo
 ```
 
-**Reset a password.** Set a new password for `demo-helper` at the prompt. The member must sign in again.
+**Reset a password.** Set a new password for `demo-helper` at the prompt. The member must sign in again on every assigned VM.
 
 ```bash
 sudo vmnook access reset-password demo-helper
 ```
 
-**Revoke access.** Remove the grant for `demo-helper`. Existing sessions lose access at the next authorization check.
+**Revoke access.** Remove access to `demo` only. Omit `--vm demo` to revoke every grant for this login on the host. The last removal deletes the account. Existing sessions lose access at the next authorization check.
 
 ```bash
-sudo vmnook access revoke demo-helper
+sudo vmnook access revoke demo-helper --vm demo
 ```
 
 **Check access configuration.** Validate the Gateway configuration, accounts, session key and enrollment. The command exits with status `3` if a check fails.

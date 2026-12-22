@@ -288,15 +288,17 @@ def portal_port():
     return int(option.group(1)) if option else 8440
 
 
-def plan_create(cfg, name, host, kind, user):
+def plan_create(cfg, name, host, kind, user="", existing_user=""):
     """Print a snapshot, never make a reservation or execute the plan."""
+    c.require(not (user and existing_user), "Use either --user or --existing-user, not both")
     c.require(host == cfg["name"], "Wrong host. Open the selected host terminal.")
     c.require(
         re.fullmatch("[a-z][a-z0-9-]{0,19}", name) and name not in ("root", "ubuntu"),
         "Invalid or reserved VM name",
     )
     c.require(kind in ("member", "test", "service"), "Invalid class")
-    c.require(c.GATEWAY_USER.fullmatch(user), "Invalid Gateway user")
+    login = existing_user or user or name
+    c.require(c.GATEWAY_USER.fullmatch(login), "Invalid Gateway user")
     if any(v["name"] == name for v in json.loads(c.call(["list", "--json"]))):
         print(f"{name} already exists on {host}. No creation commands generated.")
         print(c.call(["status", name]).decode().strip())
@@ -306,13 +308,27 @@ def plan_create(cfg, name, host, kind, user):
         not any(os.path.lexists(directory / (name + ext)) for ext in (".json", ".setup", ".json.setup")),
         "Gateway configuration already exists. Inspect it before creating this VM.",
     )
+    accounts = {}
     if os.path.lexists(c.ACCOUNTS):
         accounts = c.private_json(c.ACCOUNTS)
+        for key, account in accounts.items():
+            c.require(
+                isinstance(key, str) and c.GATEWAY_USER.fullmatch(key),
+                "Invalid Gateway identity record",
+            )
+            vms = c.account_vms(account)
+            c.require(
+                name not in vms,
+                "Gateway accounts still have access to this VM name. Inspect their grants first.",
+            )
+    if existing_user:
+        c.require(existing_user in accounts, "Gateway user not found. Choose an existing login or --user")
         c.require(
-            not any(name in account["vms"] for account in accounts.values()),
-            "Gateway accounts still have access to this VM name. Inspect their grants first.",
+            name != "adm" and "adm" not in accounts[existing_user]["vms"],
+            "The adm VM needs its own dedicated Gateway account; choose a separate login",
         )
-        c.require(user not in accounts, "Gateway login already in use")
+    else:
+        c.require(login not in accounts, "Gateway login already in use")
     slots = json.loads(c.call(["slot", "status", "--all", "--json"]))
     slot = next((s["slot"] for s in slots if s["state"] == "free"), None)
     c.require(type(slot) is int and 0 <= slot < 64, "No free network slot")
@@ -330,14 +346,15 @@ def plan_create(cfg, name, host, kind, user):
     address = str(ipaddress.IPv4Address(address))
     c.require(not ipaddress.ip_address(address).is_unspecified, "Choose a specific LAN address")
     pending = [json.loads(p.read_bytes()) for p in directory.glob("*.setup")]
-    c.require(all(d["user"] != user for d in pending), "Gateway login pending setup")
+    c.require(all(d["user"] != login for d in pending), "Gateway login pending setup")
     used = {urlsplit(d["origin"]).port or 443 for d in configs + [p["config"] for p in pending]}
     port = free_port(address, portal_port(), used)
     origin = f"https://{hostname}:{port}"
+    flag = "--existing-user" if existing_user else "--user"
     steps = [
         ["vmnook", "create", name, "--class", kind],
         ["vmnook", "slot", "assign", str(slot), name],
-        ["vmnook", "gateway", "setup", name, "--user", user, "--listen", address, "--origin", origin],
+        ["vmnook", "gateway", "setup", name, flag, login, "--listen", address, "--origin", origin],
     ]
     print(f"# Host {host}. Copy the block or individual commands. No resources reserved.")
     print("(\n  set -e")

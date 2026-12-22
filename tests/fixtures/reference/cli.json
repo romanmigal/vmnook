@@ -5,7 +5,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help     show this help message and exit\n  -V, --version  print the VMNook version and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  capacity      Show or set the host's maximum number of running VMs.\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Show or set the idle timeout for a VM.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  admin         Set up or manage the optional DeepSeek administrator.\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  sh            Run a Bash command as the VM user.\n  ask           Send one prompt to the VM’s configured Harness model.\n  run           Start if needed, run a command and suspend the VM if idle.\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help     show this help message and exit\n  -V, --version  print the VMNook version and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  label         Set or clear a VM's display label.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  capacity      Show or set the host's maximum number of running VMs.\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Show or set the idle timeout for a VM.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  admin         Set up or manage the optional DeepSeek administrator.\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  sh            Run a Bash command as the VM user.\n  ask           Send one prompt to the VM’s configured Harness model.\n  run           Start if needed, run a command and suspend the VM if idle.\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
     "stderr": ""
   },
   {
@@ -14,7 +14,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help     show this help message and exit\n  -V, --version  print the VMNook version and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  capacity      Show or set the host's maximum number of running VMs.\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Show or set the idle timeout for a VM.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  admin         Set up or manage the optional DeepSeek administrator.\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  sh            Run a Bash command as the VM user.\n  ask           Send one prompt to the VM’s configured Harness model.\n  run           Start if needed, run a command and suspend the VM if idle.\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help     show this help message and exit\n  -V, --version  print the VMNook version and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  label         Set or clear a VM's display label.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  capacity      Show or set the host's maximum number of running VMs.\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Show or set the idle timeout for a VM.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  admin         Set up or manage the optional DeepSeek administrator.\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  sh            Run a Bash command as the VM user.\n  ask           Send one prompt to the VM’s configured Harness model.\n  run           Start if needed, run a command and suspend the VM if idle.\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
     "stderr": ""
   },
   {
@@ -22,7 +22,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "error: 'vmnook' requires a subcommand but one was not provided\n  [subcommands: access, acknowledge, ask, audit, backup, capacity, cold-boot, console, create, destroy, enroll, force-suspend, gateway, guest-password, health, help, idle, internet, list, model, policy, run, sh, slot, ssh, start, status, stop, suspend, template, uninstall, versions, admin, guest, host]\n\nUsage: vmnook [-h] COMMAND ...\n\nFor more information, try '--help'.\n"
+    "stderr": "error: 'vmnook' requires a subcommand but one was not provided\n  [subcommands: access, acknowledge, ask, audit, backup, capacity, cold-boot, console, create, destroy, enroll, force-suspend, gateway, guest-password, health, help, idle, internet, label, list, model, policy, run, sh, slot, ssh, start, status, stop, suspend, template, uninstall, versions, admin, guest, host]\n\nUsage: vmnook [-h] COMMAND ...\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -50,7 +50,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help     show this help message and exit\n  -V, --version  print the VMNook version and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  capacity      Show or set the host's maximum number of running VMs.\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Show or set the idle timeout for a VM.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  admin         Set up or manage the optional DeepSeek administrator.\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  sh            Run a Bash command as the VM user.\n  ask           Send one prompt to the VM’s configured Harness model.\n  run           Start if needed, run a command and suspend the VM if idle.\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
+    "stdout": "usage: vmnook [-h] COMMAND ...\n\nManage personal Harness VMs on the VMNook host.\n\noptions:\n  -h, --help     show this help message and exit\n  -V, --version  print the VMNook version and exit\n\nInspect\n  help          Show this command summary.\n  list          List VMs, lifecycle states, and network slots.\n  label         Set or clear a VM's display label.\n  status        Show lifecycle, network, Gateway, and model details for a\n                VM.\n  health        Show the last recorded health checks.\n  versions      Show recorded and probed component versions for an offline\n                VM.\n\nAudit\n  audit         Query the host audit trail for a VM.\n\nVM lifecycle\n  capacity      Show or set the host's maximum number of running VMs.\n  create        Create and enroll a powered-off VM with no network slot.\n  enroll        Enroll a powered-off VM for lifecycle management.\n  start         Start or resume a managed VM with a network slot.\n  cold-boot     Start a VM from disk without loading a suspend snapshot.\n  stop          Stop an idle managed VM. Use --abandon-snapshot to retire a\n                suspend snapshot.\n  suspend       Suspend an idle running VM, keeping its network slot.\n  force-suspend Suspend the lowest-priority running VM below a priority,\n                skipping queued work.\n  acknowledge   Clear an uncertain request after checking the session.\n  idle          Show or set the idle timeout for a VM.\n  policy        Inspect or change host policy and recover an interrupted\n                lifecycle transition.\n  destroy       Permanently remove a stopped managed VM with no active\n                snapshot or assigned slot, after confirming its name.\n\nNetwork\n  internet      Grant, revoke, or inspect internet access for a VM.\n  slot          Manage network slots (status, assign, release, reconcile).\n\nBackups\n  backup        Create, list, pin, unpin, restore, copy, or report backup\n                freshness.\n\nInstallation\n  admin         Set up or manage the optional DeepSeek administrator.\n  uninstall     Remove VMNook and keep VM data and recovery settings.\n\nTemplates\n  template      Capture a reusable template from a stopped VM.\n\nWorkspace\n  sh            Run a Bash command as the VM user.\n  ask           Send one prompt to the VM’s configured Harness model.\n  run           Start if needed, run a command and suspend the VM if idle.\n  ssh           Authorize or revoke a public key for guest shell access.\n  console       Attach to the local serial console of a running VM.\n  guest-password Set a guest Linux password for local serial login.\n  gateway       Set up browser access for a VM.\n  access        List, grant, revoke, or reset Gateway access.\n  model         Configure the Harness provider and default model.\n\nRun 'vmnook COMMAND --help' for arguments and options.\n",
     "stderr": ""
   },
   {
@@ -310,7 +310,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password]\n                     [NAME]\n\nCreate and enroll a powered-off VM with no network slot.\n\npositional arguments:\n  NAME                  VM name (prompted if omitted).\n\noptions:\n  -h, --help            show this help message and exit\n  --template TEMPLATE   Template disk image (defaults to the installed template).\n  --class {member,test,service}\n                        VM class (default: member).\n  --guest-password      Prompt for a guest Linux password for local serial\n                        login.\n",
+    "stdout": "usage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password] [--label LABEL]\n                     [NAME]\n\nCreate and enroll a powered-off VM with no network slot.\n\npositional arguments:\n  NAME                  VM name (prompted if omitted).\n\noptions:\n  -h, --help            show this help message and exit\n  --template TEMPLATE   Template disk image (defaults to the installed template).\n  --class {member,test,service}\n                        VM class (default: member).\n  --guest-password      Prompt for a guest Linux password for local serial\n                        login.\n  --label LABEL         Display label for the VM.\n",
     "stderr": ""
   },
   {
@@ -320,7 +320,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password]\n                     [NAME]\n\nCreate and enroll a powered-off VM with no network slot.\n\npositional arguments:\n  NAME                  VM name (prompted if omitted).\n\noptions:\n  -h, --help            show this help message and exit\n  --template TEMPLATE   Template disk image (defaults to the installed template).\n  --class {member,test,service}\n                        VM class (default: member).\n  --guest-password      Prompt for a guest Linux password for local serial\n                        login.\n",
+    "stdout": "usage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password] [--label LABEL]\n                     [NAME]\n\nCreate and enroll a powered-off VM with no network slot.\n\npositional arguments:\n  NAME                  VM name (prompted if omitted).\n\noptions:\n  -h, --help            show this help message and exit\n  --template TEMPLATE   Template disk image (defaults to the installed template).\n  --class {member,test,service}\n                        VM class (default: member).\n  --guest-password      Prompt for a guest Linux password for local serial\n                        login.\n  --label LABEL         Display label for the VM.\n",
     "stderr": ""
   },
   {
@@ -346,7 +346,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password]\n                     [NAME]\n\nFor more information, try '--help'.\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook create [-h] [--template TEMPLATE] [--class {member,test,service}]\n                     [--guest-password] [--label LABEL]\n                     [NAME]\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1897,7 +1897,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --user USER           Gateway account name.\n  --port PORT           HTTPS port on the host's LAN address.\n  --origin ORIGIN       Full HTTPS origin with an explicit port.\n  --listen LISTEN       Select a local IPv4 bind address.\n  --certificate CERTIFICATE\n                        Use a preissued TLS certificate with --key.\n  --key KEY             Use a preissued TLS private key with --certificate.\n",
+    "stdout": "usage: vmnook gateway setup [-h] (--user USER | --existing-user USER)\n                            (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --user USER           Create a new Gateway account.\n  --existing-user USER  Grant this VM to an existing account.\n  --port PORT           HTTPS port on the host's LAN address.\n  --origin ORIGIN       Full HTTPS origin with an explicit port.\n  --listen LISTEN       Select a local IPv4 bind address.\n  --certificate CERTIFICATE\n                        Use a preissued TLS certificate with --key.\n  --key KEY             Use a preissued TLS private key with --certificate.\n",
     "stderr": ""
   },
   {
@@ -1908,7 +1908,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --user USER           Gateway account name.\n  --port PORT           HTTPS port on the host's LAN address.\n  --origin ORIGIN       Full HTTPS origin with an explicit port.\n  --listen LISTEN       Select a local IPv4 bind address.\n  --certificate CERTIFICATE\n                        Use a preissued TLS certificate with --key.\n  --key KEY             Use a preissued TLS private key with --certificate.\n",
+    "stdout": "usage: vmnook gateway setup [-h] (--user USER | --existing-user USER)\n                            (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\npositional arguments:\n  NAME                  VM name.\n\noptions:\n  -h, --help            show this help message and exit\n  --user USER           Create a new Gateway account.\n  --existing-user USER  Grant this VM to an existing account.\n  --port PORT           HTTPS port on the host's LAN address.\n  --origin ORIGIN       Full HTTPS origin with an explicit port.\n  --listen LISTEN       Select a local IPv4 bind address.\n  --certificate CERTIFICATE\n                        Use a preissued TLS certificate with --key.\n  --key KEY             Use a preissued TLS private key with --certificate.\n",
     "stderr": ""
   },
   {
@@ -1940,7 +1940,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\nFor more information, try '--help'.\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook gateway setup [-h] (--user USER | --existing-user USER)\n                            (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -1949,7 +1949,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook access [-h] ACTION ...\n\nList, grant, revoke, or reset Gateway access.\n\npositional arguments:\n  ACTION\n    list            List Gateway accounts and their VM assignments.\n    grant           Create a Gateway account for one stopped VM.\n    revoke          Remove a Gateway account and revoke its browser access.\n    reset-password  Set a new Gateway password and require the account to sign\n                    in again.\n    check           Check Gateway configs, account assignments and VM\n                    enrollment.\n\noptions:\n  -h, --help        show this help message and exit\n",
+    "stdout": "usage: vmnook access [-h] ACTION ...\n\nList, grant, revoke, or reset Gateway access.\n\npositional arguments:\n  ACTION\n    list            List Gateway accounts and their VM assignments.\n    grant           Grant an existing or new account access to one stopped VM.\n    revoke          Revoke one VM grant or remove all access for an account.\n    reset-password  Set a new Gateway password and require the account to sign\n                    in again.\n    check           Check Gateway configs, account assignments and VM\n                    enrollment.\n\noptions:\n  -h, --help        show this help message and exit\n",
     "stderr": ""
   },
   {
@@ -1959,7 +1959,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook access [-h] ACTION ...\n\nList, grant, revoke, or reset Gateway access.\n\npositional arguments:\n  ACTION\n    list            List Gateway accounts and their VM assignments.\n    grant           Create a Gateway account for one stopped VM.\n    revoke          Remove a Gateway account and revoke its browser access.\n    reset-password  Set a new Gateway password and require the account to sign\n                    in again.\n    check           Check Gateway configs, account assignments and VM\n                    enrollment.\n\noptions:\n  -h, --help        show this help message and exit\n",
+    "stdout": "usage: vmnook access [-h] ACTION ...\n\nList, grant, revoke, or reset Gateway access.\n\npositional arguments:\n  ACTION\n    list            List Gateway accounts and their VM assignments.\n    grant           Grant an existing or new account access to one stopped VM.\n    revoke          Revoke one VM grant or remove all access for an account.\n    reset-password  Set a new Gateway password and require the account to sign\n                    in again.\n    check           Check Gateway configs, account assignments and VM\n                    enrollment.\n\noptions:\n  -h, --help        show this help message and exit\n",
     "stderr": ""
   },
   {
@@ -2071,7 +2071,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook access revoke [-h] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stdout": "usage: vmnook access revoke [-h] [--vm NAME] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   Revoke access to this VM only.\n",
     "stderr": ""
   },
   {
@@ -2082,7 +2082,7 @@
     ],
     "root": false,
     "code": 0,
-    "stdout": "usage: vmnook access revoke [-h] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stdout": "usage: vmnook access revoke [-h] [--vm NAME] USER\n\npositional arguments:\n  USER        Gateway account name.\n\noptions:\n  -h, --help  show this help message and exit\n  --vm NAME   Revoke access to this VM only.\n",
     "stderr": ""
   },
   {
@@ -2106,7 +2106,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook access revoke [-h] USER\n\nFor more information, try '--help'.\n"
+    "stderr": "error: unexpected argument '--bad-extra' found\n\n  tip: to pass '--bad-extra' as a value, use '-- --bad-extra'\n\nUsage: vmnook access revoke [-h] [--vm NAME] USER\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2428,7 +2428,7 @@
     "root": false,
     "code": 2,
     "stdout": "",
-    "stderr": "error: the argument '--port <PORT>' cannot be used with '--origin <ORIGIN>'\n\nUsage: vmnook gateway setup [-h] --user USER (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\nFor more information, try '--help'.\n"
+    "stderr": "error: the argument '--port <PORT>' cannot be used with '--origin <ORIGIN>'\n\nUsage: vmnook gateway setup [-h] (--user USER | --existing-user USER)\n                            (--port PORT | --origin ORIGIN)\n                            [--listen LISTEN] [--certificate CERTIFICATE]\n                            [--key KEY]\n                            NAME\n\nFor more information, try '--help'.\n"
   },
   {
     "argv": [
@@ -2769,5 +2769,84 @@
     "code": 2,
     "stdout": "",
     "stderr": "error: the argument '--suspend' cannot be used with '--stop'\n\nUsage: vmnook ask [-h] [--start] [--suspend | --stop] NAME PROMPT\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "argv": [
+      "label",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook label [-h] {set,clear} ...\n\nSet or clear a VM's display label.\n\npositional arguments:\n  {set,clear}\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "label",
+      "--help"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook label [-h] {set,clear} ...\n\nSet or clear a VM's display label.\n\npositional arguments:\n  {set,clear}\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "label",
+      "set",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook label set [-h] NAME LABEL\n\nSet a VM's display label.\n\npositional arguments:\n  NAME        VM name.\n  LABEL       Display label for the VM.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "label",
+      "clear",
+      "-h"
+    ],
+    "root": false,
+    "code": 0,
+    "stdout": "usage: vmnook label clear [-h] NAME\n\nRemove a VM's display label.\n\npositional arguments:\n  NAME        VM name.\n\noptions:\n  -h, --help  show this help message and exit\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "label",
+      "set",
+      "sample",
+      "Recruiting team"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "label",
+      "clear",
+      "sample"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
+  },
+  {
+    "argv": [
+      "create",
+      "sample",
+      "--template",
+      "/tmp/template.gz",
+      "--label",
+      "Recruiting team"
+    ],
+    "root": false,
+    "code": 1,
+    "stdout": "",
+    "stderr": "Run vmnook through sudo on the host\n"
   }
 ]

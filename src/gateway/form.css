@@ -80,6 +80,19 @@ button {
 }
 button:hover { background: #ffbf45 }
 button:active { background: #ff9f14 }
+.workspaces { gap: 10px }
+.workspaces button {
+  height: auto; min-height: 60px; padding: 12px 14px; margin: 0;
+  text-align: left; justify-content: space-between;
+  background: #f5f8fc; border: 1px solid #d6deea;
+}
+.workspaces button:hover { border-color: #b47703; background: #fff7e6 }
+.workspaces span { overflow-wrap: anywhere }
+.workspaces small { display: block; color: #54627a; font-weight: 400; margin-top: 3px }
+.workspaces svg { flex: none }
+.workspaces + form { margin-top: 14px }
+.workspaces + form button { background: transparent; color: #465780; margin: 0 }
+.workspaces + form button:hover { background: #eff3f9 }
 :focus-visible { outline: 3px solid #4068b4; outline-offset: 2px }
 @media (max-width: 440px), (max-height: 660px) {
   body { padding-block: 16px }

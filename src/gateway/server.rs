@@ -251,13 +251,14 @@ enum Auth {
     },
 }
 
-fn add_workspace_controls(page: &mut Vec<u8>, name: &str) {
+fn add_workspace_controls(page: &mut Vec<u8>, name: &str, label: &str) {
     if crate::inspect::vm_name(name)
         && let Some(head) = memchr::memmem::find(page, b"</head>")
     {
         let admin = name == super::portal::ADMIN_VM && crate::admin::web_operator().is_some();
+        let label = super::portal::escape_html(if admin { name } else { label });
         let script = format!(
-            r#"<script data-vm="{name}" data-admin="{admin}">{}</script>"#,
+            r#"<script data-vm="{label}" data-admin="{admin}">{}</script>"#,
             include_str!("server/wake.js")
         );
         page.splice(head..head, script.bytes());
@@ -650,7 +651,11 @@ impl Gateway {
                 .await
                 .map_err(|_| Error::Backend)?
                 .to_vec();
-            add_workspace_controls(&mut page, &self.name);
+            add_workspace_controls(
+                &mut page,
+                &self.name,
+                &crate::inspect::display_name(&self.host, &self.name),
+            );
             return Ok(Response::from_parts(parts, Body::from(page)));
         }
         Ok(reply)
@@ -1822,11 +1827,16 @@ mod tests {
     #[test]
     fn workspace_identity_comes_from_the_gateway() {
         let mut page = b"<head></head><body>adm</body>".to_vec();
-        add_workspace_controls(&mut page, "demo-3");
+        add_workspace_controls(&mut page, "demo-3", "demo-3");
         assert!(page.starts_with(br#"<head><script data-vm="demo-3" data-admin="false">"#));
         assert!(page.ends_with(b"</script></head><body>adm</body>"));
+        let mut labeled = b"<head></head>".to_vec();
+        add_workspace_controls(&mut labeled, "demo-3", "HR & \"</script>");
+        assert!(labeled.starts_with(
+            br#"<head><script data-vm="HR &amp; &quot;&lt;/script&gt;" data-admin="false">"#
+        ));
         let mut invalid = b"<head></head>".to_vec();
-        add_workspace_controls(&mut invalid, "a\"></script>");
+        add_workspace_controls(&mut invalid, "a\"></script>", "demo-3");
         assert_eq!(invalid, b"<head></head>");
     }
 

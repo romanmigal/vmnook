@@ -279,7 +279,7 @@ If the setup is interrupted, the base installation remains working and rerunning
 
 ### 5.3. Connect the first command
 
-On the controller, open the shared sign-in page on port `8440` and enter VM name `adm` and the operator credentials. The portal opens Harness at `/admin`. The red **ADMIN · adm** label identifies the current VM. **Host** selects the server you will administer.
+On the controller, open the shared sign-in page on port `8440` and enter the dedicated operator credentials. The portal opens Harness at `/admin`. The red **ADMIN · adm** label identifies the current VM. **Host** selects the server you will administer.
 
 On a newly created `adm` VM, **create the workspace only under Home** (`~`). In **Select Workspace Directory**, choose **Home → New folder**, enter `workspace`, then create and open `~/workspace`. The `~/storage` shortcut points to a shared folder that is not mounted on this VM, so creating a folder there fails with `EACCES` (permission denied).
 

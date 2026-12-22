@@ -1,5 +1,12 @@
 # VMNook release notes
 
+## v0.2.17 · 2026-12-22
+
+- [Give one person several workspaces](docs/lan-gateway.md#give-one-person-two-workspaces) on the same host with one Gateway login and password. Sign in on port `8440` to choose a workspace. Each opens in its own tab. A single workspace opens directly.
+- Use `gateway setup NAME --existing-user LOGIN --port PORT` for a new Gateway or `access grant LOGIN --vm NAME` for an existing one. `access revoke LOGIN --vm NAME` removes only that assignment. Omitting `--vm` revokes all access for that login on the host. Keep a dedicated operator account for `adm`.
+- Give a VM a display name with `create NAME --label TEXT` or `label set NAME TEXT`. The name appears in `list`, the portal and Harness. `label clear NAME` restores the technical name. Changing a label requires no restart.
+- Existing accounts need no migration. Upgrade the CLI, portal and all Gateways on a host before assigning multiple VMs to a login. Update paired hosts together and [refresh the admin components](docs/runbook.md#update-admin-components). Sign in again after the services restart.
+
 ## v0.2.16 · 2026-12-22
 
 - The managed model proxy can now [filter outbound requests](docs/model-dlp.md) on the host. Assign a profile to each VM to block sensitive data or mask email addresses and Russian phone numbers in selected text fields. The filter also checks conversation history and tool results. It does not scan provider responses.

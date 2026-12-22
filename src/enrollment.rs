@@ -362,6 +362,7 @@ pub fn create(host: &Host, args: &clap::ArgMatches) -> Result<u8> {
         None => crate::install::release::default_template(host)?,
     };
     let class = args.get_one::<String>("vm_class").unwrap();
+    let label = args.get_one::<String>("label").map(String::as_str);
     let provision = (|| {
         if !crate::inspect::vm_name(name) || matches!(name.as_str(), "root" | "ubuntu") {
             return Err(Failure::refused(
@@ -379,6 +380,7 @@ pub fn create(host: &Host, args: &clap::ArgMatches) -> Result<u8> {
             &template,
             class,
             args.get_flag("guest_password"),
+            label,
         )
     })();
     audited(

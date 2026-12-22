@@ -68,6 +68,19 @@ fn gateway_config(path: &Path) -> Result<Option<Map<String, Value>>> {
     }
 }
 
+pub(crate) fn check_dedicated_admin(users: &Store, vm: &str, user: &str) -> Result<()> {
+    if vm == "adm"
+        && users
+            .iter()
+            .any(|(entry, account)| entry != user && account.allows(vm))
+    {
+        return Err(Failure::refused(
+            "The adm VM already has a dedicated Gateway account",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_new_account_grants(
     config: &Map<String, Value>,
     name: &str,
@@ -140,15 +153,30 @@ pub(crate) fn event(
 pub fn grant(host: &Host, name: &str, user: &str) -> Result<u8> {
     let mut reason = None;
     let result = (|| {
-        if !inspect::config(host)?.contains_key(name) {
+        if !inspect::vm_name(name) || !inspect::config(host)?.contains_key(name) {
             return Err(Failure::refused(format!(
                 "{name}: run sudo vmnook enroll {name} first"
             )));
         }
-        let password_hash = password_verifier().inspect_err(|_| reason = Some("password"))?;
         if !valid_name(user) {
             return Err(Failure::refused("Invalid Gateway username"));
         }
+        // Never hold admission or the store lock while waiting for a terminal.
+        let initial = accounts(host)?;
+        check_dedicated_admin(&initial, name, user)?;
+        let original = initial
+            .into_iter()
+            .find(|(entry, _)| entry == user)
+            .map(|(_, account)| account);
+        let record = if let Some(mut account) = original.clone() {
+            account.grant(name)?;
+            account
+        } else {
+            User::new(
+                name,
+                password_verifier().inspect_err(|_| reason = Some("password"))?,
+            )
+        };
         let vm = host.vms.join(name);
         let state = vm.join(".lifecycle");
         let _admission = platform::lifecycle_lock(&state)?;
@@ -166,9 +194,10 @@ pub fn grant(host: &Host, name: &str, user: &str) -> Result<u8> {
             ))
         })?;
         let mut users = accounts(host)?;
-        if find(&users, user).is_ok() {
+        check_dedicated_admin(&users, name, user)?;
+        if find(&users, user).ok() != original.as_ref() {
             return Err(Failure::refused(format!(
-                "account {user} already exists; choose a different user name"
+                "Gateway account {user} changed; retry"
             )));
         }
         check_new_account_grants(&config, name, user)?;
@@ -186,17 +215,11 @@ pub fn grant(host: &Host, name: &str, user: &str) -> Result<u8> {
         let policy_directory = policy_dir(host);
         let previous = policy::state_file(&policy_directory, name)?;
         let policy_file = policy_directory.join(format!("{name}.json"));
-        users.push((
-            user.to_owned(),
-            User {
-                password_hash,
-                vms: [name.to_owned()],
-            },
-        ));
+        let before = users.clone();
+        upsert(&mut users, user, record);
         let update = replace(host, &users).and_then(|_| rotate(host, &vm, name, &policy_file));
         if let Err(error) = update {
-            users.pop();
-            if replace(host, &users)
+            if replace(host, &before)
                 .and_then(|_| platform::write_json(&policy_file, &previous))
                 .is_err()
             {
@@ -221,63 +244,114 @@ pub fn grant(host: &Host, name: &str, user: &str) -> Result<u8> {
     Ok(0)
 }
 
+pub(crate) fn upsert(users: &mut Store, user: &str, record: User) {
+    if let Some((_, current)) = users.iter_mut().find(|(entry, _)| entry == user) {
+        *current = record;
+    } else {
+        users.push((user.to_owned(), record));
+    }
+}
+
 pub fn reset(host: &Host, user: &str) -> Result<u8> {
-    let mut vm = "host".to_owned();
+    let mut names = vec!["host".to_owned()];
     let mut reason = None;
     let result = (|| {
-        vm.clone_from(&find(&accounts(host)?, user)?.vms[0]);
+        let original = find(&accounts(host)?, user)?.clone();
+        names.clone_from(&original.vms);
         let hash = password_verifier().inspect_err(|_| reason = Some("password"))?;
         let _lock = writer_lock(host)?;
         let mut users = accounts(host)?;
-        let (_, record) = users
-            .iter_mut()
-            .find(|(name, _)| name == user)
-            .ok_or_else(|| {
-                Failure::refused(format!(
-                    "{user}: Gateway user not found; run sudo vmnook access list"
-                ))
-            })?;
-        record.password_hash = hash;
+        if *find(&users, user)? != original {
+            return Err(Failure::refused(format!(
+                "Gateway account {user} changed; retry"
+            )));
+        }
+        upsert(
+            &mut users,
+            user,
+            User {
+                password_hash: hash,
+                ..original
+            },
+        );
         replace(host, &users)
     })();
-    event(&vm, "reset-password", user, &result, reason, None);
+    for vm in names {
+        event(&vm, "reset-password", user, &result, reason, None);
+    }
     result?;
     println!("{user}: password reset; existing sessions must sign in again");
     Ok(0)
 }
 
-pub fn revoke(host: &Host, user: &str) -> Result<u8> {
-    let mut name = "host".to_owned();
-    let mut rotation = None;
-    let mut reason = None;
-    let result = (|| {
-        name.clone_from(&find(&accounts(host)?, user)?.vms[0]);
-        let managed = inspect::config(host)?.contains_key(&name);
-        let vm = host.vms.join(&name);
-        let state = vm.join(".lifecycle");
-        let _admission = managed
-            .then(|| platform::lifecycle_lock(&state))
-            .transpose()?;
-        let _users = writer_lock(host)?;
-        let mut users = accounts(host)?;
-        if find(&users, user)?.vms[0] != name {
-            return Err(Failure::refused(format!(
-                "Gateway user {user} changed VM; retry"
-            )));
+pub fn revoke(host: &Host, user: &str, target: Option<&str>) -> Result<u8> {
+    let result = revoke_grants(host, user, target);
+    if result.is_err() {
+        event(
+            target.filter(|vm| inspect::vm_name(vm)).unwrap_or("host"),
+            "revoke",
+            user,
+            &result,
+            None,
+            None,
+        );
+    }
+    result?;
+    Ok(0)
+}
+
+fn revoke_grants(host: &Host, user: &str, target: Option<&str>) -> Result<()> {
+    let original = find(&accounts(host)?, user)?.clone();
+    let mut names = match target {
+        Some(vm) if original.allows(vm) => vec![vm.to_owned()],
+        Some(vm) => return Err(Failure::refused(format!("{user}: no access to {vm}"))),
+        None => original.vms.clone(),
+    };
+    // Lock VMs in a consistent order, always before users.lock. Withdraw all
+    // selected grants in one write even if a later policy update fails.
+    names.sort();
+    let managed = inspect::config(host)?;
+    let mut locks = Vec::new();
+    for name in &names {
+        if managed.contains_key(name) {
+            locks.push(platform::lifecycle_lock(
+                &host.vms.join(name).join(".lifecycle"),
+            )?);
         }
+    }
+    let _users = writer_lock(host)?;
+    let mut users = accounts(host)?;
+    if *find(&users, user)? != original {
+        return Err(Failure::refused(format!(
+            "Gateway account {user} changed; retry"
+        )));
+    }
+    let mut account = original;
+    for name in &names {
+        account.remove(name);
+    }
+    if account.vms.is_empty() {
         users.retain(|(entry, _)| entry != user);
-        replace(host, &users)?;
+    } else {
+        upsert(&mut users, user, account);
+    }
+    replace(host, &users)?;
+    let mut result = Ok(());
+    for name in names {
         let grants = clear_gateway_grants(host, &name, user);
-        rotation = Some("none");
-        if managed {
-            rotation = Some("pending");
+        let mut rotation = "none";
+        let mut reason = None;
+        if managed.contains_key(&name) {
+            let vm = host.vms.join(&name);
+            let state = vm.join(".lifecycle");
+            rotation = "pending";
             let policy = policy_dir(host);
             let file = policy.join(format!("{name}.json"));
             let update = (|| -> Result<()> {
                 match file.symlink_metadata() {
                     Ok(_) => (),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        rotation = Some("missing");
+                        rotation = "missing";
                         return Ok(());
                     }
                     Err(error) => return Err(error.into()),
@@ -285,7 +359,7 @@ pub fn revoke(host: &Host, user: &str) -> Result<u8> {
                 policy::state_file(&policy, &name)?;
                 if enrollment::require_stopped(host, &state, &name).is_ok() {
                     rotate(host, &vm, &name, &file)?;
-                    rotation = Some("updated");
+                    rotation = "updated";
                 }
                 Ok(())
             })();
@@ -293,28 +367,28 @@ pub fn revoke(host: &Host, user: &str) -> Result<u8> {
                 reason = Some("policy_update_failed");
             }
         }
-        grants.map_err(|error| {
+        let cleanup = grants.map_err(|error| {
             reason = Some("gateway_grant_cleanup_failed");
             Failure::failed(format!(
                 "{user}: access revoked, but could not clear Gateway grants in {name}.json: {}",
                 error.message
             ))
-        })
-    })();
-    event(&name, "revoke", user, &result, reason, rotation);
-    result?;
-    println!("{user}: access revoked ({name})");
-    match rotation {
-        Some("updated") => println!("{name}: policy updated"),
-        Some("pending") => {
-            println!("{name}: policy pending; stop the VM and run sudo vmnook policy bump {name}")
+        });
+        event(&name, "revoke", user, &cleanup, reason, Some(rotation));
+        result = result.and(cleanup);
+        println!("{user}: access revoked ({name})");
+        match rotation {
+            "updated" => println!("{name}: policy updated"),
+            "pending" => println!(
+                "{name}: policy pending; stop the VM and run sudo vmnook policy bump {name}"
+            ),
+            "missing" => println!(
+                "{name}: policy missing; stop the VM and run sudo vmnook policy init {name}"
+            ),
+            _ => (),
         }
-        Some("missing") => {
-            println!("{name}: policy missing; stop the VM and run sudo vmnook policy init {name}")
-        }
-        _ => (),
     }
-    Ok(0)
+    result
 }
 
 pub(crate) fn revoke_vm(host: &Host, vm: &str) -> Result<()> {
@@ -325,9 +399,11 @@ pub(crate) fn revoke_vm(host: &Host, vm: &str) -> Result<()> {
     }
     let _lock = writer_lock(host)?;
     let mut users = accounts(host)?;
-    let original = users.len();
-    users.retain(|(_, account)| account.vms[0] != vm);
-    if users.len() != original {
+    if users.iter().any(|(_, account)| account.allows(vm)) {
+        for (_, account) in &mut users {
+            account.remove(vm);
+        }
+        users.retain(|(_, account)| !account.vms.is_empty());
         replace(host, &users)?;
     }
     Ok(())

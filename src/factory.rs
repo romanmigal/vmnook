@@ -62,6 +62,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         args.get_one::<PathBuf>("template").unwrap(),
         args.get_one::<String>("class").unwrap(),
         true,
+        None,
     )?;
     Ok(0)
 }
@@ -73,11 +74,20 @@ pub fn provision(
     template: &Path,
     class: &str,
     guest_password: bool,
+    label: Option<&str>,
 ) -> Result<()> {
     if !vm_name(name) || matches!(name, "root" | "ubuntu") {
         return Err(Failure::refused(
             "Use a new lowercase VM name, at most 20 letters, digits or hyphens",
         ));
+    }
+    if let Some(label) = label
+        && !inspect::valid_label(label)
+    {
+        return Err(Failure::refused(format!(
+            "Use a label of 1 to {} characters without control characters",
+            inspect::LABEL_MAX_CHARS
+        )));
     }
     let image = image::Image::open(template)?;
     if !host.firecracker.is_file() {
@@ -204,6 +214,9 @@ pub fn provision(
     File::open(&disk)?.sync_all()?;
 
     let mut metadata = json!({"name":name,"slot":slot,"class":class,"egress":[]});
+    if let Some(label) = label {
+        metadata["label"] = json!(label);
+    }
     if managed_proxy {
         metadata[crate::proxy::managed::ENABLED] = json!(true);
     }

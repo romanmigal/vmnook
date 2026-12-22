@@ -286,7 +286,7 @@ pub(crate) fn digest_metadata(
     }
     let grants = users
         .iter()
-        .filter(|(_, user)| user.vms[0] == name)
+        .filter(|(_, user)| user.allows(name))
         .map(|(name, _)| name.as_str());
     digest(meta, epoch, grants).ok_or_else(invalid_inputs)
 }

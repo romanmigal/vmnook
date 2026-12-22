@@ -8,6 +8,8 @@ ConditionPathExistsGlob=@GATEWAY@/*.json
 
 [Service]
 Type=notify
+RuntimeDirectory=vmnook-portal
+RuntimeDirectoryMode=0700
 ExecStart=/usr/local/bin/vmnook host harness-portal --config-dir @GATEWAY@
 Restart=on-failure
 RestartSec=5s

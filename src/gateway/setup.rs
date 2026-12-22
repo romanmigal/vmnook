@@ -66,7 +66,8 @@ struct Pending {
 
 pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     let name = args.get_one::<String>("name").unwrap();
-    let user = args.get_one::<String>("user").unwrap();
+    let reuse = args.get_one::<String>("existing_user");
+    let user = reuse.or_else(|| args.get_one::<String>("user")).unwrap();
     if !identity::valid_name(user) {
         return Err(Failure::refused("Invalid Gateway username"));
     }
@@ -83,6 +84,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         host,
         name,
         user,
+        reuse: reuse.is_some(),
         listen,
         endpoint,
         explicit,
@@ -99,6 +101,7 @@ struct Options<'a> {
     host: &'a Host,
     name: &'a str,
     user: &'a str,
+    reuse: bool,
     listen: String,
     endpoint: String,
     explicit: Option<(PathBuf, PathBuf)>,
@@ -120,6 +123,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         host,
         name,
         user,
+        reuse,
         listen,
         endpoint,
         explicit,
@@ -238,14 +242,23 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         read_certificate(host, &config, &hostname)?;
     }
     let mut users = accounts::accounts(host)?;
+    accounts::check_dedicated_admin(&users, name, user)?;
     let existing = users
         .iter()
         .find(|(name, _)| name == user)
         .map(|(_, record)| record);
-    if existing.is_some_and(|record| record.vms[0] != *name) {
-        return Err(Failure::refused("Gateway username is bound to another VM"));
+    let assigned = existing.is_some_and(|record| record.allows(name));
+    if *reuse && existing.is_none() {
+        return Err(Failure::refused(
+            "Gateway account not found; use --user to create it",
+        ));
     }
-    if existing.is_none()
+    if !*reuse && existing.is_some() && !assigned {
+        return Err(Failure::refused(
+            "Gateway username is bound to another VM; use --existing-user to share the account",
+        ));
+    }
+    if !assigned
         && pending.is_none()
         && let Some(old) = old.as_ref().and_then(Value::as_object)
     {
@@ -257,7 +270,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     let grants = || {
         users
             .iter()
-            .filter(|(_, entry)| entry.vms[0] == *name)
+            .filter(|(_, entry)| entry.allows(name))
             .map(|(name, _)| name.as_str())
     };
     if let Some(plan) = &pending {
@@ -266,10 +279,22 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
             plan.before["key_epoch"].as_str().unwrap_or_default(),
             grants().filter(|entry| *entry != *user),
         );
-        if existing.is_some_and(|record| plan.record != *record)
+        // A retry can see either side of the atomic account write. Never
+        // overwrite changes to the password or grants on another VM.
+        let mut prior = plan.record.clone();
+        prior.remove(name);
+        let shared = !prior.vms.is_empty();
+        let expected = if assigned {
+            Some(&plan.record)
+        } else {
+            shared.then_some(&prior)
+        };
+        if existing != expected
+            || *reuse != shared
             || (previous != plan.before && previous != plan.after)
-            || (previous == plan.after && existing.is_none())
-            || plan.record.vms[0] != *name
+            || (previous == plan.after && !assigned)
+            || !plan.record.valid()
+            || !plan.record.allows(name)
             || baseline.as_deref() != plan.before["digest"].as_str()
             || policy::digest(
                 &metadata,
@@ -290,8 +315,14 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         return Err(Failure::refused(format!(
             "{name}: policy mismatch; run sudo vmnook policy status {name}, stop the VM, then run sudo vmnook policy bump {name}"
         )));
-    } else if existing.is_none() {
-        let Some(password_hash) = verifier else {
+    } else if !assigned {
+        let record = if let Some(current) = existing {
+            let mut record = current.clone();
+            record.grant(name)?;
+            record
+        } else if let Some(password_hash) = verifier {
+            User::new(name, password_hash)
+        } else {
             return Ok(false);
         };
         let epoch = policy::new_epoch()?;
@@ -300,10 +331,7 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         pending = Some(Pending {
             config: config.clone(),
             user: (*user).to_owned(),
-            record: User {
-                vms: [(*name).to_owned()],
-                password_hash,
-            },
+            record,
             before: previous.clone(),
             after: json!({"schema":1,"key_epoch":epoch,"digest":digest}),
             had_config: old.is_some(),
@@ -356,14 +384,13 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
     {
         platform::create_private_json(&pending_path, &serde_json::to_value(plan)?)?;
     }
-    let has_account = existing.is_some();
     let result = (|| {
         if old.is_none() {
             platform::create_private_json(&path, &data)?;
         }
         if let Some(plan) = &pending {
-            if !has_account {
-                users.push(((*user).to_owned(), plan.record.clone()));
+            if !assigned {
+                accounts::upsert(&mut users, user, plan.record.clone());
                 accounts::replace(host, &users)?;
             }
             if previous != plan.after {
@@ -415,7 +442,13 @@ fn configure(options: &Options, verifier: Option<String>) -> Result<bool> {
         let restore = (|| -> Result<()> {
             if let Some(plan) = &pending {
                 platform::write_json(&policy_file, &plan.before)?;
-                users.retain(|(name, _)| name != user);
+                let mut prior = plan.record.clone();
+                prior.remove(name);
+                if prior.vms.is_empty() {
+                    users.retain(|(entry, _)| entry != user);
+                } else {
+                    accounts::upsert(&mut users, user, prior);
+                }
                 accounts::replace(host, &users)?;
             }
             if !had_config {

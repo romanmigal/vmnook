@@ -242,7 +242,7 @@ pub(super) fn fresh_name_guard(host: &Host, name: &str) -> Result<Option<File>> 
     if (existing(&host.gateway.join("users.yaml"))?
         && accounts::accounts(host)?
             .iter()
-            .any(|(_, user)| user.vms[0] == name))
+            .any(|(_, user)| user.allows(name)))
         || existing(&host.gateway.join(format!("{name}.json")))?
         || existing(&host.gateway.join(format!("{name}.setup")))?
         || existing(&host.gateway.join(format!("{name}.json.setup")))?

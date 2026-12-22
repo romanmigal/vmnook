@@ -24,7 +24,9 @@ pub fn command() -> Command {
             .arg(Arg::new("name").required(true))
             .arg(Arg::new("host").long("host").required(true).help("Require this local admin alias"))
             .arg(Arg::new("class").long("class").value_parser(["member", "test", "service"]).default_value("member"))
-            .arg(Arg::new("user").long("user").help("Gateway login (default: VM name)")))
+            .arg(Arg::new("user").long("user").value_parser(clap::builder::NonEmptyStringValueParser::new()).help("Create a new Gateway login (default: VM name)"))
+            .arg(Arg::new("existing-user").long("existing-user").conflicts_with("user").value_parser(clap::builder::NonEmptyStringValueParser::new())
+                .help("Add the VM to an existing Gateway login")))
         .subcommand(Command::new("pair").about("Link another host by exchanging public identities"))
         .subcommand(Command::new("unpair").about("Revoke a host connection").arg(Arg::new("host").required(true)))
         .subcommand(Command::new("disable").about("Revoke administrative access and retain the VM")
@@ -105,12 +107,16 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         }
         "plan-create" => {
             let name = options.get_one::<String>("name").unwrap();
-            process.args([
-                name,
-                options.get_one::<String>("host").unwrap(),
-                options.get_one::<String>("class").unwrap(),
-                options.get_one::<String>("user").unwrap_or(name),
-            ]);
+            process
+                .arg(name)
+                .arg(options.get_one::<String>("host").unwrap())
+                .arg(options.get_one::<String>("class").unwrap())
+                .arg(options.get_one::<String>("user").map_or("", String::as_str))
+                .arg(
+                    options
+                        .get_one::<String>("existing-user")
+                        .map_or("", String::as_str),
+                );
         }
         "disable" if options.get_flag("uninstall") => {
             process.arg("--uninstall");
@@ -143,9 +149,10 @@ pub(crate) fn web_operator() -> Option<String> {
         return None;
     }
     let users = crate::identity::read_users(&host.gateway.join("users.yaml"))?;
-    let mut owners = users.into_iter().filter(|(_, user)| user.vms[0] == "adm");
+    let mut owners = users.into_iter().filter(|(_, user)| user.allows("adm"));
     let (name, user) = owners.next()?;
     (owners.next().is_none()
+        && user.vms.len() == 1
         && config["operator"] == name
         && config["account"] == crate::identity::sha256(user.password_hash.as_bytes()))
     .then_some(name)

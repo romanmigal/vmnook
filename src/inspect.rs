@@ -6,6 +6,7 @@ use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const NETWORK_SLOTS: u8 = 64;
+pub(crate) const LABEL_MAX_CHARS: usize = 64;
 
 pub(crate) fn vm_name(name: &str) -> bool {
     (1..=20).contains(&name.len())
@@ -13,6 +14,14 @@ pub(crate) fn vm_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub(crate) fn valid_label(label: &str) -> bool {
+    (1..=LABEL_MAX_CHARS).contains(&label.chars().count())
+        && !label.trim().is_empty()
+        && !label.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
 }
 
 pub(crate) fn running_limit(config: &Value) -> Result<u8> {
@@ -247,7 +256,13 @@ pub fn slot_status(host: &Host, number: Option<u8>, all: bool, json_output: bool
 fn rows(host: &Host, vms: &Map<String, Value>) -> Result<Vec<Value>> {
     inventory(host)?
         .into_iter()
-        .map(|metadata| vm_status(host, &metadata, vms).map(|(row, _)| row))
+        .map(|metadata| {
+            let label = metadata["label"].as_str().filter(|s| valid_label(s));
+            vm_status(host, &metadata, vms).map(|(mut row, _)| {
+                row["label"] = json!(label);
+                row
+            })
+        })
         .collect()
 }
 
@@ -274,6 +289,87 @@ fn metadata_for(host: &Host, name: &str) -> Result<Value> {
         .into_iter()
         .find(|entry| entry["name"] == name)
         .ok_or_else(|| Failure::refused(format!("Unknown VM: {name}")))
+}
+
+pub(crate) fn display_name(host: &Host, name: &str) -> String {
+    let read = || {
+        let file = platform::open_owned(&host.vms.join(name).join("vm.json"), 0o022, true).ok()?;
+        let data = platform::read_bounded(file, 1024 * 1024).ok()?;
+        let meta: Value = serde_json::from_slice(&data).ok()?;
+        if meta["name"] != name {
+            return None;
+        }
+        meta["label"]
+            .as_str()
+            .filter(|s| valid_label(s))
+            .map(str::to_owned)
+    };
+    read().unwrap_or_else(|| name.to_owned())
+}
+
+fn update_label(host: &Host, name: &str, label: Option<&str>) -> Result<()> {
+    if name == "root" || !vm_name(name) {
+        return Err(Failure::refused(format!("Unknown VM: {name}")));
+    }
+    if let Some(label) = label
+        && !valid_label(label)
+    {
+        return Err(Failure::refused(format!(
+            "Use a label of 1 to {LABEL_MAX_CHARS} characters without control characters"
+        )));
+    }
+    let root = host.vms.join(name);
+    if !root.symlink_metadata().is_ok_and(|dir| dir.is_dir()) {
+        return Err(Failure::refused(format!("Unknown VM: {name}")));
+    }
+    let state = root.join(".lifecycle");
+    let _admission = platform::lifecycle_lock(&state)?;
+    crate::network::internet::require_no_transaction(&state)?;
+    crate::model::proxy_change::require_no_transaction(&state)?;
+    let _assignment = platform::assignment_lock(&host.vms)?;
+    let path = root.join("vm.json");
+    let file = platform::open_owned(&path, 0o022, true).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            Failure::refused(format!("Unknown VM: {name}"))
+        } else {
+            Failure::from(error)
+        }
+    })?;
+    let mut metadata = platform::read_json_from(file)?;
+    if truthy(&metadata["slot_transaction"]) {
+        return Err(Failure::refused(format!(
+            "{name}: complete the network slot transaction first"
+        )));
+    }
+    {
+        let object = metadata
+            .as_object_mut()
+            .ok_or_else(|| Failure::failed(format!("Invalid VM metadata: {}", path.display())))?;
+        if object.get("name").and_then(Value::as_str) != Some(name) {
+            return Err(Failure::refused(format!("Unknown VM: {name}")));
+        }
+        match label {
+            Some(label) => {
+                object.insert("label".into(), json!(label));
+            }
+            None => {
+                object.remove("label");
+            }
+        }
+    }
+    platform::write_json(&path, &metadata)
+}
+
+pub fn set_label(host: &Host, name: &str, label: &str) -> Result<u8> {
+    update_label(host, name, Some(label))?;
+    println!("{name}: label set");
+    Ok(0)
+}
+
+pub fn clear_label(host: &Host, name: &str) -> Result<u8> {
+    update_label(host, name, None)?;
+    println!("{name}: label cleared");
+    Ok(0)
 }
 
 pub fn idle(host: &Host, name: &str) -> Result<u8> {
@@ -601,6 +697,7 @@ pub fn list(host: &Host, json_output: bool) -> Result<u8> {
                 &row,
                 &[
                     "name",
+                    "label",
                     "class",
                     "network_slot",
                     "phase",
@@ -622,10 +719,11 @@ pub fn list(host: &Host, json_output: bool) -> Result<u8> {
     } else {
         table(
             &[
-                "VM", "CLASS", "SLOT", "STATE", "POWER", "ENROLLED", "QUEUED", "WORK",
+                "VM", "LABEL", "CLASS", "SLOT", "STATE", "POWER", "ENROLLED", "QUEUED", "WORK",
             ],
             values.iter().map(|row| {
                 let name = row["name"].as_str().unwrap();
+                let label = row["label"].as_str().unwrap_or(name);
                 let work = [&row["last_activity"], &row["request"]]
                     .into_iter()
                     .filter_map(Value::as_str)
@@ -634,6 +732,7 @@ pub fn list(host: &Host, json_output: bool) -> Result<u8> {
                     .join(" · ");
                 vec![
                     name.into(),
+                    label.into(),
                     display(&row["class"]),
                     display(&row["network_slot"]),
                     display(&row["phase"]),
@@ -767,5 +866,82 @@ mod tests {
         let mut changed = state.clone();
         changed["probe_process"] = json!([2]);
         assert_eq!(remaining(&row, &changed, 60.0), None);
+    }
+
+    #[test]
+    fn labels_are_bounded_printable_and_optional() {
+        assert!(valid_label("Recruiting team"));
+        assert!(valid_label("a"));
+        assert!(valid_label(&"é".repeat(LABEL_MAX_CHARS)));
+        assert!(!valid_label(""));
+        assert!(!valid_label("   "));
+        assert!(!valid_label("line\nbreak"));
+        assert!(!valid_label("tab\t"));
+        assert!(!valid_label("pay\u{202e}roll"));
+        assert!(!valid_label("\u{200b}"));
+        assert!(!valid_label(&"x".repeat(LABEL_MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn label_changes_do_not_overwrite_pending_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host {
+            vms: dir.path().into(),
+            ..Host::default()
+        };
+        for (vm, pending) in [
+            ("internet", Some("internet-change.json")),
+            ("proxy", Some("model-proxy-change.json")),
+            ("slot", None),
+        ] {
+            let root = host.vms.join(vm);
+            fs::create_dir_all(root.join(".lifecycle")).unwrap();
+            let mut original = json!({"name":vm,"label":"original"});
+            if let Some(file) = pending {
+                platform::write_json(
+                    &root.join(".lifecycle").join(file),
+                    &json!({"before":original}),
+                )
+                .unwrap();
+            } else {
+                original["slot_transaction"] = json!({"action":"assign"});
+            }
+            let path = root.join("vm.json");
+            platform::write_json(&path, &original).unwrap();
+            for label in [None, Some("updated")] {
+                assert!(update_label(&host, vm, label).unwrap_err().is_refused());
+                assert_eq!(platform::read_json(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn label_changes_preserve_metadata_and_clear_removes_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("vm.json");
+        let original = json!({"name":"demo","class":"member","slot":0,"egress":[]});
+        platform::write_json(&path, &original).unwrap();
+        let host = Host {
+            vms: dir.path().into(),
+            ..Host::default()
+        };
+        update_label(&host, "demo", Some("Recruiting team")).unwrap();
+        assert_eq!(display_name(&host, "demo"), "Recruiting team");
+        let updated = platform::read_json(&path).unwrap();
+        assert_eq!(updated["label"], json!("Recruiting team"));
+        assert_eq!(updated["name"], "demo");
+        assert_eq!(updated["class"], original["class"]);
+        assert_eq!(updated["slot"], original["slot"]);
+        assert_eq!(updated["egress"], original["egress"]);
+        update_label(&host, "demo", None).unwrap();
+        assert_eq!(display_name(&host, "demo"), "demo");
+        let cleared = platform::read_json(&path).unwrap();
+        assert!(cleared.get("label").is_none());
+        assert_eq!(cleared, original);
+        assert!(update_label(&host, "demo", Some("")).is_err());
+        assert!(update_label(&host, "demo", Some("bad\nlabel")).is_err());
+        assert!(update_label(&host, "missing", Some("ok")).is_err());
     }
 }

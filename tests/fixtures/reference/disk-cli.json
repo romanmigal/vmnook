@@ -6,7 +6,7 @@
     ],
     "root": true,
     "code": 0,
-    "stdout": "[{\"name\": \"blocked\", \"class\": \"service\", \"network_slot\": 63, \"phase\": \"saving\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": \"uncertain\"}, {\"name\": \"legacy\", \"class\": null, \"network_slot\": 0, \"phase\": \"inactive\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": null}, {\"name\": \"legacy-old\", \"class\": null, \"network_slot\": 100, \"phase\": \"inactive\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": null}, {\"name\": \"pending\", \"class\": \"member\", \"network_slot\": null, \"phase\": \"stopped\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"pending\", \"reason\": \"interrupted\", \"step\": \"guest\"}, \"queued\": 0, \"request\": null}]\n",
+    "stdout": "[{\"name\": \"blocked\", \"label\": null, \"class\": \"service\", \"network_slot\": 63, \"phase\": \"saving\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": \"uncertain\"}, {\"name\": \"legacy\", \"label\": null, \"class\": null, \"network_slot\": 0, \"phase\": \"inactive\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": null}, {\"name\": \"legacy-old\", \"label\": null, \"class\": null, \"network_slot\": 100, \"phase\": \"inactive\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"not_enrolled\", \"reason\": null, \"step\": null}, \"queued\": 0, \"request\": null}, {\"name\": \"pending\", \"label\": null, \"class\": \"member\", \"network_slot\": null, \"phase\": \"stopped\", \"power_state\": \"inactive\", \"host_enrolled\": false, \"enrollment\": {\"state\": \"pending\", \"reason\": \"interrupted\", \"step\": \"guest\"}, \"queued\": 0, \"request\": null}]\n",
     "stderr": ""
   },
   {
@@ -15,7 +15,7 @@
     ],
     "root": true,
     "code": 0,
-    "stdout": "VM          CLASS    SLOT  STATE     POWER     ENROLLED  QUEUED  WORK\nblocked     service  63    saving    inactive  no        0       uncertain\nlegacy      \u2014        0     inactive  inactive  no        \u2014       \u2014\nlegacy-old  \u2014        100   inactive  inactive  no        \u2014       \u2014\npending     member   \u2014     stopped   inactive  no        0       \u2014\n",
+    "stdout": "VM          LABEL       CLASS    SLOT  STATE     POWER     ENROLLED  QUEUED  WORK\nblocked     blocked     service  63    saving    inactive  no        0       uncertain\nlegacy      legacy      \u2014        0     inactive  inactive  no        \u2014       \u2014\nlegacy-old  legacy-old  \u2014        100   inactive  inactive  no        \u2014       \u2014\npending     pending     member   \u2014     stopped   inactive  no        0       \u2014\n",
     "stderr": ""
   },
   {

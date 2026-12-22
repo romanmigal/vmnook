@@ -31,6 +31,7 @@
       position: fixed; top: max(4px, env(safe-area-inset-top)); left: 50%;
       transform: translateX(-50%); z-index: 79; pointer-events: none; user-select: none;
       padding: 1px 9px; border-radius: 12px; white-space: nowrap;
+      max-width: 62vw; overflow: hidden; text-overflow: ellipsis;
       background: #e6f0fa; color: #1c496e; border: 1px solid #aac9e0;
       font: 600 12px/18px system-ui, sans-serif;
     }

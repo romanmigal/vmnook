@@ -4,7 +4,9 @@ The Gateway serves the Harness UI over HTTPS. One origin is assigned to one VM. 
 
 ## Shared sign-in on one host
 
-VMNook installs a shared sign-in page on HTTPS port `8440`. It starts when the host has a configured Gateway. For example, if the Gateway URLs use `https://192.0.2.10`, open `https://192.0.2.10:8440`. Enter the VM name, Gateway username and password. VMNook looks up the VM's current Gateway configuration, signs in there, and redirects the browser to the workspace.
+VMNook installs a shared sign-in page on HTTPS port `8440`. It starts when the host has a configured Gateway. For example, if the Gateway URLs use `https://192.0.2.10`, open `https://192.0.2.10:8440`. Enter your Gateway username and password. One workspace opens directly. With several, the portal shows their names and current states. Each selection opens a new tab without another password prompt. Listing workspaces does not wake them.
+
+**Sign out** ends the shared session for all tabs opened from that picker. It also ends after eight hours or when systemd restarts the portal. Sign in again to see newly granted workspaces. Direct Gateway logins have separate sessions.
 
 If setup generated a self-signed certificate, [install it on your Android phone or iPhone](quick-setup-guide.md#android-and-iphone) before signing in. The default certificate also covers direct Gateway URLs on this host.
 
@@ -30,7 +32,7 @@ Preserve the external hostname and port when forwarding requests. Sign-in requir
 
 ## Host administration panel
 
-With the optional [admin setup](quick-setup-guide.md#5-optional-admin-access), the shared portal also serves a separate administration panel at `/admin` on the controller host. Sign in on port `8440` with VM name `adm` and the configured operator account. The portal redirects that account to `/admin` instead of the Harness workspace. Ordinary Gateway accounts and Gateways for other VMs are unchanged.
+With the optional [admin setup](quick-setup-guide.md#5-optional-admin-access), the shared portal also serves a separate administration panel at `/admin` on the controller host. Sign in on port `8440` with the dedicated operator account. The portal redirects that account to `/admin` instead of the Harness workspace. Ordinary Gateway accounts and Gateways for other VMs are unchanged.
 
 The header shows a red **ADMIN · adm** shield and the local controller name. Ordinary workspaces show **VM · NAME** in Harness and the browser tab. The **Host** selector always refers to the target of host commands. The built-in Harness Terminal still opens a shell inside the guest.
 
@@ -39,7 +41,7 @@ On a newly created `adm` VM, [create the Harness workspace](quick-setup-guide.md
 1. In Harness, ask `/vmadm Create a new VM named demo`. The skill gives you copyable Bash. It uses the only configured host automatically. With several hosts, it asks for a target if the request omitted it.
 2. Select the same **Host** in the header and click **Open root terminal**. The portal opens a new interactive Bash session in `/` below chat. The prompt shows the target alias. Use **Expand** for a larger terminal. Close the current session before changing hosts.
 3. Paste `vmnook admin plan-create demo --host worker-1` using your actual alias. Review the text and press Enter. This command checks for an existing VM, finds a free slot and HTTPS port and prints a script. It reserves nothing.
-4. Copy the entire printed block or run its three commands individually in order. The block stops at the first error. Enter the Gateway password directly at the prompts. Check `vmnook status demo` before resuming a partial setup. See [plan-create](vmnook-cli.md#administer-hosts) for defaults.
+4. Copy the entire printed block or run its three commands individually in order. The block stops at the first error. For a new login, enter the Gateway password directly at the prompts. Check `vmnook status demo` before resuming a partial setup. See [plan-create](vmnook-cli.md#administer-hosts) for defaults.
 5. The terminal supports interactive commands, including `cd`, `sudo`, `top` and Ctrl+C. Use **Close terminal** or `exit` when done. Closing the page, losing the connection or revoking access ends the session. Sessions also end after 15 minutes without input or output, or two hours in total. Check the actual host state before repeating an interrupted command.
 
 ### Host approval and guest Allow once
@@ -62,6 +64,22 @@ sudo vmnook access list --vm demo
 Open the URL printed by setup. If setup created a self-signed certificate, trust the printed public certificate on the client before signing in. Use the printed hostname and port. The browser and Gateway omit port `443` from HTTPS URLs and use lowercase DNS names. The Gateway uses a distinct session cookie name for each origin and VM. Account changes and revocation are in the [access runbook](runbook.md#grant-reset-or-revoke-browser-access).
 
 An authenticated workspace visit can cold-boot or resume the guest. The first request that starts a wake gets an HTTP 202 progress page. During resume, each subsequent workspace navigation waits up to four seconds for the guest to become ready before returning another progress page. The Gateway returns HTTP 503 when all runtime slots are occupied. Passive reads and observation streams do not wake an idle VM. The [runbook](runbook.md#interrupted-turns-and-connection-breaks) covers failed or uncertain turn delivery.
+
+### Give one person two workspaces
+
+For two stopped, enrolled VMs with assigned slots, choose free ports on the same host. Only the first command prompts for a password.
+
+```bash
+sudo vmnook gateway setup hiring --user alex --port 8443
+sudo vmnook gateway setup payroll --existing-user alex --port 8444
+sudo vmnook label set hiring "Recruiting"
+sudo vmnook label set payroll "Payroll"
+sudo vmnook access check
+```
+
+If both Gateways already exist, use `sudo vmnook access grant alex --vm payroll` for the additional VM. Use `sudo vmnook access revoke alex --vm payroll` to remove only that grant. VM disks, guest logins, terminal permissions and approval permissions remain separate. The optional member `exchange` folder is shared as before.
+
+Upgrade the portal, CLI and all Gateways on the host together before assigning multiple VMs to an account. Existing single-VM records work unchanged. Older versions only understand one VM per account.
 
 ## Wake a sleeping VM
 
@@ -146,7 +164,7 @@ To change an existing Gateway, edit `/etc/harness-gateway/<vm>.json`, run `sudo 
 - `terminal_user` grants the web terminal and Files panel. Remove the field to disable that access. The shell runs as the VM's shared Harness user and can access every file and mounted share available to that user, including workspaces opened by other Gateway accounts on the same VM. Use a matching release of the VM's managed guest helper. Terminal input is accepted only on an open `terminal/attach` stream.
 - `approval_user` grants **Allow once** and **Reject** for tool approvals. Set the field to `null` to disable those buttons. On an older Gateway whose config omits the field, the account in `terminal_user` retains both grants. Set `approval_user` explicitly to manage them independently. Each tool approval still requires a manual answer. **Submit** and **Skip** for ordinary questions are available to any signed-in account assigned to the VM.
 
-`vmnook access revoke` removes the account and clears its grants. Use the updated CLI for account management when deploying a staged binary to a single VM.
+`vmnook access revoke USER --vm NAME` also clears terminal and approval permissions on that VM. Omit `--vm` to remove the account everywhere on this host. Use the updated CLI for account management when deploying a staged binary to a single VM.
 
 The Files panel lists directories, reads text and binary files, and watches for changes. Harness converts supported Office documents to PDF for preview inside the VM. Preview and metadata requests can reach files outside the workspace if the Harness filesystem can read them. File watches are observation-only.
 

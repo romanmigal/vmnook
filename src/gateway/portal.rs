@@ -4,7 +4,10 @@ use super::{
 };
 use crate::{
     cli::{Failure, Result},
-    identity::{self, sessions::session_cookie_name},
+    identity::{
+        self,
+        sessions::{Identity, SharedSession, TTL_SECONDS, session_cookie_name, verify_password},
+    },
     inspect::vm_name,
     platform::{self, Host},
 };
@@ -31,6 +34,7 @@ mod terminal;
 pub(crate) const UNIT: &str = "vmnook-gateway-portal.service";
 pub(super) const DEFAULT_PORT: u16 = 8440;
 pub(super) const ADMIN_VM: &str = "adm";
+const PORTAL_COOKIE: &str = "__Host-VMNook-Portal";
 const ADMIN_BODY_LIMIT: usize = 96 << 10;
 const ADMIN_IDENTITY_LIMIT: usize = 8 << 10;
 
@@ -50,9 +54,16 @@ struct AdminSession {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignIn {
-    vm: String,
+    // Older, already open login forms can still submit a VM.
+    vm: Option<String>,
     username: String,
     password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    vm: String,
 }
 
 struct Endpoint {
@@ -98,7 +109,7 @@ struct Portal {
     hostname: String,
     socket: SocketAddr,
     origin: String,
-    logins: Semaphore,
+    logins: Arc<Semaphore>,
 }
 
 pub fn command() -> Command {
@@ -162,7 +173,7 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
         hostname: anchor.hostname,
         socket,
         origin,
-        logins: Semaphore::new(2),
+        logins: Arc::new(Semaphore::new(2)),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -263,9 +274,12 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
     }
     let login = AccountPage::Portal(&portal.hostname);
     match (&method, path.as_str()) {
-        (&Method::GET, "/" | "/login") => return login.render(StatusCode::OK),
-        (&Method::POST, "/login") => (),
-        (_, "/" | "/login") => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        (&Method::GET, "/") => return workspaces(portal, request.headers()),
+        (&Method::GET, "/login") => return login.render(StatusCode::OK),
+        (&Method::POST, "/login" | "/open" | "/logout") => (),
+        (_, "/" | "/login" | "/open" | "/logout") => {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
         (&Method::GET, "/admin") => return admin_asset(portal, request, AdminAsset::Html).await,
         (&Method::GET, "/admin.js") => return admin_asset(portal, request, AdminAsset::Js).await,
         (&Method::GET, "/admin.css") => return admin_asset(portal, request, AdminAsset::Css).await,
@@ -281,54 +295,229 @@ async fn route(portal: &Portal, remote: SocketAddr, request: Request) -> Respons
     if one_header(request.headers(), header::CONTENT_TYPE.as_str()).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let token = single_cookie(request.headers(), PORTAL_COOKIE);
+    if path == "/logout" {
+        if let Some(token) = token
+            && SharedSession::from_portal(&token, &portal.origin).is_some()
+            && SharedSession::sign_out(&token).is_err()
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return redirect_with_cookie("/login", PORTAL_COOKIE, "", 0);
+    }
+    if path == "/open" {
+        let selection = match form::<Selection>(request).await {
+            Ok(values) => values,
+            Err(status) => return status.into_response(),
+        };
+        return open_workspace(
+            portal,
+            remote,
+            token.as_deref().unwrap_or_default(),
+            &selection.vm,
+        );
+    }
+    portal_login(portal, remote, token, request).await
+}
+
+async fn portal_login(
+    portal: &Portal,
+    remote: SocketAddr,
+    token: Option<String>,
+    request: Request,
+) -> Response {
+    let login = AccountPage::Portal(&portal.hostname);
+    let values = match form::<SignIn>(request).await {
+        Ok(values) => values,
+        Err(status) => return status.into_response(),
+    };
     let denied = || login.render(StatusCode::UNAUTHORIZED);
     let unavailable = || login.render(StatusCode::SERVICE_UNAVAILABLE);
-    let values = match tokio::time::timeout(
-        Duration::from_secs(super::LOGIN_BODY_SECONDS),
-        Form::<SignIn>::from_request(request, &()),
-    )
-    .await
-    {
-        Ok(Ok(Form(values))) => values,
-        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
-    };
     if !identity::valid_name(&values.username)
         || values.password.is_empty()
         || values.password.chars().count() > 1024
     {
         return denied();
     }
-    let Ok(_slot) = portal.logins.try_acquire() else {
+    let Ok(slot) = portal.logins.clone().try_acquire_owned() else {
         return unavailable();
     };
-    let Some(target) = portal_target(portal, &values.vm) else {
-        return denied();
+    let Some(users) = identity::read_users(&portal.directory.join("users.yaml")) else {
+        return unavailable();
     };
-    match sign_in(target, &values).await {
-        Ok(mut reply) => {
-            if values.vm == ADMIN_VM
-                && crate::admin::web_operator().as_deref() == Some(values.username.as_str())
-            {
-                let Ok(location) = HeaderValue::from_str(&format!("{}/admin", portal.origin))
-                else {
-                    return unavailable();
-                };
-                reply.headers_mut().insert(header::LOCATION, location);
-            }
-            crate::audit::emit_as(
-                "auth.portal_signed_in",
-                &values.vm,
-                &values.username,
-                "ok",
-                None,
-                json!({"source":remote.ip()}),
+    let account = users
+        .iter()
+        .find(|(name, _)| name == &values.username)
+        .map(|(_, record)| record);
+    // Keep single-VM logins, including adm, on the pinned Gateway path.
+    // Unknown users still pay the normal password verification cost.
+    let reply = if let Some([vm]) = account.map(|account| account.vms.as_slice())
+        && values.vm.as_ref().is_none_or(|requested| requested == vm)
+        && let Some(target) = portal_target(portal, vm)
+    {
+        let mut reply = match sign_in(target, vm, &values).await {
+            Ok(reply) => reply,
+            Err(StatusCode::UNAUTHORIZED) => return denied(),
+            Err(_) => return unavailable(),
+        };
+        if vm == ADMIN_VM && crate::admin::web_operator().as_deref() == Some(&values.username) {
+            reply.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_str(&format!("{}/admin", portal.origin)).unwrap(),
             );
-            reply
         }
-        Err(StatusCode::UNAUTHORIZED) => denied(),
-        Err(_) => unavailable(),
+        signed_in(vm, &values.username, remote);
+        reply
+    } else {
+        let name = values.username.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            verify_password(&users, &name, &values.password).cloned()
+        })
+        .await;
+        let account = match verified {
+            Ok(Ok(account)) => account,
+            Ok(Err(denied_login)) => {
+                crate::audit::emit_as(
+                    "auth.refused",
+                    "host",
+                    denied_login.principal.as_deref().unwrap_or("unknown"),
+                    "refused",
+                    Some("bad_password"),
+                    json!({"source":remote.ip()}),
+                );
+                return denied();
+            }
+            Err(_) => return unavailable(),
+        };
+        if account.vms.len() < 2 || values.vm.as_ref().is_some_and(|name| !account.allows(name)) {
+            return denied();
+        }
+        let Ok(new_token) = SharedSession::create(&portal.origin, &values.username, &account)
+        else {
+            return unavailable();
+        };
+        signed_in("host", &values.username, remote);
+        redirect_with_cookie("/", PORTAL_COOKIE, &new_token, TTL_SECONDS)
+    };
+    if let Some(token) = token
+        && SharedSession::from_portal(&token, &portal.origin).is_some()
+    {
+        let _ = SharedSession::sign_out(&token);
     }
+    reply
+}
+
+async fn form<T: serde::de::DeserializeOwned + Send>(
+    request: Request,
+) -> std::result::Result<T, StatusCode> {
+    match tokio::time::timeout(
+        Duration::from_secs(super::LOGIN_BODY_SECONDS),
+        Form::<T>::from_request(request, &()),
+    )
+    .await
+    {
+        Ok(Ok(Form(values))) => Ok(values),
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
+fn signed_in(vm: &str, user: &str, remote: SocketAddr) {
+    crate::audit::emit_as(
+        "auth.portal_signed_in",
+        vm,
+        user,
+        "ok",
+        None,
+        json!({"source":remote.ip()}),
+    );
+}
+
+fn redirect_with_cookie(location: &str, name: &str, value: &str, age: u64) -> Response {
+    let mut reply = StatusCode::SEE_OTHER.into_response();
+    let cookie =
+        format!("{name}={value}; HttpOnly; Max-Age={age}; Path=/; SameSite=Strict; Secure");
+    reply
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_str(location).unwrap());
+    reply
+        .headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    reply
+}
+
+fn workspaces(portal: &Portal, headers: &HeaderMap) -> Response {
+    use std::fmt::Write;
+    let login = AccountPage::Portal(&portal.hostname);
+    let Some(session) = single_cookie(headers, PORTAL_COOKIE)
+        .and_then(|token| SharedSession::from_portal(&token, &portal.origin))
+    else {
+        return login.render(StatusCode::OK);
+    };
+    let Some(users) = identity::read_users(&portal.directory.join("users.yaml")) else {
+        return login.render(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let host = Host::default();
+    let mut buttons = String::new();
+    for vm in session.workspaces(&users) {
+        if portal_target(portal, vm).is_none() {
+            continue;
+        }
+        let label = escape_html(&crate::inspect::display_name(&host, vm));
+        let state = match crate::lifecycle::web::state(&host, vm)
+            .ok()
+            .as_ref()
+            .and_then(|row| row["phase"].as_str())
+        {
+            Some("running") => "Running",
+            Some("suspended" | "saved") => "Sleeping",
+            Some("stopped") => "Stopped",
+            Some("starting" | "restoring" | "resuming") => "Starting",
+            Some("saving") => "Saving",
+            _ => "Open workspace",
+        };
+        write!(buttons, r#"<button type="submit" name="vm" value="{vm}"><span>{label}<small>{state}</small></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>"#).unwrap();
+    }
+    if buttons.is_empty() {
+        return login.render(StatusCode::UNAUTHORIZED);
+    }
+    let choices = format!(
+        r#"<form class="workspaces" method="post" action="/open" target="_blank" rel="noopener">{buttons}</form>"#
+    );
+    AccountPage::Workspaces {
+        host: &portal.hostname,
+        user: &session.principal,
+        choices: &choices,
+    }
+    .render(StatusCode::OK)
+}
+
+fn open_workspace(portal: &Portal, remote: SocketAddr, token: &str, vm: &str) -> Response {
+    let Some(session) = SharedSession::from_portal(token, &portal.origin) else {
+        return AccountPage::Portal(&portal.hostname).render(StatusCode::UNAUTHORIZED);
+    };
+    let Some(target) = portal_target(portal, vm) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(gateway) = Identity::open(
+        &portal.directory.join("users.yaml"),
+        &portal.directory.join("session.key"),
+        &target.url,
+        vm,
+    ) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok((value, age)) = session.issue(token, &gateway) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    signed_in(vm, &session.principal, remote);
+    redirect_with_cookie(
+        &format!("{}/", target.url),
+        &gateway.cookie_name,
+        &value,
+        age,
+    )
 }
 
 // Some launchers fetch icons outside the browser's TLS trust context. Embed the
@@ -374,7 +563,11 @@ fn pinned_client(target: &Endpoint) -> std::result::Result<reqwest::Client, Stat
         .map_err(|_| unavailable)
 }
 
-async fn sign_in(target: Endpoint, values: &SignIn) -> std::result::Result<Response, StatusCode> {
+async fn sign_in(
+    target: Endpoint,
+    vm: &str,
+    values: &SignIn,
+) -> std::result::Result<Response, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let client = pinned_client(&target)?;
     let upstream = client
@@ -402,7 +595,7 @@ async fn sign_in(target: Endpoint, values: &SignIn) -> std::result::Result<Respo
     {
         return Err(unavailable);
     }
-    let name = session_cookie_name(&target.url, &values.vm).ok_or(unavailable)?;
+    let name = session_cookie_name(&target.url, vm).ok_or(unavailable)?;
     let cookies = upstream.headers().get_all(header::SET_COOKIE);
     let mut cookies = cookies.iter();
     let cookie = cookies.next().ok_or(unavailable)?;
@@ -432,7 +625,7 @@ fn method_not_allowed(allow: &'static str) -> Response {
     reply
 }
 
-fn escape_html(value: &str) -> String {
+pub(super) fn escape_html(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -731,7 +924,7 @@ mod tests {
             hostname: "localhost".into(),
             socket: "127.0.0.1:8440".parse().unwrap(),
             origin: "https://localhost:8440".into(),
-            logins: Semaphore::new(2),
+            logins: Arc::new(Semaphore::new(2)),
         };
         (directory, portal)
     }

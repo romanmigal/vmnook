@@ -429,7 +429,7 @@ exec /usr/local/bin/vmnook host harness-gateway "$1" --config "/etc/harness-gate
                 while True:
                     try:
                         status, headers, page = portal_request()
-                        assert status == 200 and b'name="vm"' in page, page
+                        assert status == 200 and b'name="vm"' not in page and b'name="username"' in page, page
                         assert headers["referrer-policy"] == "same-origin"
                         break
                     except ConnectionError:

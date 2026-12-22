@@ -116,6 +116,8 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 - [`internet grant`](#internet-access)
 - [`internet revoke`](#internet-access)
 - [`internet status`](#internet-access)
+- [`label clear`](#create-and-enroll)
+- [`label set`](#create-and-enroll)
 - [`list`](#inspect-vms)
 - [`model policy`](#model-setup)
 - [`model proxy`](#model-setup)
@@ -148,7 +150,7 @@ For a new browser workspace, [create the VM](#create-and-enroll), [assign a slot
 | Command | What it does |
 | --- | --- |
 | `help` | Lists command groups. Use `COMMAND [SUBCOMMAND] --help` for arguments and options. |
-| `list [--json]` | Lists VMs with class, enrollment, power and slot. |
+| `list [--json]` | Lists technical names, display labels, class, enrollment, power and slot. The JSON `label` is null when unset. |
 | `status NAME [--json]` | Shows one VM's disk, lifecycle, request and snapshot state, network, Gateway URL, model, last probe, idle policy and remaining idle time. |
 | `health [--json]` | Reads the last recorded guest probes and their age without waking VMs. |
 | `health --nfs [--json]` | Checks the host data mount, NFS service, port and export policy. Unexpected clients, parent exports, or incorrect storage identity or options fail the check. |
@@ -174,13 +176,23 @@ Preflight reports `detected` after checking the manifest, metadata hashes and ex
 
 | Command | What it does |
 | --- | --- |
-| `create [NAME] [--template PATH] [--class CLASS] [--guest-password]` | Creates and enrolls a powered-off VM without a slot. Prompts for a missing name and uses the installed template by default. Class defaults to `member`. Choose `test` or `service` for a workspace without shared storage. |
+| `create [NAME] [--template PATH] [--class CLASS] [--guest-password] [--label TEXT]` | Creates and enrolls a powered-off VM without a slot. Prompts for a missing name and uses the installed template by default. Class defaults to `member`. Choose `test` or `service` for a workspace without shared storage. |
+| `label set NAME TEXT` | Set the display name for the portal, Harness badge, browser tab and VM list. |
+| `label clear NAME` | Use the technical name again. |
 | `enroll NAME [--invalidate]` | Enrolls a stopped VM without an active snapshot. Use `--invalidate` before offline changes to managed SSH or the guest helper, then enroll again. |
 
 Use a gzip-compressed template disk with its companion `vmlinux` and `template.json`. VM names start with a lowercase letter and have at most 20 lowercase letters, digits or hyphens. The names `root` and `ubuntu` are reserved for creation. If creation leaves a disk after enrollment fails, correct the reported problem and retry with `enroll`.
 
 ```sh
 vmnook create demo
+```
+
+A label can contain 1–64 Unicode characters, including spaces. Blank labels, control characters, bidirectional overrides and invisible formatting controls are rejected. Keep using the technical name in commands. Changing a label works on a running or suspended VM. Reload an open page to see the change.
+
+```sh
+sudo vmnook create hiring --label "Recruiting"
+sudo vmnook label set hiring "Hiring team"
+sudo vmnook label clear hiring
 ```
 
 For offline maintenance on an existing, stopped VM:
@@ -310,7 +322,9 @@ sudo vmnook policy recover demo && sudo vmnook cold-boot demo
 
 ## Gateway setup
 
-`gateway setup NAME --user USER (--port PORT | --origin HTTPS_URL) [--listen IP] [--certificate PATH --key PATH]` configures and enables browser access. The VM must be stopped, enrolled, assigned a slot and have no active snapshot.
+`gateway setup NAME (--user USER | --existing-user USER) (--port PORT | --origin HTTPS_URL) [--listen IP] [--certificate PATH --key PATH]` configures and enables browser access. The VM must be stopped, enrolled, assigned a slot and have no active snapshot.
+
+Use `--user` to create a login. To assign a second VM to the same person, use `--existing-user` with their host login. This requires an existing account and keeps the password. Repeating the same setup is safe. The dedicated `adm` account cannot be shared with another VM.
 
 For a new Gateway, setup grants the initial account web terminal access and manual tool approvals. Set the [host defaults](lan-gateway.md#web-terminal-access) to configure these permissions independently.
 
@@ -328,9 +342,9 @@ Set the new account's password at the prompt. Trust the generated certificate on
 | Command | What it does |
 | --- | --- |
 | `access list [--vm NAME]` | Lists Gateway accounts, their assigned VMs and origins. |
-| `access grant USER --vm NAME` | Adds a Gateway account for one stopped VM with a configured Gateway and matching policy. Prompts for a password. |
-| `access reset-password USER` | Sets a new password and requires existing sessions to sign in again. |
-| `access revoke USER` | Removes the grant. Live HTTP and WebSocket sessions lose access at the next authorization check. |
+| `access grant USER --vm NAME` | Grants access to a stopped VM with a configured Gateway and matching policy. Prompts for a password only for a new account. |
+| `access reset-password USER` | Changes the password and invalidates all sessions for this account on the host. |
+| `access revoke USER [--vm NAME]` | Removes one VM grant, or all grants if you omit `--vm`. The last removal deletes the account. Live HTTP and WebSocket sessions lose access at the next authorization check. |
 | `access check` | Checks Gateway config, TLS certificate names and validity dates, host defaults, accounts, session key and enrollment. Exits `3` on a failed check. |
 
 After revoking an account on a running VM, stop the VM and run `policy bump` to record the new policy. Use `policy init` if policy is missing.
@@ -424,7 +438,7 @@ sudo vmnook guest-password set demo
 | `admin pair` | Exchanges public identities with another host and adds it as a peer. Prints the local public identity and SHA-256 fingerprint, asks for the peer identity, shows the peer fingerprint and asks for confirmation. Host aliases must be unique regardless of case. A node can have one controller. Unpair it first to replace the controller. |
 | `admin unpair NAME` | Revokes local trust, requests reciprocal revocation, rotates the local grant and stops the peer listener when no peers remain. |
 | `admin disable` | Confirms, then revokes local administrative access: clears peers, rotates the grant, stops the peer listener and moves a managed `vmadm` to `/etc/vmnook/admin/`. The `adm` VM, its disk and data are retained. |
-| `admin plan-create NAME --host ALIAS [--class CLASS] [--user LOGIN]` | Prints a creation script for this host. Requires its own configured alias. No remote execution or resource reservation. |
+| `admin plan-create NAME --host ALIAS [--class CLASS] [--user LOGIN \| --existing-user LOGIN]` | Prints a creation script for this host. Requires its own configured alias. No remote execution or resource reservation. |
 | `admin result [--host NAME] ID` | Checks one existing CLI operation without repeating it. Prints its state, exit code and retained output. Exits with the stored command code, or `3` when no result code exists. Without `--host`, checks the local host. It reads operations created by the same CLI identity and current grant. Browser terminals have no receipts. After a disconnect, reopen the terminal and check the host state. |
 
 When pairing, each host generates a self-signed P-256 certificate under `/etc/vmnook/admin/`. Paired hosts trust only the certificate copied from the other side, verify the SHA-256 fingerprint over an independent channel and use mutual TLS 1.3 on TCP port `18444`. Allow that port only between the paired hosts. `vmnook-admin-peers.service` runs only while the host has at least one peer.
@@ -446,7 +460,7 @@ In [the portal host terminal](lan-gateway.md#host-administration-panel) on `work
 vmnook admin plan-create demo --host worker-1
 ```
 
-The planner checks the local alias and inventory. If the VM exists it reports its status and exits without proposing changes. For a new name it finds a free network slot and checks the Gateway configuration, pending setups, portal port and actual listening sockets. It reuses the portal address or, on a fresh node, the paired address. The default class is `member` with shared storage. Choose `--class test` for an isolated workspace. The Gateway login defaults to the VM name.
+The planner checks the local alias and inventory. If the VM exists it reports its status and exits without proposing changes. For a new name it finds a free network slot and checks the Gateway configuration, pending setups, portal port and actual listening sockets. It reuses the portal address or, on a fresh node, the paired address. The default class is `member` with shared storage. Choose `--class test` for an isolated workspace. The Gateway login defaults to the VM name. Use `--existing-user LOGIN` to plan another workspace for the same person without a password prompt.
 
 Copy the printed subshell or run its `create`, `slot assign` and `gateway setup` lines individually in that order. The plan reserves nothing. If a step fails, inspect the current state before continuing. Enter passwords at the prompts. The interactive session has no per-command receipt.
 

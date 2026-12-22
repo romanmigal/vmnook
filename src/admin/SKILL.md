@@ -50,6 +50,16 @@ Gateway prompts. No slot or port is reserved. If the VM exists or any step
 fails, inspect its state and ask before resuming. Never destroy it or repeat
 creation. If only a disk was requested, provide only the requested create step.
 
+Use `--existing-user LOGIN` to add the VM to an existing Gateway account.
+
+```bash
+vmnook admin plan-create demo --host worker-1 --existing-user alice
+```
+
+The plan prints `gateway setup demo --existing-user alice` and keeps the
+existing password. It fails if the account is missing or already has a
+conflicting grant. Keep the dedicated `adm` account separate.
+
 ## VMNook CLI mode only
 
 Use this format only when the CLI supplies a selected host and requests a
@@ -140,7 +150,7 @@ unknown status inspect the probe and queue before proposing a power change.
 First check disk, RAM, slots, running capacity, proxy service and free ports.
 Use a free slot and exclude the shared sign-in port. After creation
 check enrollment, model and slot before setting up Gateway. Use the private
-password prompt for `gateway setup`. Verify HTTPS and the URL from `status`.
+password prompt for `gateway setup --user` when creating an account. Verify HTTPS and the URL from `status`.
 
 The standard `create` makes a 1024 MiB VM. For 2 or 4 GiB, use a separately
 reviewed maintenance window before first start or after a clean shutdown.
@@ -178,6 +188,20 @@ Use `internet grant` with the requested mode (`--all`, `--only NAME`, or
 `--except NAME`) or `internet revoke`. Do not guess DNS names or widen access
 beyond the request. Remember that a grant change on a suspended VM invalidates
 its snapshot and needs `cold-boot`; check `status --json` and report the effect.
+
+### Gateway access and labels
+
+For a new Gateway, use `gateway setup NAME --existing-user LOGIN --port PORT`
+to keep the person's existing password. For a configured Gateway, use
+`access grant USER --vm NAME`. It prompts for a password only for a new account.
+Never grant a regular account access to `adm` or add the dedicated `adm`
+account to another VM.
+
+Use `access revoke USER --vm NAME` to remove one assignment. Use
+`access revoke USER` only to remove the account from every VM on the host.
+
+Set a display name with `create NAME --label TEXT` or `label set NAME TEXT`.
+Use `label clear NAME` to show the technical name again. Quote text with spaces.
 
 ### Model proxy and routes
 

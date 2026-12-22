@@ -17,7 +17,7 @@ On a host with [model request filtering](model-dlp.md), the host policy override
 | Sudo in the managed Harness account | Denied | Denied | Denied |
 | Host administration, audit and local control socket | Denied | Denied | Denied |
 | Host administration through `adm` | Not granted to the guest by its name | Optional host role with operator approval | Optional host role with operator approval |
-| Gateway access | Personal account bound to the VM | Operator-managed account as needed | Operator-managed account as needed |
+| Gateway access | Personal account with an explicit grant for this VM | Operator-managed account as needed | Operator-managed account as needed |
 | Default lifecycle priority | 30 | 20 | 10 |
 
 Normal starts leave existing guests running. The host limits occupied slots, including transitions while Firecracker is active. The threshold on `vmnook force-suspend --below-priority` applies only to explicit operator requests.

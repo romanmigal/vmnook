@@ -301,7 +301,7 @@ pub fn check(host: &Host) -> Result<u8> {
         for (vm, field, user) in grants {
             if !users
                 .iter()
-                .any(|(name, account)| *name == user && account.vms[0] == vm)
+                .any(|(name, account)| *name == user && account.allows(&vm))
             {
                 errors.push(format!(
                     "{vm}.json: {field} {user:?} is not assigned to {vm}"
@@ -309,11 +309,12 @@ pub fn check(host: &Host) -> Result<u8> {
             }
         }
         for (name, account) in users {
-            let vm = &account.vms[0];
-            if !configured.contains(vm) {
-                errors.push(format!(
-                    "users.yaml: {name} points to {vm}, which has no gateway config"
-                ));
+            for vm in &account.vms {
+                if !configured.contains(vm) {
+                    errors.push(format!(
+                        "users.yaml: {name} points to {vm}, which has no gateway config"
+                    ));
+                }
             }
         }
         if users.is_empty() {

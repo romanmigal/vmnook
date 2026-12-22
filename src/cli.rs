@@ -151,6 +151,7 @@ impl Argument {
             "duration_seconds" => argument.value_parser(ValueParser::new(duration)),
             "running_limit" => argument
                 .value_parser(clap::value_parser!(u8).range(1..=i64::from(inspect::NETWORK_SLOTS))),
+            "label" => argument.value_parser(ValueParser::new(label)),
             "slot" => argument.value_parser(ValueParser::new(slot)),
             "int" => argument.value_parser(ValueParser::new(integer)),
             "positive_hours" => argument.value_parser(ValueParser::new(hours)),
@@ -206,6 +207,17 @@ fn hours(input: &str) -> std::result::Result<String, &'static str> {
                     .any(|byte| byte.is_ascii_digit() && byte != b'0')
         })
         .ok_or("Use a whole number of hours, at least 1")
+}
+
+fn label(input: &str) -> std::result::Result<String, String> {
+    if inspect::valid_label(input) {
+        Ok(input.to_owned())
+    } else {
+        Err(format!(
+            "Use a label of 1 to {} characters without control characters",
+            inspect::LABEL_MAX_CHARS
+        ))
+    }
 }
 
 fn dispatch(matches: &ArgMatches) -> Result<u8> {
@@ -318,6 +330,15 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
             )
         }
         Some(("list", args)) => inspect::list(&host, args.get_flag("json")),
+        Some(("label", args)) => {
+            let (action, args) = args.subcommand().expect("label action");
+            let name = args.get_one::<String>("name").unwrap();
+            match action {
+                "set" => inspect::set_label(&host, name, args.get_one::<String>("label").unwrap()),
+                "clear" => inspect::clear_label(&host, name),
+                _ => unreachable!("label action"),
+            }
+        }
         Some(("health", args)) if !args.get_flag("nfs") => {
             inspect::health(&host, args.get_flag("json"))
         }
@@ -413,7 +434,11 @@ fn dispatch(matches: &ArgMatches) -> Result<u8> {
                     args.get_one::<String>("vm").unwrap(),
                     user(),
                 ),
-                "revoke" => crate::identity::accounts::revoke(&host, user()),
+                "revoke" => crate::identity::accounts::revoke(
+                    &host,
+                    user(),
+                    args.get_one::<String>("vm").map(String::as_str),
+                ),
                 "reset-password" => crate::identity::accounts::reset(&host, user()),
                 "check" => {
                     if crate::gateway::check(&host)? == 0 {
@@ -757,6 +782,26 @@ fn finish(result: Result<u8>) -> u8 {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn label_command_validates_and_create_accepts_labels() {
+        let schema: Schema = serde_json::from_str(CLI).unwrap();
+        let parse = |argv: &[&str]| cli(&schema).try_get_matches_from(argv.iter().copied());
+        let matches = parse(&["vmnook", "create", "demo", "--label", "Recruiting team"]).unwrap();
+        let (_, args) = matches.subcommand().unwrap();
+        assert_eq!(args.get_one::<String>("label").unwrap(), "Recruiting team");
+        assert!(parse(&["vmnook", "create", "demo", "--label", ""]).is_err());
+        assert!(parse(&["vmnook", "create", "demo", "--label", "bad\nlabel"]).is_err());
+        let matches = parse(&["vmnook", "label", "set", "demo", "Recruiting team"]).unwrap();
+        let (_, label) = matches.subcommand().unwrap();
+        let (action, args) = label.subcommand().unwrap();
+        assert_eq!(action, "set");
+        assert_eq!(args.get_one::<String>("label").unwrap(), "Recruiting team");
+        let matches = parse(&["vmnook", "label", "clear", "demo"]).unwrap();
+        let (_, label) = matches.subcommand().unwrap();
+        assert_eq!(label.subcommand_name(), Some("clear"));
+        assert!(parse(&["vmnook", "label", "set", "demo", ""]).is_err());
+    }
 
     #[test]
     fn command_index_matches_the_parser() {

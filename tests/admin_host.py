@@ -1126,8 +1126,8 @@ class HostTests(unittest.TestCase):
                 return b"existing VM status"
             raise AssertionError(cmd)
 
-        def plan(host="alpha", name="demo", user="demo"):
-            return setup.plan_create(self.cfg, name, host, "member", user)
+        def plan(host="alpha", name="demo", user="demo", existing_user=""):
+            return setup.plan_create(self.cfg, name, host, "member", user, existing_user)
 
         with (
             mock.patch.multiple(c, ACCOUNTS=accounts, call=read),
@@ -1146,7 +1146,9 @@ class HostTests(unittest.TestCase):
             (self.root / "stale.json.setup").write_text(json.dumps(pending))
             with self.assertRaisesRegex(ValueError, "Gateway configuration"):
                 plan(name="stale")
-            accounts.write_text(json.dumps({"other-login": {"vms": ["demo"]}}))
+            accounts.write_text(
+                json.dumps({"other-login": {"vms": ["demo"], "password_hash": "hash"}})
+            )
             with self.assertRaisesRegex(ValueError, "still have access"):
                 plan()
             accounts.write_text("{}")
@@ -1166,6 +1168,119 @@ class HostTests(unittest.TestCase):
             self.assertEqual(plan(), 1)
             self.assertIn("existing VM status", str(show.call_args_list))
             self.assertNotIn("vmnook create", str(show.call_args_list))
+
+    def test_create_plan_existing_user_checks_conflicts_and_adm(self):
+        accounts = self.root / "users.yaml"
+        accounts.write_text("{}")
+        accounts.chmod(0o600)
+        slots = [dict(state="free", slot=1)]
+        config = dict(listen="127.0.0.1", origin="https://example.test:8443", certificate="a", key="b")
+        (self.root / "other.json").write_text(json.dumps(config))
+
+        def read(cmd):
+            if cmd == ["list", "--json"]:
+                return b"[]"
+            if cmd == ["slot", "status", "--all", "--json"]:
+                return json.dumps(slots).encode()
+            raise AssertionError(cmd)
+
+        def plan(user="", existing_user=""):
+            return setup.plan_create(self.cfg, "demo", "alpha", "member", user, existing_user)
+
+        def store(value):
+            accounts.write_text(json.dumps(value))
+
+        with (
+            mock.patch.multiple(c, ACCOUNTS=accounts, call=read),
+            mock.patch.object(setup, "portal_port", return_value=8445),
+            mock.patch("builtins.print") as show,
+        ):
+            with self.assertRaisesRegex(ValueError, "not found"):
+                plan(existing_user="alice")
+            with self.assertRaisesRegex(ValueError, "not both"):
+                plan(user="demo", existing_user="alice")
+            with self.assertRaisesRegex(ValueError, "Invalid Gateway user"):
+                plan(existing_user="bad user")
+            store({"alice": {"vms": ["other"], "password_hash": "hash",
+                             "grant_ids": {"other": "a" * 32}},
+                   "bob": {"vms": ["other"], "password_hash": "hash"}})
+            with self.assertRaisesRegex(ValueError, "not found"):
+                plan(existing_user="missing")
+            plan(existing_user="alice")
+            block = "\n".join(row.args[0] for row in show.call_args_list)
+            self.assertIn(
+                "vmnook gateway setup demo --existing-user alice --listen 127.0.0.1", block
+            )
+            self.assertNotIn("--user alice", block)
+            self.assertNotIn("password", block.lower())
+            subprocess.run(["bash", "-n"], input=block, text=True, check=True)
+            show.reset_mock()
+            with self.assertRaisesRegex(ValueError, "already in use"):
+                plan(user="alice")
+            store({"ops": {"vms": ["adm"], "password_hash": "hash"}})
+            with self.assertRaisesRegex(ValueError, "dedicated"):
+                plan(existing_user="ops")
+            store({"bob": {"vms": ["other"], "password_hash": "hash"}})
+            with self.assertRaisesRegex(ValueError, "dedicated"):
+                setup.plan_create(self.cfg, "adm", "alpha", "member", "", "bob")
+            store({"alice": {"vms": ["other"], "password_hash": "hash",
+                             "grant_ids": {"demo": "grant"}}})
+            with self.assertRaisesRegex(ValueError, "grants"):
+                plan(existing_user="alice")
+            store({"alice": {"vms": ["other"], "password_hash": "hash",
+                             "grant_ids": ["bad"]}})
+            with self.assertRaisesRegex(ValueError, "Invalid Gateway identity"):
+                plan(existing_user="alice")
+            store({"alice": {"vms": "other", "password_hash": "hash"}})
+            with self.assertRaisesRegex(ValueError, "Invalid Gateway identity"):
+                plan(existing_user="alice")
+            store({"alice": {"vms": ["other"], "password_hash": "hash"}})
+            (self.root / "retry.setup").write_text(json.dumps(dict(
+                config=dict(config, origin="https://example.test:8444"), user="alice"
+            )))
+            with self.assertRaisesRegex(ValueError, "pending setup"):
+                plan(existing_user="alice")
+
+    def test_operator_requires_dedicated_adm_account(self):
+        accounts = self.root / "users.yaml"
+        accounts.write_text("{}")
+        accounts.chmod(0o600)
+
+        def stamp(value):
+            accounts.write_text(json.dumps(value))
+            return c.operator_stamp("ops")
+
+        with mock.patch.object(c, "ACCOUNTS", accounts):
+            self.assertEqual(
+                len(stamp({
+                    "ops": {"vms": ["adm"], "password_hash": "old",
+                            "grant_ids": {"adm": "a" * 32}},
+                    "alice": {"vms": ["demo", "second"], "password_hash": "hash",
+                              "grant_ids": {"demo": "a" * 32, "second": "b" * 32}},
+                })),
+                64,
+            )
+            for bad in (
+                {"ops": {"vms": ["adm", "demo"], "password_hash": "old"}},
+                {"ops": {"vms": ["demo", "adm"], "password_hash": "old"}},
+                {"ops": {"vms": ["adm"], "password_hash": "old"},
+                 "alice": {"vms": ["adm"], "password_hash": "hash"}},
+                {"alice": {"vms": ["demo"], "password_hash": "hash"}},
+                {"ops": {"vms": ["adm"], "password_hash": "old", "extra": "x"}},
+                {"ops": {"vms": ["adm"], "password_hash": "old", "grant_ids": []}},
+                {"ops": {"vms": ["adm"], "password_hash": "old",
+                         "grant_ids": {"adm": 1}}},
+                {"ops": {"vms": ["adm"], "password_hash": "old",
+                         "grant_ids": {"adm": "grant", "bad name": "x"}}},
+                {"ops": {"vms": [], "password_hash": "old"}},
+                {"ops": {"vms": ["adm", "adm"], "password_hash": "old"}},
+                {"ops": {"vms": "adm", "password_hash": "old"}},
+                {"ops": {"vms": ["adm"]}},
+            ):
+                with self.subTest(accounts=bad), self.assertRaisesRegex(
+                    ValueError, "dedicated adm|Invalid Gateway identity"
+                ):
+                    stamp(bad)
 
     def test_host_alias_hints_contain_only_names(self):
         self.cfg.update(role="controller", peers={"beta": {"certificate": "private-data"}})

@@ -132,8 +132,17 @@ class AdminGuestTests(unittest.TestCase):
             "vmnook-hosts.json",
             "Open root terminal",
             "plan-create",
+            "--existing-user",
         ):
             self.assertIn(expected, chat)
+        for expected in (
+            "access grant USER --vm NAME",
+            "access revoke USER --vm NAME",
+            "label set NAME TEXT",
+            "label clear NAME",
+            "create NAME --label TEXT",
+        ):
+            self.assertIn(expected, text)
         for expected in ('"command":"sudo vmnook list"', '"hint"', "secrets", "backup"):
             self.assertIn(expected, cli)
         self.assertIn("Never add `--abandon-snapshot` to a removal command.", cli)

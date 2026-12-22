@@ -572,7 +572,7 @@ esac""",
     assert result.returncode == 3 and "does not list exactly all template files" in result.stderr, result
     extra.unlink()
 
-    request = [*public, "create", "detached", "--class", "service", "--template", image_path]
+    request = [*public, "create", "detached", "--class", "service", "--template", image_path, "--label", "Recruiting team"]
     (root / "tmp/fail-enroll").touch()
     result = subprocess.run(request, capture_output=True, text=True, timeout=90)
     assert result.returncode == 1 and "Disk preserved. Retry with sudo vmnook enroll detached" in result.stderr, result
@@ -606,6 +606,16 @@ esac""",
 
     def run(*args, **kwargs):
         return subprocess.run([*public, *args], capture_output=True, text=True, timeout=40, **kwargs)
+
+    def listed(name):
+        return next(v for v in json.loads(run("list", "--json").stdout) if v["name"] == name)
+
+    assert listed("detached")["label"] == "Recruiting team"
+    assert run("label", "set", "detached", "Rémunération").returncode == 0
+    assert "Rémunération" in run("list").stdout
+    assert run("label", "clear", "detached").returncode == 0
+    assert listed("detached")["label"] is None
+    assert "label" not in json.loads((vm / "vm.json").read_text())
 
     def wait_for(predicate):
         deadline = time.monotonic() + 5
@@ -943,6 +953,61 @@ esac""",
         subprocess.run([*public[:-1], "/usr/bin/systemctl", "disable", unit], check=True)
     assigned_config.unlink()
     account_path.write_bytes(before_accounts)
+    gateway_policy.write_bytes(before_policy)
+
+    # Explicitly link an existing login. A failed enable and a resumed
+    # transaction must preserve the password and the first VM's policy.
+    other = "testtwo" if assigned == "detached" else "detached"
+    other_policy = gateway_policy.with_name(f"{other}.json")
+    other_config = gateway_dir / f"{other}.json"
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        other_origin = f"https://localhost:{reservation.getsockname()[1]}"
+    put(root, other_config.relative_to(root),
+        json.dumps(dict(planned, origin=other_origin)).encode(), 0o600)
+    reuse = [*setup[:3], "--existing-user", *setup[4:]]
+    assert run(*reuse).returncode == 3
+    transcript = password_pty([*public, "access", "grant", "fixture", "--vm", other],
+                              b"Gateway password: ", password)
+    first = json.loads(account_path.read_bytes())["fixture"]
+    first_policy = other_policy.read_bytes()
+    assert first["vms"] == [other]
+    assert run(*setup).returncode == 3
+    try:
+        failure.touch()
+        result = run(*reuse)
+        assert result.returncode == 1 and "systemctl enable --now" in result.stderr, result
+        assert json.loads(account_path.read_bytes())["fixture"] == first
+        assert gateway_policy.read_bytes() == before_policy and not assigned_config.exists()
+    finally:
+        failure.unlink()
+    put(root, pending_path.relative_to(root), (root / "tmp/interrupted-gateway.setup").read_bytes(), 0o600)
+    try:
+        assert run(*setup).returncode == 3
+        for _ in range(2):
+            result = run(*reuse)
+            assert result.returncode == 0, result
+        both = json.loads(account_path.read_bytes())["fixture"]
+        assert both["password_hash"] == first["password_hash"] and both["vms"] == [other, assigned]
+        assert run("access", "list").stdout.count("fixture") == 2
+        assert run("access", "list", "--vm", assigned).stdout.count("fixture") == 1
+        assert run("access", "revoke", "fixture", "--vm", assigned).returncode == 0
+        assert json.loads(account_path.read_bytes())["fixture"] == first
+        assert other_policy.read_bytes() == first_policy
+        assert "terminal_user" not in json.loads(assigned_config.read_bytes())
+        assert run("access", "grant", "fixture", "--vm", assigned).returncode == 0
+        again = json.loads(account_path.read_bytes())["fixture"]
+        assert again["grant_ids"][assigned] != both["grant_ids"][assigned]
+        assert again["password_hash"] == first["password_hash"]
+        assert run("access", "revoke", "fixture").returncode == 0
+        assert json.loads(account_path.read_bytes()) == json.loads(before_accounts)
+        for name in (assigned, other):
+            assert run("policy", "check", name).returncode == 0
+    finally:
+        subprocess.run([*public[:-1], "/usr/bin/systemctl", "stop", unit], check=True)
+        subprocess.run([*public[:-1], "/usr/bin/systemctl", "disable", unit], check=True)
+    other_config.unlink()
+    assigned_config.unlink()
     gateway_policy.write_bytes(before_policy)
 
     setup[-2:] = ["--origin", origin.replace("localhost:", "LOCALHOST:0")]

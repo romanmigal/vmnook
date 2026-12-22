@@ -1,4 +1,4 @@
-"""Sign in through the real TLS portal and adm Gateway in a disposable Linux root."""
+"""Exercise multi-VM sign-in and the admin panel over HTTPS in a disposable Linux root."""
 
 import base64
 import hashlib
@@ -175,7 +175,7 @@ exec /bin/busybox cat
     assert request("/apple-touch-icon.png?x=1")[0] == 400
     assert request("/apple-touch-icon.png", {"Host": "other.invalid"})[0] == 421
     assert request("/admin")[0] == 401
-    form = urllib.parse.urlencode(dict(vm="adm", username="operator", password=password))
+    form = urllib.parse.urlencode(dict(username="operator", password=password))
     status, headers, _ = request(
         "/login", {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"}, form
     )
@@ -270,3 +270,112 @@ exec /bin/busybox cat
     assert request("/admin", auth, '{"action":"init"}')[0] in (401, 403, 404)
     assert frame()[0] == 8  # An already-open socket also loses access.
     print("Portal login, isolated assets, terminal origin, stream and live revocation passed")
+
+    # Two real Gateway processes with different ports and the same user.
+    # A passive request checks access without starting either guest.
+    ports = {}
+    config = json.loads((root / "etc/vm-lifecycle.json").read_text())
+    for slot, vm in enumerate(("hiring", "payroll")):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            ports[vm] = sock.getsockname()[1]
+        config["vms"][vm] = config["vms"]["adm"]
+        put("etc/vm-lifecycle.json", config)
+        mac = f"06:00:ac:10:00:{slot*4+2:02x}"
+        tap = f"tap{slot}"
+        put(f"srv/ssd/vms/{vm}/vm.json", dict(
+            name=vm, slot=slot, tap=tap, mac=mac, assignment_generation=vm,
+            gateway=f"172.16.0.{slot*4+1}", guest=f"172.16.0.{slot*4+2}",
+        ))
+        put(f"srv/ssd/vms/{vm}/firecracker.json", {"network-interfaces": [
+            {"iface_id":"net1", "host_dev_name": tap, "guest_mac":mac}
+        ]})
+        put(f"srv/ssd/vms/{vm}/.lifecycle/registry.json", {"phase":"suspended"})
+        put(f"etc/harness-gateway/{vm}.json", dict(
+            origin=f"https://localhost:{ports[vm]}", listen="127.0.0.1",
+            certificate="/etc/harness-gateway/host.crt", key="/etc/harness-gateway/host.key",
+        ))
+        service = serve("harness-gateway", vm, "--config", f"/etc/harness-gateway/{vm}.json")
+        for _ in range(120):
+            try:
+                assert request("/login", dest=ports[vm])[0] == 200
+                break
+            except ConnectionError:
+                assert service.poll() is None
+                time.sleep(0.05)
+        else:
+            raise AssertionError("Gateway startup timed out")
+
+    def cli(*args):
+        return subprocess.run(["chroot", temp, "/usr/local/bin/vmnook", *args],
+                              capture_output=True, check=True, timeout=10)
+
+    cli("label", "set", "hiring", "Résumé & <HR>")
+    cli("label", "set", "payroll", "Rémunération")
+    users.pop("second")
+    users["fixture"] = {"password_hash": digest, "vms": list(ports)}
+    put("etc/harness-gateway/users.yaml", users)
+    headers = {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"}
+    login = urllib.parse.urlencode(dict(username="fixture", password=password))
+
+    def signin():
+        status, reply, _ = request("/login", headers, login)
+        assert status == 303 and reply["Location"] == "/", (status, reply)
+        token = reply["Set-Cookie"]
+        assert all(flag in token for flag in ("Secure", "HttpOnly", "SameSite=Strict"))
+        return dict(headers, Cookie=token.split(";", 1)[0])
+
+    def select(session, vm):
+        status, reply, _ = request("/open", session, "vm=" + vm)
+        assert status == 303 and reply["Location"] == f"https://localhost:{ports[vm]}/"
+        return reply["Set-Cookie"].split(";", 1)[0]
+
+    def power(vm, cookie):
+        return request("/_vmnook/power", {"Cookie": cookie}, dest=ports[vm])[0]
+
+    assert b'name="vm"' not in request("/")[2]
+    assert request("/login", headers, "username=fixture&password=bad")[0] == 401
+    session = signin()
+    status, reply, body = request("/", session)
+    assert status == 200 and reply["Cache-Control"] == "no-store"
+    assert "Résumé &amp; &lt;HR&gt;" in body.decode() and "Rémunération" in body.decode()
+    assert body.count(b"Sleeping") == 2 and b'value="adm"' not in body
+    assert b'target="_blank"' in body and password.encode() not in body
+    assert request("/open", headers, "vm=hiring")[0] == 401
+    assert request("/open", session, "vm=adm")[0] == 403
+    assert request("/open", session, "vm=hiring&vm=payroll")[0] == 400
+    assert request("/open", dict(session, Origin=endpoint), "vm=hiring")[0] == 403
+    assert request("/open", dict(session, Cookie="; ".join([session["Cookie"]]*2)), "vm=hiring")[0] == 401
+    a, b = (select(session, vm) for vm in ports)
+    assert power("hiring", a) == power("payroll", b) == 200
+    assert power("hiring", a.split("=")[0] + "=" + b.split("=")[1]) == 401
+    assert power("payroll", session["Cookie"]) == 401
+    # A direct login still works on the second VM and is scoped to its grant.
+    direct = request("/login", dict(headers, Origin=f"https://localhost:{ports['payroll']}"),
+                     login, dest=ports["payroll"])[1]["Set-Cookie"].split(";", 1)[0]
+    assert power("payroll", direct) == 200
+    cli("label", "clear", "payroll")
+    assert b"<span>payroll<small>" in request("/", session)[2]
+    cli("access", "revoke", "fixture", "--vm", "payroll")
+    assert power("hiring", a) == 200 and power("payroll", b) == 403
+    assert request("/open", session, "vm=payroll")[0] == 403
+    assert b'value="payroll"' not in request("/", session)[2]
+    # Even a direct session never used between revoke and re-grant stays invalid.
+    users["fixture"]["grant_ids"] = {"payroll": "a" * 32}
+    put("etc/harness-gateway/users.yaml", users)
+    assert power("payroll", direct) == power("payroll", b) == 403
+    assert request("/open", session, "vm=payroll")[0] == 403
+    assert request("/logout", session, "")[0] == 303
+    assert power("hiring", a) == 401 and request("/open", session, "vm=hiring")[0] == 401
+    session = signin()
+    a, b = (select(session, vm) for vm in ports)
+    out_headers = dict(headers, Origin=f"https://localhost:{ports['hiring']}", Cookie=a)
+    assert request("/logout", out_headers, "", dest=ports["hiring"])[0] == 303
+    assert power("payroll", b) == 401 and request("/open", session, "vm=hiring")[0] == 401
+    session = signin()
+    a, b = (select(session, vm) for vm in ports)
+    users["fixture"]["password_hash"] = digest[:-64] + "0" * 64
+    put("etc/harness-gateway/users.yaml", users)
+    assert power("hiring", a) == power("payroll", b) == 403
+    assert request("/open", session, "vm=hiring")[0] == 403
+    print("Two HTTPS workspaces, labels, scoped cookies, revocation, sign-out and password change passed")

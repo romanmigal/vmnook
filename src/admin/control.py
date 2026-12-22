@@ -240,9 +240,34 @@ def database():
     return db
 
 
+def account_vms(row):
+    invalid = "Invalid Gateway identity record"
+    require(isinstance(row, dict) and set(row) <= {"password_hash", "vms", "grant_ids"}, invalid)
+    require(isinstance(row.get("password_hash"), str) and row["password_hash"], invalid)
+    vms = row.get("vms")
+    require(isinstance(vms, list) and vms, invalid)
+    require(
+        all(isinstance(vm, str) and re.fullmatch("[a-z][a-z0-9-]{0,19}", vm) for vm in vms)
+        and len(set(vms)) == len(vms), invalid,
+    )
+    grants = row.get("grant_ids", {})
+    require(
+        isinstance(grants, dict)
+        and all(vm in vms and isinstance(g, str) and ID.fullmatch(g) for vm, g in grants.items()),
+        "Invalid Gateway identity grants",
+    )
+    require("adm" not in vms or vms == ["adm"], "Use a dedicated adm Gateway account")
+    return vms
+
+
 def operator_stamp(operator):
     accounts = private_json(ACCOUNTS)
-    owners = [name for name, row in accounts.items() if "adm" in row["vms"]]
+    owners = []
+    for name, row in accounts.items():
+        require(isinstance(name, str) and GATEWAY_USER.fullmatch(name), "Invalid Gateway identity record")
+        vms = account_vms(row)
+        if "adm" in vms:
+            owners.append(name)
     require(owners == [operator], "Check the dedicated adm Gateway account and rerun admin setup")
     return hashlib.sha256(accounts[operator]["password_hash"].encode()).hexdigest()
 
