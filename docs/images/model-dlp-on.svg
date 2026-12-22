@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title description">
+  <title id="title">Model paths with host DLP enabled</title>
+  <desc id="description">With host DLP enabled, every VM on the host, including member, test, service and administrative VMs, uses a per-VM proxy token and sends model requests to the host model proxy. Direct provider routes and internet grants are blocked. The proxy checks identity and binding, scans the request, logs the decision, reserves budget when configured and forwards only checked bytes to the one configured provider route. Responses and SSE streams are not scanned.</desc>
+  <defs>
+    <marker id="teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#0f766e"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #17233c; }
+    .title { font-size: 23px; font-weight: 700; }
+    .zone { font-size: 15px; font-weight: 700; fill: #475569; }
+    .label { font-size: 16px; font-weight: 600; }
+    .detail { font-size: 13px; fill: #475569; }
+    .center { text-anchor: middle; }
+    .host { fill: #eef4fb; stroke: #b4c6de; stroke-width: 1.5; }
+    .box { fill: #fff; stroke: #94a3b8; stroke-width: 1.5; }
+    .guest { fill: #fff; stroke: #9c5e19; stroke-width: 1.6; }
+    .proxy { fill: #eaf7f4; stroke: #0f766e; stroke-width: 2; }
+    .teal-text { fill: #0f665f; font-weight: 700; }
+    .proxied { fill: none; stroke: #0f766e; stroke-width: 2; marker-start: url(#teal); marker-end: url(#teal); }
+  </style>
+
+  <rect width="960" height="450" rx="14" fill="#f8fafc"/>
+  <text class="title" x="24" y="38">With DLP: every VM goes through the proxy</text>
+
+  <rect class="host" x="24" y="60" width="690" height="360" rx="12"/>
+  <text class="zone" x="40" y="88">VMNook host (DLP mode for every VM)</text>
+
+  <rect class="guest" x="48" y="104" width="200" height="122" rx="10"/>
+  <text class="label" x="64" y="132">Member / test VM</text>
+  <text class="label" x="64" y="158">Harness</text>
+  <text class="detail" x="64" y="184">Per-VM proxy token</text>
+  <text class="detail" x="64" y="208">Bound in dlp.json</text>
+
+  <rect class="guest" x="48" y="242" width="200" height="122" rx="10"/>
+  <text class="label" x="64" y="270">Service / adm VM</text>
+  <text class="label" x="64" y="296">Harness</text>
+  <text class="detail" x="64" y="322">Per-VM proxy token</text>
+  <text class="detail" x="64" y="346">Bound in dlp.json</text>
+
+  <rect class="proxy" x="360" y="92" width="290" height="282" rx="10"/>
+  <text class="label teal-text" x="378" y="122">Host model proxy</text>
+  <text class="detail" x="378" y="146">DLP required · fail closed</text>
+  <text class="detail" x="378" y="178">1 · auth: IP + token + assignment</text>
+  <text class="detail" x="378" y="202">2 · allowlist + DLP profile binding</text>
+  <text class="detail" x="378" y="226">3 · scan full JSON: block or mask</text>
+  <text class="detail" x="378" y="250">4 · recheck, log, reserve budget if set</text>
+  <text class="detail" x="378" y="274">5 · forward with host provider key</text>
+  <text class="detail" x="378" y="304">1 MiB · 2 scans · 1 s</text>
+  <text class="detail" x="378" y="326">One configured Chat Completions route</text>
+  <text class="detail" x="378" y="348">Decision log required · no fallback</text>
+
+  <path class="proxied" d="M248 165H356"/>
+  <text class="detail center" x="302" y="153">TLS · TCP 18443</text>
+
+  <path class="proxied" d="M248 303H356"/>
+  <text class="detail center" x="302" y="291">TLS · TCP 18443</text>
+
+  <path class="proxied" d="M650 235H752"/>
+  <text class="detail center" x="701" y="223">HTTPS</text>
+
+  <text class="detail" x="48" y="400">Direct provider routes, internet grants and IPv6 are blocked.</text>
+
+  <rect class="box" x="756" y="170" width="180" height="130" rx="10"/>
+  <text class="label center" x="846" y="200">Model provider</text>
+  <text class="detail center" x="846" y="225">One configured route</text>
+  <text class="detail center" x="846" y="245">DeepSeek or</text>
+  <text class="detail center" x="846" y="263">OpenCode Go</text>
+</svg>

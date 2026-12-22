@@ -204,6 +204,8 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
     let file = File::open(path)
         .map_err(|error| format!("cannot read proxy log {}: {error}", path.display()))?;
     let mut seen = HashMap::new();
+    let mut dlp_blocks = 0u64;
+    let mut dlp_masked = 0u64;
     let mut totals = Group::default();
     let mut by_vm = BTreeMap::<String, Group>::new();
     let mut by_model = BTreeMap::<String, Group>::new();
@@ -234,7 +236,13 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
         }
         let id = id.to_owned();
         entry.sort_all_objects();
-        let Some((vm, model)) = super::text(&entry["vm"]).zip(super::text(&entry["model"])) else {
+        let blocked = entry["dlp"]["decision"] == "block";
+        let model = if blocked {
+            Some("")
+        } else {
+            super::text(&entry["model"])
+        };
+        let Some((vm, model)) = super::text(&entry["vm"]).zip(model) else {
             invalid += 1;
             continue;
         };
@@ -271,6 +279,13 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
             continue;
         }
         seen.insert(id, digest);
+        if blocked {
+            dlp_blocks += 1;
+            continue;
+        }
+        if entry["dlp"]["decision"] == "mask" {
+            dlp_masked += 1;
+        }
         let usage_unknown = u64::from(input.is_none() || output.is_none() || total.is_none());
         if let (Some(input), Some(output), Some(reported)) = (input, output, total) {
             let sum = input.saturating_add(output);
@@ -321,6 +336,9 @@ fn proxy(path: &Path, month: &str, zone: &TimeZone, prices: &Value) -> Result<Va
         })
         .collect();
     let mut result = json!(totals);
+    if dlp_blocks + dlp_masked > 0 {
+        result["dlp"] = json!({"blocked":dlp_blocks,"masked":dlp_masked});
+    }
     result.as_object_mut().unwrap().extend(json!({
         "lines":lines,"invalid_lines":invalid,"outside_month":outside,"duplicates":duplicates,"conflicts":conflicts,
         "total_mismatch":mismatches,"unknown_price":unknown,"by_vm":by_vm,"by_model":by_model,"by_vm_model":pairs,"by_day":by_day
@@ -466,6 +484,12 @@ fn build(
     } else {
         (Value::Null, Value::Null)
     };
+    if let Some(stats) = proxy.get("dlp") {
+        notes.push(format!(
+            "DLP blocked {} local attempts (excluded from request counts) and masked {} payloads.",
+            stats["blocked"], stats["masked"]
+        ));
+    }
     let unknown = unknown_prices(&proxy);
     if !unknown.is_empty() {
         notes.push(format!(

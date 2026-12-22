@@ -53,9 +53,19 @@ pub(crate) fn schedule(
     state: &Path,
     name: &str,
     attach: bool,
+    stopped: bool,
 ) -> Result<bool> {
     let data = metadata(root)?;
-    if data["name"] != name || !matches!(data["class"].as_str(), Some("member" | "test")) {
+    let protected = crate::proxy::dlp::host::required(host)?;
+    if protected && !attach {
+        return Err(Failure::refused(
+            "Host DLP disallows detaching the managed proxy",
+        ));
+    }
+    if data["name"] != name
+        || !(matches!(data["class"].as_str(), Some("member" | "test"))
+            || protected && data["class"] == "service")
+    {
         return Err(Failure::refused(
             "The model proxy is available to member and test VMs",
         ));
@@ -94,7 +104,9 @@ pub(crate) fn schedule(
     if attach {
         managed::require_dynamic_guest(host, name)?;
     }
-    platform::write_json(&path, &json!({"attach":attach}))?;
+    if !stopped {
+        platform::write_json(&path, &json!({"attach":attach}))?;
+    }
     Ok(true)
 }
 
@@ -155,16 +167,27 @@ fn proposal(data: &Value, attach: bool) -> Result<Value> {
     Ok(next)
 }
 
-pub(crate) fn apply(host: &Host, root: &Path, state: &Path, name: &str) -> Result<bool> {
+pub(crate) fn apply(
+    host: &Host,
+    root: &Path,
+    state: &Path,
+    name: &str,
+    immediate: Option<bool>,
+) -> Result<bool> {
     network::internet::require_no_transaction(state)?;
     let file = state.join(CHANGE);
-    let Some(mut pending) = read(&file)? else {
+    let Some(mut pending) =
+        read(&file)?.or_else(|| immediate.map(|attach| json!({"attach":attach})))
+    else {
         return Ok(false);
     };
     let attach = pending["attach"]
         .as_bool()
         .ok_or_else(|| Failure::failed("Invalid pending proxy action"))?;
     let _reservation = platform::assignment_lock(&host.vms)?;
+    if !attach {
+        crate::proxy::dlp::host::forbid_direct(host)?;
+    }
     enrollment::require_stopped(host, state, name)?;
     let data = metadata(root)?;
     if data["name"] != name || inspect::truthy(&data["slot_transaction"]) {
@@ -176,13 +199,18 @@ pub(crate) fn apply(host: &Host, root: &Path, state: &Path, name: &str) -> Resul
     let policy_path = policy_dir.join(format!("{name}.json"));
     let policy = policy::state_file(&policy_dir, name)?;
     let resuming = pending.get("before").is_some();
-    if !resuming {
-        if attach && !managed::active(host)? {
+    if attach {
+        if !managed::active(host)? {
+            if resuming || immediate.is_some() || crate::proxy::dlp::host::required(host)? {
+                return Err(Failure::refused(
+                    "Start the managed proxy before finishing attachment",
+                ));
+            }
             return Ok(false);
         }
-        if attach {
-            managed::require_dynamic_guest(host, name)?;
-        }
+        managed::require_dynamic_guest(host, name)?;
+    }
+    if !resuming {
         if policy::digest_metadata(host, &data, name, policy["key_epoch"].as_str().unwrap())?
             != policy["digest"]
         {
@@ -194,7 +222,6 @@ pub(crate) fn apply(host: &Host, root: &Path, state: &Path, name: &str) -> Resul
         let desired_policy = super::new_policy(host, &desired, name)?;
         pending = json!({"attach":attach, "before":data, "after":desired,
                          "old_policy":policy,"new_policy":desired_policy,"guest_ready":false});
-        platform::write_json(&file, &pending)?;
     }
     if (data != pending["before"] && data != pending["after"])
         || (policy != pending["old_policy"] && policy != pending["new_policy"])
@@ -211,27 +238,30 @@ pub(crate) fn apply(host: &Host, root: &Path, state: &Path, name: &str) -> Resul
             "VM policy or settings changed during the proxy operation",
         ));
     }
+    crate::proxy::dlp::host::validate_vm(host, &pending["after"])?;
     if pending["guest_ready"] != true {
+        // Only persist the transaction once guest validation succeeds. A failed
+        // write must leave the full transaction available for an exact retry.
+        let before_write = || {
+            if resuming {
+                Ok(())
+            } else {
+                platform::write_json(&file, &pending)
+            }
+        };
         if attach {
             if let Some(gateway) = pending["after"]["gateway"].as_str() {
                 let token = managed::token(name)?;
                 let ca = managed::ca(host)?;
-                let result = enrollment::with_guest_disk(host, root, state, name, |disk| {
-                    super::configure_proxy_guest(disk, name, gateway, &ca, &token)
-                });
-                if let Err(error) = result {
-                    if !resuming && error.is_refused() {
-                        // A first attempt can be cancelled if validation refused it before writing.
-                        platform::write_json(&file, &json!({"attach":true}))?;
-                    }
-                    return Err(error);
-                }
+                enrollment::with_guest_disk(host, root, state, name, |disk| {
+                    super::configure_proxy_guest(disk, name, gateway, &ca, &token, before_write)
+                })?;
                 pending["after"][managed::TOKEN_HASH] =
                     json!(crate::identity::sha256(token.as_bytes()));
             }
         } else {
             enrollment::with_guest_disk(host, root, state, name, |disk| {
-                super::restore_direct_guest(disk, name)
+                super::restore_direct_guest(disk, name, before_write)
             })?;
         }
         pending["guest_ready"] = json!(true);

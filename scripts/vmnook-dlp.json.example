@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "provider": "deepseek",
+  "unassigned": "deny",
+  "deny_terms": ["fixture-reserved"],
+  "profiles": {
+    "ops": {
+      "mask": [],
+      "mask_in": []
+    },
+    "support": {
+      "mask": ["email", "phone_ru"],
+      "mask_in": ["user_text", "assistant_text", "tool_text"]
+    }
+  },
+  "bindings": {}
+}

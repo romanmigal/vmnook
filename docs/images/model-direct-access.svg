@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="460" viewBox="0 0 960 460" role="img" aria-labelledby="title description">
+  <title id="title">Direct provider access without the model proxy</title>
+  <desc id="description">Two Firecracker guests each hold their own provider API key. Harness inside each guest sends HTTPS requests on TCP port 443 directly to the model provider through approved provider IP addresses. The host does not see the request content.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#475569"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #17233c; }
+    .title { font-size: 23px; font-weight: 700; }
+    .zone { font-size: 15px; font-weight: 700; fill: #475569; }
+    .label { font-size: 16px; font-weight: 600; }
+    .detail { font-size: 13.5px; fill: #475569; }
+    .center { text-anchor: middle; }
+    .host { fill: #eef4fb; stroke: #b4c6de; stroke-width: 1.5; }
+    .box { fill: #fff; stroke: #94a3b8; stroke-width: 1.5; }
+    .guest { fill: #fff; stroke: #9c5e19; stroke-width: 1.6; }
+    .edge { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); marker-start: url(#arrow); }
+  </style>
+
+  <rect width="960" height="460" rx="14" fill="#f8fafc"/>
+  <text class="title" x="24" y="38">Direct provider access (no proxy)</text>
+
+  <rect class="host" x="24" y="60" width="690" height="360" rx="12"/>
+  <text class="zone" x="40" y="88">VMNook host</text>
+
+  <rect class="guest" x="48" y="104" width="300" height="122" rx="10"/>
+  <text class="label" x="66" y="132">Firecracker guest 1</text>
+  <text class="label" x="66" y="160">Harness</text>
+  <text class="detail" x="66" y="186">Provider API key stored in the guest</text>
+  <text class="detail" x="66" y="210">Harness profile: direct provider</text>
+
+  <rect class="guest" x="48" y="242" width="300" height="122" rx="10"/>
+  <text class="label" x="66" y="270">Firecracker guest 2</text>
+  <text class="label" x="66" y="298">Harness</text>
+  <text class="detail" x="66" y="324">Provider API key stored in the guest</text>
+  <text class="detail" x="66" y="348">Harness profile: direct provider</text>
+
+  <path class="edge" d="M348 165H720V214H752"/>
+  <path class="edge" d="M348 303H720V254H752"/>
+  <text class="detail center" x="534" y="153">HTTPS · TCP 443</text>
+  <text class="detail center" x="534" y="325">Only approved provider IPs are allowed</text>
+
+  <text class="detail" x="48" y="396">Each VM stores its own provider key and connects directly.</text>
+
+  <rect class="box" x="756" y="194" width="180" height="80" rx="10"/>
+  <text class="label center" x="846" y="224">Model provider</text>
+  <text class="detail center" x="846" y="246">DeepSeek API</text>
+  <text class="detail center" x="846" y="264">or OpenCode Go</text>
+</svg>

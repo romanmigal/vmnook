@@ -131,4 +131,6 @@ jobs:
               ssh-keygen -A
               mkdir -p /etc/netns
               sh tests/run_internet_network.sh
+              cargo build --locked --bin vmnook
+              unshare --net -- sh tests/run_model_dlp.sh "$CARGO_TARGET_DIR/debug/vmnook"
             '

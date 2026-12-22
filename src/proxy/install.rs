@@ -18,9 +18,19 @@ pub(super) const FIREWALL: &str = "vmnook-model-proxy-firewall.service";
 const MARKER: &str = "# Managed by install-model-proxy.py";
 pub(crate) const DROPIN: &str = "# Managed by install-model-proxy.py\n[Unit]\nAfter=vmnook-model-proxy-firewall.service\nRequires=vmnook-model-proxy-firewall.service\n";
 
+fn proxy_template(config: &str, flag: &str) -> String {
+    include_str!("vmnook-model-proxy.service")
+        .replace("--config @CONFIG@", &format!("--config @CONFIG@{flag}"))
+        .replace("@CONFIG@", config)
+}
+
 pub(crate) fn upgrade_templates(existing: &str) -> Result<Option<(String, String)>> {
     let legacy = include_str!("../../tests/fixtures/legacy/vmnook-model-proxy.service");
-    let native = include_str!("vmnook-model-proxy.service");
+    let flag = if super::dlp::host::required(&Host::default())? {
+        " --require-dlp"
+    } else {
+        ""
+    };
     let config = existing
         .lines()
         .find_map(|line| line.strip_prefix("ConditionPathExists="))
@@ -35,7 +45,7 @@ pub(crate) fn upgrade_templates(existing: &str) -> Result<Option<(String, String
         != legacy
             .replace("@LIBEXEC@", "/usr/local/libexec")
             .replace("@CONFIG@", config)
-        && existing != native.replace("@CONFIG@", config)
+        && existing != proxy_template(config, flag)
     {
         return Ok(None);
     }
@@ -55,7 +65,7 @@ pub(crate) fn upgrade_templates(existing: &str) -> Result<Option<(String, String
         Err(_) => return Err(Failure::refused("Config needs a literal IP address")),
     };
     Ok(Some((
-        native.replace("@CONFIG@", config),
+        proxy_template(config, flag),
         firewall_template(port, family),
     )))
 }
@@ -211,7 +221,13 @@ pub(super) fn enable(host: &Host, provider: Option<&str>) -> Result<u8> {
     install(host, &config, &host.units, false, false)
 }
 
-fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) -> Result<u8> {
+pub(super) fn install(
+    host: &Host,
+    config: &Path,
+    units: &Path,
+    dry: bool,
+    remove: bool,
+) -> Result<u8> {
     if !units.is_absolute() {
         return Err(Failure::failed("--units-dir must be absolute"));
     }
@@ -314,9 +330,8 @@ fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) ->
             "config must live outside /tmp: the unit uses PrivateTmp",
         ));
     }
-    let data: serde_json::Value =
-        serde_json::from_slice(&platform::read_bounded(file, 4 << 20)?)
-            .map_err(|error| Failure::failed(format!("config is not valid JSON: {error}")))?;
+    let data = super::dlp::payload::strict(&platform::read_bounded(file, 4 << 20)?)
+        .map_err(|_| Failure::failed("config is not valid JSON or has duplicate keys"))?;
     let (listen, port, _, _, _) = super::check(&data)
         .map_err(|error| Failure::failed(format!("proxy config check failed: {error}")))?;
     let address = listen.parse::<IpAddr>().map_err(|_| {
@@ -368,8 +383,19 @@ fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) ->
         routes.keys().cloned().collect::<Vec<_>>().join(", "),
         data["log"].as_str().unwrap()
     );
+    let protected = super::dlp::host::required(host)?;
+    if protected {
+        if config != super::managed::config(host) {
+            return Err(Failure::refused(
+                "Host DLP requires the managed proxy configuration",
+            ));
+        }
+        super::dlp::Config::load(&data, &super::dlp::host::policy_path(config))
+            .map_err(Failure::refused)?;
+    }
+    let flag = if protected { " --require-dlp" } else { "" };
     let bodies = [
-        include_str!("vmnook-model-proxy.service").replace("@CONFIG@", config_text),
+        proxy_template(config_text, flag),
         firewall_template(port, family),
         DROPIN.to_owned(),
     ];
@@ -420,7 +446,7 @@ fn install(host: &Host, config: &Path, units: &Path, dry: bool, remove: bool) ->
             (
                 PROXY,
                 "ExecStart",
-                format!("/usr/local/bin/vmnook host model-proxy --config {config_text}"),
+                format!("/usr/local/bin/vmnook host model-proxy --config {config_text}{flag}"),
             ),
             (
                 FIREWALL,

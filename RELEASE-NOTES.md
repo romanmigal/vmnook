@@ -1,5 +1,12 @@
 # VMNook release notes
 
+## v0.2.16 · 2026-12-22
+
+- The managed model proxy can now [filter outbound requests](docs/model-dlp.md) on the host. Assign a profile to each VM to block sensitive data or mask email addresses and Russian phone numbers in selected text fields. The filter also checks conversation history and tool results. It does not scan provider responses.
+- A blocked request returns HTTP 422 with a rule, source field, request ID and, when applicable, the message number. Use the ID to find the decision in the audit log. Local blocks consume no model budget. Usage reports count blocks and masked requests separately.
+- With DLP enabled, the proxy gives OpenCode Go a stable session ID scoped to the VM assignment. It survives proxy restarts and changes when the VM is reassigned. The original guest session header stays on the host.
+- Upgrading leaves existing policies in place. [First activation](docs/model-dlp.md#prepare-a-pilot) requires stopped VMs, a managed proxy and no internet grants. Unassigned VMs lose model access. There is no automatic way to disable protection. Pattern matching can miss sensitive data or block harmless text.
+
 ## v0.2.15 · 2026-12-19
 
 - The direct Gateway sign-in page shows the VM name above the form and in the browser tab. The shared portal adds home screen icons. See [certificate setup for Android and iPhone](docs/quick-setup-guide.md#android-and-iphone). Some mobile browsers still use their own shortcut icon.

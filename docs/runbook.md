@@ -32,6 +32,10 @@ Use this runbook to operate, update and recover an installed host. Examples use 
 | &nbsp;&nbsp;↳ [Set up shared storage and LAN access](#set-up-shared-storage-and-lan-access) | You want to make the private and exchange shares available to VMs and computers on the LAN. |
 | &nbsp;&nbsp;↳ [Troubleshoot shared folder access](#troubleshoot-shared-folder-access) | A guest cannot see its shared storage, or a LAN client cannot open the private or exchange share. |
 | [Host model proxy](#host-model-proxy) | You want a workspace to send model requests through a host-managed proxy and keep the upstream credential on the host. |
+| [Host DLP](#host-dlp) | You need to update a DLP policy, revoke model access or recover a protected host. |
+| &nbsp;&nbsp;↳ [Update the DLP policy](#update-the-dlp-policy) | You need to change masking profiles, dictionary entries or VM bindings. |
+| &nbsp;&nbsp;↳ [Revoke DLP access](#revoke-dlp-access) | One VM or the whole host should stop using the model. |
+| &nbsp;&nbsp;↳ [Recover a protected host](#recover-a-protected-host) | The protected proxy does not start or forward requests, or a restored VM has no model access. |
 | [Check how a VM reaches its model](#check-how-a-vm-reaches-its-model) | You need to tell whether a VM uses the host proxy, connects directly to a provider, or has no model route configured. |
 | [Administer hosts from the adm VM](#administer-hosts-from-the-adm-vm) | You want to set up, connect, update, revoke or troubleshoot optional host administration. |
 | &nbsp;&nbsp;↳ [Adopt an existing adm](#adopt-an-existing-adm) | An `adm` VM already exists, for example from an older prototype or another installation. |
@@ -703,6 +707,8 @@ sudo vmnook backup restore demo --name before-update \
 
 For live recovery on the same host, pause the VM's Gateway and watcher to prevent wake. Stop the VM and retire any active snapshot first. Keep its old directory in a root-only location outside the live inventory. This example assumes matching systemd units and a backup from a managed VM. Use a free slot after restoring. A proxy route tied to a guest IP must use the same slot or be reconfigured before opening member access.
 
+On a [DLP host](model-dlp.md#update-revoke-and-recover), live restore clears network access and the proxy registration. Assigning a slot issues a new token and assignment generation, even if you reuse the old slot. The restored VM has no model access until you bind this generation. Keep the Gateway and watcher paused through this check.
+
 The commands below prepare the live restore. Each runs only after the previous one succeeds.
 
 1. `systemctl stop` pauses the Gateway for `demo` and the host watcher to prevent a wake during recovery.
@@ -729,20 +735,31 @@ Then restore the disk. If the restore refuses conflicting units, compare the cur
 2. `policy bump` records the restored VM's current host policy under a new epoch.
 3. `enroll` renews lifecycle enrollment and the managed SSH configuration for the restored VM.
 4. `slot assign` assigns free slot 0 to `demo`. Substitute the free slot you selected.
-5. `cold-boot` starts the VM from the restored disk without loading saved memory.
-6. `systemctl start` brings the host watcher and the VM's Gateway back online.
+5. On a DLP host, read `assignment_generation` from `vmnook status demo --json`. Have the operator verify the intended profile and [apply the new binding](model-dlp.md#activate-and-verify) at a higher policy revision. A stale binding fails the policy check.
+6. `cold-boot` starts the VM from the restored disk without loading saved memory.
+7. After verification, `systemctl start` brings the host watcher and the VM's Gateway back online.
 
 ```bash
 sudo vmnook backup restore demo --name before-update \
   --from /mnt/backup --to /srv/ssd/vms/demo &&
 sudo vmnook policy bump demo &&
 sudo vmnook enroll demo &&
-sudo vmnook slot assign 0 demo &&
-sudo vmnook cold-boot demo &&
+sudo vmnook slot assign 0 demo
+```
+
+Once assignment succeeds, complete the DLP step if applicable. Boot the guest and verify the restored history, model route and available shared folders before reopening access. On a protected host, confirm the expected profile in `status` and check a synthetic allowed and blocked request.
+
+```bash
+sudo vmnook cold-boot demo
+```
+
+After the checks pass, resume normal operation.
+
+```bash
 sudo systemctl start vm-lifecycle.service harness-gateway@demo.service
 ```
 
-Verify the restored history, model route and available shared folders in Harness. Keep the preserved disk until the restored workspace passes checks.
+Keep the preserved disk until the restored workspace passes checks.
 
 ### Owner alerts
 
@@ -952,6 +969,121 @@ Use [automatic setup](model-proxy.md#enable-automatic-setup) to activate the pro
 See [Change the upstream provider](model-proxy.md#change-the-upstream-provider) to point the proxy directly at DeepSeek, and [Stop or disable the proxy](model-proxy.md#stop-or-disable-the-proxy) for the service controls.
 
 Use `sudo vmnook model policy --vm demo` to inspect any explicit host model policy. See the [CLI reference](vmnook-cli.md#services-and-reports) for usage reports.
+
+## Host DLP
+
+> **When to use**
+>
+> You need to update a DLP policy on a protected host, revoke model access, or recover the protected proxy after a failure or restore.
+
+Host DLP is a host-wide mode described in [Filter model requests on the host](model-dlp.md). Every VM class, including the administrative VM, uses the managed proxy and a policy binding; direct provider access, internet grants, detaching and provider switches are refused.
+
+Policy changes use a root-owned candidate file and a monotonically increasing `revision`. Keep the candidate at `/etc/vmnook-dlp-candidate.json`. VMNook installs the active policy at `/etc/vmnook-model-proxy-managed/dlp.json` and keeps the requirement marker `/etc/vmnook-dlp.required`.
+
+Applying a policy without `--check` stops the proxy, replaces the policy and starts it again. All active model streams on every VM are interrupted, even when the policy bytes are identical. Apply updates and revocations when no model requests are active.
+
+### Update the DLP policy
+
+> **When to use**
+>
+> You need to change masking profiles, plain-text mask sources, dictionary entries or VM bindings.
+
+Edit `/etc/vmnook-dlp-candidate.json`, raise `revision` when any byte changes, and keep the file root-owned with mode `0600`. Validate and apply the policy, then check the service and a VM binding:
+
+```bash
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json --check
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json
+sudo vmnook host model-proxy --config /etc/vmnook-model-proxy-managed/config.json --require-dlp --check
+sudo vmnook status demo --json | jq '{assignment_generation, dlp}'
+systemctl is-active vmnook-model-proxy.service
+```
+
+Expect `dlp.state` to be `bound` for a bound VM and `dlp.revision` to match the candidate. If the check reports `Increase the DLP policy revision when changing rules`, raise `revision`; a changed policy cannot reuse the same or a lower revision. Other check failures, such as a stale binding, the wrong provider or an unfinished network change, require fixing that condition first. To roll back rules, copy the reviewed earlier rules into a candidate with a higher revision. Reinstalling identical bytes leaves the policy unchanged, but the apply still restarts the proxy and interrupts active streams.
+
+### Revoke DLP access
+
+> **When to use**
+>
+> One VM should no longer use the model, or the whole host should stop sending model requests.
+
+Remove the VM entry from `bindings` in `/etc/vmnook-dlp-candidate.json`, increase `revision`, then validate and apply the policy. Applying the policy stops and restarts the proxy, interrupting active model streams on every VM on the host, not only the revoked VM. Let other VMs finish active requests first.
+
+```bash
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json --check
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json
+sudo vmnook status demo --json | jq '{assignment_generation, dlp}'
+```
+
+Expect `dlp.state` to be `unassigned` with no profile. New model requests from the VM are refused. Slot changes also rotate the assignment and token; remove or replace a stale binding the same way.
+
+To stop model traffic for the whole host while keeping the DLP restrictions and registrations:
+
+```bash
+sudo vmnook model proxy disable
+```
+
+Restore the protected proxy with:
+
+```bash
+sudo vmnook model proxy enable
+```
+
+Direct provider access, detaching, provider switches and internet grants stay disabled.
+
+### Recover a protected host
+
+> **When to use**
+>
+> The protected proxy does not start or forward requests after an update, upgrade, missing file or restore, or a restored VM has no model access.
+
+Check the service configuration, requirement marker, policy and logs:
+
+```bash
+sudo vmnook host model-proxy --config /etc/vmnook-model-proxy-managed/config.json --require-dlp --check
+sudo ls -l /etc/vmnook-dlp.required /etc/vmnook-model-proxy-managed/dlp.json /var/log/vmnook-model-proxy/dlp-decisions.jsonl
+sudo systemctl status vmnook-model-proxy.service --no-pager
+sudo journalctl -u vmnook-model-proxy.service -n 50 --no-pager
+```
+
+If the policy or logs are missing or unsafe, restore them from the protected host backups. An interrupted policy installation can leave the service stopped; rerun the checked apply command with a valid candidate, then verify the service:
+
+```bash
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json --check
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json
+sudo vmnook host model-proxy --config /etc/vmnook-model-proxy-managed/config.json --require-dlp --check
+systemctl is-active vmnook-model-proxy.service
+```
+
+A missing, changed or unreadable policy stops new forwarding. A running proxy that detects a changed, missing or unsafe policy returns `503 dlp_unavailable`; if the policy is missing or invalid at startup, the service exits before serving requests. There is no unfiltered fallback. After deliberate decision-log rotation restart the protected proxy:
+
+```bash
+sudo systemctl restart vmnook-model-proxy.service
+systemctl is-active vmnook-model-proxy.service
+```
+
+For a VM restored from a live managed backup with no slot assignment, assign a free slot (the example uses slot `0`), read the new assignment generation, bind the VM in the candidate with that generation, increase `revision`, then validate and apply the policy:
+
+```bash
+sudo vmnook slot status
+sudo vmnook slot assign 0 demo
+sudo vmnook status demo --json | jq '{assignment_generation, dlp}'
+```
+
+If the VM already has a reassigned slot, do not run `slot assign` again; read its current `assignment_generation` directly, update the binding in the candidate, increase `revision`, then validate and apply the policy:
+
+```bash
+sudo vmnook status demo --json | jq '{assignment_generation, dlp}'
+```
+
+After either path, validate and apply the updated candidate and verify the binding:
+
+```bash
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json --check
+sudo vmnook model proxy protect --policy /etc/vmnook-dlp-candidate.json
+sudo vmnook status demo --json | jq '{assignment_generation, dlp}'
+```
+
+Expect `dlp.state` to be `bound` with the selected profile after the new binding is applied. A pre-existing service VM with empty egress and no internet grant remains isolated until it is explicitly attached and bound. New service VMs use the managed route automatically.
 
 ## Check how a VM reaches its model
 

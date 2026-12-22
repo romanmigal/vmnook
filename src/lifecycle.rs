@@ -472,7 +472,13 @@ impl<'a> Vm<'a> {
         if crate::model::proxy_change::pending(&self.state)?.is_some() {
             self.require_enrollment()?;
             if self.reconcile()?["phase"] == "stopped" {
-                crate::model::proxy_change::apply(self.host, &self.root, &self.state, self.name)?;
+                crate::model::proxy_change::apply(
+                    self.host,
+                    &self.root,
+                    &self.state,
+                    self.name,
+                    None,
+                )?;
             }
         }
         self.require_start(false)?;
@@ -772,10 +778,12 @@ pub fn change_model_proxy(host: &Host, name: &str, attach: bool) -> Result<u8> {
     let result = (|| {
         let _admission = platform::lifecycle_lock(&vm.state)?;
         vm.require_enrollment()?;
-        if !crate::model::proxy_change::schedule(host, &vm.root, &vm.state, name, attach)? {
+        let stopped = vm.state()?["phase"] == "stopped";
+        if !crate::model::proxy_change::schedule(host, &vm.root, &vm.state, name, attach, stopped)?
+        {
             println!("{name}: model proxy {action} already in effect");
-        } else if vm.state()?["phase"] == "stopped"
-            && crate::model::proxy_change::apply(host, &vm.root, &vm.state, name)?
+        } else if stopped
+            && crate::model::proxy_change::apply(host, &vm.root, &vm.state, name, Some(attach))?
         {
             println!("{name}: model proxy {action} applied");
         } else {

@@ -2,6 +2,8 @@
 
 Host policy applies separately to each Firecracker guest. Use a member VM for personal work, a test VM for acceptance checks and a service VM for unattended work without personal data.
 
+On a host with [model request filtering](model-dlp.md), the host policy overrides the baseline network permissions below. All three classes use only the managed proxy for model access. Each request requires a current VM assignment and policy binding. Direct provider, other external routes and internet grants are unavailable. Member NFS access is unchanged.
+
 ## 3. Matrix
 
 | Resource or action | Member | Test | Service |

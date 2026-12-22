@@ -2006,9 +2006,16 @@ cat /tmp/model-response
     restored_unit.unlink()
     alt_units = root / "tmp/restore-units"
     alt_units.mkdir()
+    # Exercise a restore into a host requiring DLP, before the original unit is back in use.
+    requirement = put(root, "etc/vmnook-dlp.required", b"1\n", 0o600)
     result = run("host", "vm-disk-backup", "restore", assigned, archived.name, f"/tmp/restore/{assigned}",
                  "--store", "/srv/ssd/backups", "--units-dir", "/tmp/restore-units")
     assert (result.returncode, result.stdout) == (0, f"/tmp/restore/{assigned}\n"), result
+    restored = json.loads((root / "tmp/restore" / assigned / "vm.json").read_text())
+    assert restored["slot"] is None and restored["assignment_generation"] is None
+    assert restored["managed_model_proxy"] and restored["egress"] == []
+    assert not {"internet", "direct_model_egress", "model_proxy_token_sha256"} & restored.keys()
+    requirement.rename(root / "tmp/test-restore-requirement")
     assert f"WorkingDirectory=/tmp/restore/{assigned}" in (alt_units / restored_unit.name).read_text()
     assert f"ReadWritePaths=/tmp/restore/{assigned} " in (alt_units / isolation.parent.name / isolation.name).read_text()
     result = run(*restore)
@@ -2175,6 +2182,19 @@ cat /tmp/model-response
     assert metadata["egress"] == [{"type": "model-proxy", "destination": "172.16.0.5", "port": 18443,
                                    "reason": "Managed Harness model proxy"}]
     assert run("policy", "check", "proxy-guest").returncode == 0
+    # Refusals before any guest write must not schedule an immediate change.
+    journal = metadata_file.parent / ".lifecycle/model-proxy-change.json"
+    internet_change = put(metadata_file.parent, ".lifecycle/internet-change.json", b"{}", 0o600)
+    result = run(*model_proxy, "detach", "proxy-guest")
+    assert result.returncode == 3 and not journal.exists(), result
+    internet_change.unlink()
+    subprocess.run(["cp", "-a", f"{home}/.", str(mock_disk / "home/proxy-guest")], check=True)
+    guest_profile = mock_disk / "home/proxy-guest/.dsh/profiles/web/cordis.patch.yml"
+    guest_profile.write_text("[")
+    result = run(*model_proxy, "detach", "proxy-guest")
+    assert result.returncode != 0 and not journal.exists(), result
+    assert json.loads(metadata_file.read_text()) == metadata
+    guest_profile.write_text(profile)
     registry = put(metadata_file.parent, ".lifecycle/registry.json",
                    b'{"phase":"suspended","snapshot":"fixture-memory"}', 0o600)
     result = run(*model_proxy, "detach", "proxy-guest")
@@ -2341,4 +2361,94 @@ printf 'ext4 1234-5678\n'
     assert (root / "guest/etc/group").read_bytes() == base_group
     assert (root / "guest/etc/passwd").read_bytes() == base_passwd
     assert (guests[0] / "etc/group").read_bytes() == other_group
-print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions, group collision, destroy retry and same-name recreation pass")
+    # Reuse the synthetic managed proxy and its detached VM in a clean
+    # inventory. Everything below runs in the disposable test root.
+    inventory = root / "srv/ssd/vms"
+    inventory.rename(root / "tmp/previous-vms")
+    inventory.mkdir(mode=0o700)
+    (root / "tmp/previous-vms/proxy-guest").rename(inventory / "proxy-guest")
+    managed_config = root / "etc/vmnook-model-proxy-managed/config.json"
+    cfg = json.loads(managed_config.read_text())
+    cfg["routes"] = {"go": cfg["routes"]["go"]}
+    cfg.pop("models", None)
+    managed_config.write_text(json.dumps(cfg))
+    result = run("model", "proxy", "enable")
+    assert result.returncode == 0, result
+    rule = dict(schema=1, revision=1, provider="deepseek", unassigned="deny",
+                profiles={"ops": {"mask": [], "mask_in": []}}, bindings={})
+    policy_file = put(root, "etc/demo-dlp.json", json.dumps(rule).encode(), 0o600)
+    protect = ("model", "proxy", "protect", "--policy", "/etc/demo-dlp.json")
+    required = root / "etc/vmnook-dlp.required"
+    vm_root = inventory / "proxy-guest"
+    reg = vm_root / ".lifecycle/registry.json"
+    reg.write_text('{"phase":"suspended","snapshot":"fixture-memory"}')
+    result = run(*protect)
+    assert result.returncode == 3 and "stop the VM" in result.stderr and not required.exists(), result
+    reg.write_text('{"phase":"stopped"}')
+    pending = put(vm_root, ".lifecycle/model-proxy-change.json", b'{"attach":false}', 0o600)
+    result = run(*protect)
+    assert result.returncode == 3 and "pending" in result.stderr and not required.exists(), result
+    pending.unlink()
+    old = (vm_root / "vm.json").read_bytes()
+    bad = json.loads(old)
+    bad["egress"] = [{"type": "model-provider", "port": 443, "destination": "203.0.113.1"}]
+    (vm_root / "vm.json").write_text(json.dumps(bad))
+    result = run(*protect)
+    assert result.returncode == 3 and "egress" in result.stderr and not required.exists(), result
+    (vm_root / "vm.json").write_bytes(old)
+    result = run(*protect, "--check")
+    assert result.returncode == 0 and not required.exists(), result
+    assert not managed_config.with_name("dlp.json").exists()
+    result = run(*protect)
+    assert result.returncode == 0 and "policy revision 1" in result.stdout, result
+    unit = root / "etc/systemd/system/vmnook-model-proxy.service"
+    assert required.is_file() and "--require-dlp" in unit.read_text()
+    installed = managed_config.with_name("dlp.json")
+    assert json.loads(installed.read_text()) == rule and stat.S_IMODE(installed.stat().st_mode) == 0o600
+    check = ("host", "model-proxy", "--config", "/etc/vmnook-model-proxy-managed/config.json", "--check")
+    assert run(*check).returncode == 3
+    assert run(*check, "--require-dlp").returncode == 0
+    policy_file.write_text(json.dumps(dict(rule, deny_terms=["new-rule"])))
+    result = run(*protect)
+    assert result.returncode == 3 and "revision" in result.stderr, result
+    assert json.loads(installed.read_text()) == rule
+    for args in [("model", "proxy", "provider", "opencode-go"),
+                 ("internet", "grant", "proxy-guest", "--all"),
+                 ("model", "proxy", "detach", "proxy-guest"),
+                 ("model", "set", "proxy-guest", "--provider", "deepseek")]:
+        result = run(*args)
+        assert result.returncode == 3 and "DLP" in result.stderr, result
+    result = run("create", "monitor", "--class", "service", "--template", image_path)
+    assert result.returncode == 0, result
+    result = run("slot", "assign", "1", "monitor")
+    assert result.returncode == 0, result
+    monitor = inventory / "monitor/vm.json"
+    data = json.loads(monitor.read_bytes())
+    assert data["managed_model_proxy"] and [e["type"] for e in data["egress"]] == ["model-proxy"]
+    assert json.loads(run("status", "monitor", "--json").stdout)["dlp"]["state"] == "unassigned"
+    rule.update(revision=2, bindings={"monitor": {"profile": "ops",
+                                                "assignment_generation": data["assignment_generation"]}})
+    policy_file.write_text(json.dumps(rule))
+    result = run(*protect)
+    assert result.returncode == 0 and "policy revision 2" in result.stdout, result
+    assert json.loads(run("status", "monitor", "--json").stdout)["dlp"]["profile"] == "ops"
+    policy_file.write_text(json.dumps(dict(rule, provider="opencode-go")))
+    result = run(*protect)
+    assert result.returncode == 3 and json.loads(installed.read_text()) == rule, result
+    assert run("slot", "release", "monitor").returncode == 0
+    result = run("slot", "assign", "2", "monitor")
+    assert result.returncode == 0, result
+    reassigned = json.loads(monitor.read_bytes())
+    assert data["model_proxy_token_sha256"] != reassigned["model_proxy_token_sha256"]
+    assert data["assignment_generation"] != reassigned["assignment_generation"]
+    assert json.loads(run("status", "monitor", "--json").stdout)["dlp"]["state"] == "unassigned"
+    policy_file.write_text(json.dumps(dict(rule, revision=3)))
+    for flags in [("--check",), ()]:
+        result = run(*protect, *flags)
+        assert result.returncode == 3 and "stale DLP binding" in result.stderr, result
+        assert json.loads(installed.read_text()) == rule
+    assert run("model", "proxy", "disable").returncode == 0
+    installed.rename(root / "tmp/retired-dlp.json")
+    assert run(*check, "--require-dlp").returncode == 3
+    assert run("internet", "grant", "monitor", "--all").returncode == 3
+print("Factory, enrollment, SSH, account changes, slot contention, Firecracker transitions, group collision, destroy retry, same-name recreation and host DLP pass")

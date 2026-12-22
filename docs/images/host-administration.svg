@@ -1,11 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="1120" height="592" viewBox="0 0 1120 592" role="img" aria-labelledby="title description">
+     width="1120" height="690" viewBox="0 0 1120 690" role="img" aria-labelledby="title description">
   <title id="title">Shared administration with one adm VM and two paired nodes</title>
   <desc id="description">The unprivileged adm VM on the controller suggests a command to the operator.
     In the browser, the operator selects worker-1 and runs vmnook start demo. The portal forwards
     the terminal session over mutual TLS on TCP port 18444. The root shell on worker-1 starts its
     own demo VM. Terminal output returns to the operator. The controller and worker-2 are alternative
-    targets. The adm guest has no direct access to other VMs or to the host terminals.</desc>
+    targets. The adm guest has no direct access to other VMs or to the host terminals.
+    The controller proxy handles adm model calls. Each node enforces its own model policy.</desc>
   <defs>
     <marker id="active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M0 0 10 5 0 10Z" fill="#0f766e"/>
@@ -45,7 +46,7 @@
     .option { fill: none; stroke: #64748b; stroke-dasharray: 6 5; stroke-width: 2; marker-end: url(#other) }
   </style>
 
-  <rect width="1120" height="592" rx="14" fill="#f8fafc"/>
+  <rect width="1120" height="690" rx="14" fill="#f8fafc"/>
   <text class="title" x="24" y="41">One adm VM, three hosts</text>
   <use xlink:href="#vm" x="550" y="21" color="#476489"/>
   <text class="detail" x="586" y="40">Guest VM</text>
@@ -138,4 +139,11 @@
     <use xlink:href="#vm" x="980" y="516"/>
     <text x="1014" y="535">build</text>
   </g>
+  <!-- Administration does not transport model traffic between hosts. -->
+  <rect x="24" y="588" width="1072" height="80" rx="10" fill="#ffffff" stroke="#b4c6de"/>
+  <path d="M555 602V654" stroke="#b4c6de" stroke-width="1.5"/>
+  <text class="label" x="44" y="618">Model requests from adm</text>
+  <text class="detail" x="44" y="646">The controller proxy applies DLP when enabled on that host.</text>
+  <text class="label" x="580" y="618">Model requests from demo</text>
+  <text class="detail" x="580" y="646">The selected node enforces its own network and model rules.</text>
 </svg>

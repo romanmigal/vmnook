@@ -409,6 +409,10 @@ pub fn status(host: &Host, name: &str, as_json: bool) -> Result<u8> {
     let (mut row, state) = vm_status(host, &metadata, &vms)?;
     if metadata[crate::proxy::managed::ENABLED] == true {
         row["model_proxy"] = json!("attached");
+        row["assignment_generation"] = metadata["assignment_generation"].clone();
+    }
+    if crate::proxy::dlp::host::required(host)? {
+        row["dlp"] = crate::proxy::dlp::host::status(host, &metadata);
     }
     let vm = host.vms.join(name);
     if let Some(options) = vms.get(name) {
@@ -474,6 +478,15 @@ pub fn status(host: &Host, name: &str, as_json: bool) -> Result<u8> {
         .as_str()
         .map(|name| format!("{name} {}", display(&snapshot["state"])));
     println!();
+    if let Some(dlp) = row.get("dlp") {
+        println!(
+            "{:<14} {} (revision {}, profile {})",
+            "Host DLP",
+            display(&dlp["state"]),
+            display(&dlp["revision"]),
+            display(&dlp["profile"])
+        );
+    }
     if let Some(action) = row["pending_model_proxy"].as_str() {
         println!("{:<14} {action} on next boot from disk", "Model proxy");
     } else if let Some(mode) = row["model_proxy"].as_str() {

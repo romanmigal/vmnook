@@ -15,6 +15,29 @@ Review advisories against the enabled features and rerun the Linux tests after u
 
 The Gateway and model proxy tests cover ambiguous headers, key permissions, linked files and provider transport. The admin tests use temporary disks and JSON stores to exercise grant checks. Template capture checks for nested credentials and verifies the source stays intact. Use synthetic credentials throughout.
 
+## Model request filter
+
+Use the static Linux binary and the Python standard library in a disposable Linux environment with `ip` and `unshare`. The test namespace has only loopback and a synthetic guest address.
+
+```sh
+sudo unshare --net -- sh tests/run_model_dlp.sh /path/to/vmnook
+```
+
+The [DLP test](../tests/model_dlp.py) exercises both managed providers with and without a budget, checks the exact receiver payload, revokes an assignment mid-upload, and verifies that a failed audit write prevents forwarding. The mock sees exactly two allowed POSTs per combination.
+
+A separate OpenCode Go scenario checks that distinct sessions get different IDs and that missing, empty and duplicate headers select the same fallback ID. It verifies that IDs survive a proxy restart, change after VM reassignment and stay out of both logs.
+
+The [factory test](../tests/factory_protocol.py) checks activation, restore, service VMs, slot rotation and enforcement while the proxy is disabled in an isolated root with a simulated service manager.
+
+### Firecracker acceptance
+
+Use an isolated test host with KVM, a private backup store, a clean test guest and no route to the public internet. In that environment only, resolve the configured provider hostname to a local HTTPS receiver with a test certificate. Trust its CA in the proxy service via `SSL_CERT_FILE`. Keep the normal provider URL and TLS checks. Use synthetic credentials and record only counts and assertion results at the receiver. Have it return a known answer for both JSON and SSE.
+
+1. Enable the [sample policy](model-dlp.md) with no bindings. Create a test VM, assign a slot and check for HTTP 403 with zero receiver calls. Bind the current assignment to `support`. Verify a clean request and a masked request before relying on any negative result. Check the actual received body for both replacement tags and absence of the input email and phone. Run `vmnook ask` with the sample dictionary term and expect a nonzero exit, 422 and no new receiver call.
+2. Record the guest boot ID and a checksum of a random file in `/dev/shm`. Suspend the VM and confirm the Firecracker unit is inactive. Change the profile to `ops` at a higher revision. Resume with `vmnook sh --start`, verify the same boot ID and checksum, then repeat the contact request. Expect 422. A clean request must still reach the receiver. Also exercise `vmnook ask --start --stop` from a suspended state.
+3. Use a second, isolated TCP endpoint behind the test uplink. Confirm the host can reach it. Check the guest connection fails and increments the guest firewall drop counter before and after resume, and with the proxy disabled. Check all three internet grants and proxy detach are refused. With the proxy running, temporarily move the policy aside or make the decision log unsafe. Each fault must give 503 with zero new calls. Restore the files and verify service recovery.
+4. Back up the stopped guest. Test a new slot and a [live restore](runbook.md#restore) to the original slot. Each assignment must get a new generation. Verify that the previous token gets 401 even after rebinding, that a new token without a binding gets 403, and that only a current binding restores access. Compare receiver counts with `requests.jsonl` and `dlp-decisions.jsonl`. Check both logs for synthetic markers.
+
 ## Release installation acceptance
 
 Run on a clean Raspberry Pi ARM64 host, an ARM64 KVM VPS and an x86_64 KVM VPS. Use a disposable host, a free slot and test data. Exercise the directory choice on one host and the UUID choice on a host with a spare ext4 volume. Record the OS version, host kernel, architecture, release tag and Firecracker version. Record the result for each host in the release notes.

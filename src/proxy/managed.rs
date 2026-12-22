@@ -33,6 +33,22 @@ pub(crate) fn command() -> Command {
                 .about("Enable the host proxy")
                 .arg(provider().long("provider")),
         )
+        .subcommand(
+            Command::new("protect")
+                .about("Require DLP for this host and install a checked policy")
+                .arg(
+                    Arg::new("check")
+                        .long("check")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Check the policy and VM prerequisites without applying it"),
+                )
+                .arg(
+                    Arg::new("policy")
+                        .long("policy")
+                        .required(true)
+                        .value_parser(clap::value_parser!(PathBuf)),
+                ),
+        )
         .subcommand(Command::new("disable").about("Stop the host proxy and disable it at boot"))
         .subcommand(
             Command::new("provider")
@@ -58,6 +74,11 @@ pub(crate) fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
             super::install::enable(host, args.get_one::<String>("provider").map(String::as_str))
         }
         "disable" => disable(host),
+        "protect" => super::dlp::host::protect(
+            host,
+            args.get_one::<PathBuf>("policy").unwrap(),
+            args.get_flag("check"),
+        ),
         "provider" => switch_provider(host, args.get_one::<String>("provider").unwrap()),
         "attach" | "detach" => crate::lifecycle::change_model_proxy(
             host,
@@ -72,7 +93,7 @@ fn directory(host: &Host) -> PathBuf {
     host.config.with_file_name(STATE)
 }
 
-fn config(host: &Host) -> PathBuf {
+pub(super) fn config(host: &Host) -> PathBuf {
     directory(host).join("config.json")
 }
 
@@ -84,7 +105,7 @@ pub(crate) fn policy_config(host: &Host) -> Result<PathBuf> {
     })
 }
 
-fn unit_config(host: &Host) -> Result<Option<bool>> {
+pub(super) fn unit_config(host: &Host) -> Result<Option<bool>> {
     let path = host.units.join(super::install::PROXY);
     match platform::open_owned(&path, 0o022, true) {
         Ok(file) => {
@@ -103,6 +124,16 @@ fn unit_config(host: &Host) -> Result<Option<bool>> {
 pub(crate) fn active(host: &Host) -> Result<bool> {
     if unit_config(host)? != Some(true) {
         return Ok(false);
+    }
+    if super::dlp::host::required(host)? {
+        let path = host.units.join(super::install::PROXY);
+        let unit = platform::read_bounded(platform::open_owned(&path, 0o022, true)?, 64 << 10)?;
+        if !unit
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"ExecStart=") && line.ends_with(b" --require-dlp"))
+        {
+            return Ok(false);
+        }
     }
     let output = platform::run(
         &host.systemctl,
@@ -188,7 +219,7 @@ pub(super) fn prepare(host: &Host, provider: Option<&str>) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn endpoint(provider: &str) -> (String, &'static str) {
+pub(super) fn endpoint(provider: &str) -> (String, &'static str) {
     match provider {
         "deepseek" => (
             "https://api.deepseek.com/chat/completions".to_owned(),
@@ -225,6 +256,11 @@ fn provider_route(provider: &str) -> Result<Value> {
 
 fn switch_provider(host: &Host, provider: &str) -> Result<u8> {
     let _lock = super::install::lock(host)?;
+    if super::dlp::host::required(host)? {
+        return Err(Failure::refused(
+            "Provider is pinned by the host DLP policy",
+        ));
+    }
     let path = config(host);
     let file = platform::open_owned(&path, 0o077, true)
         .map_err(|error| platform::path_error(error, &path))?;
@@ -433,7 +469,11 @@ pub(crate) fn token(name: &str) -> Result<String> {
 }
 
 #[allow(deprecated)]
-pub(super) fn authenticate(vms: &Path, token: &str) -> Option<(String, IpAddr)> {
+pub(super) fn authenticate(
+    vms: &Path,
+    token: &str,
+    protected: bool,
+) -> Option<(String, IpAddr, Option<String>)> {
     let (name, value) = token.split_once('.')?;
     if !vm_name(name) || !lower_hex(value, 64) {
         return None;
@@ -450,7 +490,9 @@ pub(super) fn authenticate(vms: &Path, token: &str) -> Option<(String, IpAddr)> 
         serde_json::from_slice(&platform::read_bounded(file, 128 << 10).ok()?).ok()?;
     if data["name"] != name
         || data[ENABLED] != true
-        || !matches!(data["class"].as_str(), Some("member" | "test"))
+        || !matches!(data["class"].as_str(), Some("member" | "test" | "service"))
+        || (data["class"] == "service" && !protected)
+        || protected && !super::dlp::host::live_registration(&data)
         || data
             .get("assignment_generation")
             .is_some_and(|generation| generation.as_str().is_none_or(str::is_empty))
@@ -468,7 +510,11 @@ pub(super) fn authenticate(vms: &Path, token: &str) -> Option<(String, IpAddr)> 
         expected.as_bytes(),
     )
     .ok()?;
-    Some((name.to_owned(), data["guest"].as_str()?.parse().ok()?))
+    Some((
+        name.to_owned(),
+        data["guest"].as_str()?.parse().ok()?,
+        data["assignment_generation"].as_str().map(str::to_owned),
+    ))
 }
 
 #[cfg(test)]
@@ -483,7 +529,7 @@ mod tests {
         let path = root.join("vm.json");
         let first = token("demo").unwrap();
         let second = token("demo").unwrap();
-        assert!(authenticate(vms.path(), &first).is_none());
+        assert!(authenticate(vms.path(), &first, false).is_none());
         let mut data = json!({
             "name":"demo", "class":"member", "slot":0, "guest":"172.16.0.2",
             "gateway":"172.16.0.1", "assignment_generation":"first"
@@ -492,23 +538,31 @@ mod tests {
         data[TOKEN_HASH] = json!(sha256(first.as_bytes()));
         platform::write_json(&path, &data).unwrap();
         assert_eq!(
-            authenticate(vms.path(), &first),
-            Some(("demo".into(), "172.16.0.2".parse().unwrap()))
+            authenticate(vms.path(), &first, false),
+            Some((
+                "demo".into(),
+                "172.16.0.2".parse().unwrap(),
+                Some("first".into())
+            ))
         );
-        assert!(authenticate(vms.path(), &second).is_none());
+        assert!(authenticate(vms.path(), &second, false).is_none());
         data["slot_transaction"] = json!({"action":"release"});
         platform::write_json(&path, &data).unwrap();
-        assert!(authenticate(vms.path(), &first).is_none());
+        assert!(authenticate(vms.path(), &first, false).is_none());
         data["slot_transaction"] = Value::Null;
         data["slot"] = json!(63);
         data["guest"] = json!("172.16.0.254");
         data["gateway"] = json!("172.16.0.253");
         data[TOKEN_HASH] = json!(sha256(second.as_bytes()));
         platform::write_json(&path, &data).unwrap();
-        assert!(authenticate(vms.path(), &first).is_none());
+        assert!(authenticate(vms.path(), &first, false).is_none());
         assert_eq!(
-            authenticate(vms.path(), &second),
-            Some(("demo".into(), "172.16.0.254".parse().unwrap()))
+            authenticate(vms.path(), &second, false),
+            Some((
+                "demo".into(),
+                "172.16.0.254".parse().unwrap(),
+                Some("first".into())
+            ))
         );
     }
 

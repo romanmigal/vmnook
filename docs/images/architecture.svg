@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="860" viewBox="0 0 1120 860" role="img" aria-labelledby="title description">
   <title id="title">VMNook architecture</title>
-  <desc id="description">Amber marks VMNook code, including the example alert.php receiver. A per-VM HTTPS Gateway connects the member browser to DeepSeek Harness inside a Firecracker guest through the lifecycle controller. Guests use shared storage and optional model routes. The host internet proxy forwards HTTP and HTTPS to public websites allowed by an --only grant. The host checks VM health and backups and sends JSON alerts to Synology Web Station, which appends them to alerts.jsonl. An optional admin VM suggests commands. The operator reviews them on the host. A shared controller reaches paired nodes over mutual TLS on TCP 18444. Commands run on the target host. Terminal output goes to the operator and stays out of Harness.</desc>
+  <desc id="description">Amber marks VMNook code, including the example alert.php receiver. A per-VM HTTPS Gateway connects the member browser to DeepSeek Harness inside a Firecracker guest through the lifecycle controller. Members can mount shared storage. Without DLP, only member and test VMs can use the model proxy. With host DLP, all VM classes must use the managed proxy, which checks outbound requests before reserving any configured budget and contacting the provider. Direct provider routes and internet grants are available only with DLP off. The host checks VM health and backups and sends JSON alerts to Synology Web Station, which appends them to alerts.jsonl. An optional admin VM suggests commands. The operator reviews them on the host. A shared controller reaches paired nodes over mutual TLS on TCP 18444. Commands run on the target host. Terminal output goes to the operator and stays out of Harness.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
@@ -57,30 +57,30 @@
     <path d="M 444 315 V 392"/>
     <path d="M 344 417 H 277"/>
     <path d="M 239 440 V 570 H 258"/>
-    <path d="M 843 315 V 340 H 992 V 392"/>
+    <path d="M 843 315 V 352 H 992 V 392"/>
     <path d="M 992 547 V 442"/>
   </g>
   <g class="edge-label">
-    <text x="921" y="331" text-anchor="middle">NFS, member only</text>
+    <text x="921" y="344" text-anchor="middle">NFS, member only</text>
     <text x="1004" y="502">SMB</text>
   </g>
 
   <!-- Model traffic -->
   <g class="edge">
     <path d="M 778 315 V 392"/>
-    <path d="M 778 442 V 547"/>
+    <path d="M 778 456 V 547"/>
     <path class="dashed" d="M 720 315 V 337 H 631 V 570 H 690"/>
   </g>
   <g class="edge-label">
-    <text x="790" y="349">HTTPS,<tspan x="790" dy="17">if configured</tspan></text>
+    <text x="790" y="349">TLS<tspan x="790" dy="17">18443</tspan></text>
     <text x="790" y="502">HTTPS</text>
-    <text x="618" y="354" text-anchor="end">Approved<tspan x="618" dy="17">direct route</tspan></text>
+    <text x="618" y="354" text-anchor="end">Approved direct<tspan x="618" dy="17">route only with</tspan><tspan x="618" dy="17">DLP off</tspan></text>
   </g>
 
   <!-- Internet access under an allowlist grant -->
   <g class="edge">
     <path class="dashed" d="M 858 290 H 907"/>
-    <path d="M 992 265 V 72"/>
+    <path d="M 992 254 V 72"/>
   </g>
   <text class="edge-label" x="1004" y="131">HTTP / HTTPS</text>
 
@@ -113,7 +113,8 @@
     <text x="444" y="48">Operator CLI</text>
     <text x="992" y="48">Public websites</text>
     <text x="355" y="576">External backup store</text>
-    <text x="777" y="570">Model provider</text>
+    <text x="777" y="562">Model provider</text>
+    <text class="detail" x="777" y="582" style="font-size:12px">DeepSeek or OpenCode Go</text>
     <text x="992" y="570">Member file client</text>
   </g>
 
@@ -123,8 +124,8 @@
     <rect class="project-box" x="349" y="156" width="190" height="50" rx="8"/>
     <rect class="project-box" x="757" y="156" width="153" height="50" rx="8"/>
     <rect x="364" y="265" width="160" height="50" rx="8"/>
-    <rect class="project-box" x="907" y="265" width="170" height="50" rx="8"/>
-    <rect class="project-box" x="700" y="392" width="153" height="50" rx="8"/>
+    <rect class="project-box" x="907" y="254" width="170" height="65" rx="8"/>
+    <rect class="project-box" x="682" y="392" width="192" height="64" rx="8"/>
   </g>
   <!-- Storage cylinders -->
   <g class="host-box">
@@ -142,11 +143,14 @@
     <text x="444" y="181">Lifecycle controller</text>
     <text x="834" y="181">Idle watcher</text>
     <text x="444" y="290">Firecracker</text>
-    <text x="992" y="282">Internet proxy</text>
-    <text class="detail" x="992" y="302">Per-VM --only grant</text>
+    <text x="992" y="270">Internet proxy</text>
+    <text class="detail" x="992" y="290">Per-VM --only grant</text>
+    <text class="detail" x="992" y="307">DLP off only</text>
     <text x="184" y="424">Disk backups</text>
     <text x="444" y="424">VM disk and snapshots</text>
-    <text x="777" y="417">Model proxy</text>
+    <text x="778" y="410">Model proxy</text>
+    <text class="detail" x="778" y="429">VM identity and policy</text>
+    <text class="detail" x="778" y="446">DLP and budget are optional</text>
     <text x="993" y="424">Shared storage</text>
   </g>
 
@@ -177,6 +181,8 @@
   </g>
 
   <!-- Legend -->
+  <text class="edge-label" x="258" y="623">Without DLP, only member and test VMs can use the model proxy.</text>
+  <text class="edge-label" x="258" y="642">With DLP, all VM classes must use the proxy. Direct access stays blocked if it stops.</text>
   <rect class="project-box" x="868" y="615" width="25" height="20" rx="4"/>
   <text class="zone-title" x="903" y="630">VMNook code and scripts</text>
 
@@ -185,7 +191,7 @@
   <text class="zone-title" x="36" y="684">Optional host administration (adm)</text>
   <line x1="558" y1="696" x2="558" y2="828" stroke="#b4c6de" stroke-width="1.2"/>
 
-  <text class="admin-head" x="44" y="707">Independent: each host has its own adm</text>
+  <text class="admin-head" x="44" y="707">Independent hosts with a dedicated adm VM each</text>
   <text class="admin-sub" x="44" y="722">Copy commands from Harness into the host terminal or approve via CLI.</text>
   <g class="edge">
     <path d="M 184 757 H 204"/>
@@ -213,8 +219,8 @@
     <text x="280" y="820">CLI output stays in the operator’s terminal</text>
   </g>
 
-  <text class="admin-head" x="578" y="707">Shared: one adm, paired nodes</text>
-  <text class="admin-sub" x="578" y="722">Mutual TLS on TCP 18444 with pinned certificates; node checks allowlist.</text>
+  <text class="admin-head" x="578" y="707">Shared controller with one adm VM and paired nodes</text>
+  <text class="admin-sub" x="578" y="722">Mutual TLS on TCP 18444 with pinned certificates. The node checks access.</text>
   <g class="edge">
     <path d="M 702 757 H 722"/>
     <path d="M 862 757 H 882"/>

@@ -1,6 +1,22 @@
 # Host model proxy
 
-Run these commands on the VMNook host. The proxy stores the provider API key on the host and gives each connected VM its own token.
+## Overview
+
+The model proxy is an HTTPS service on the VMNook host between Harness inside each VM and the model provider. A VM sends model requests to the proxy with its own token; the proxy checks the request and forwards it to the configured upstream, such as OpenCode Go or DeepSeek.
+
+It keeps the provider API key used for proxy requests on the host instead of requiring every guest to hold one, gives the host one place to enforce a model allowlist and an optional monthly budget, limits concurrent requests and records usage. On a host with DLP, the same managed route runs DLP checks on outbound Chat Completions requests; responses and SSE streams are not filtered.
+
+Without the proxy, Harness in each VM uses a provider API key stored in the guest and connects directly to an approved provider address. With the proxy, guests use per-VM proxy tokens for model requests and all model traffic passes through one host service. Attaching an existing VM saves its prior direct profile and credentials on its disk for a later detach:
+
+![Direct provider access without the model proxy](images/model-direct-access.svg)
+
+![Model requests through the host model proxy](images/model-proxy-access.svg)
+
+This document covers enabling and disabling the proxy, protecting provider credentials, connecting VMs, switching providers, monthly budgets, request limits and usage reports. Read it when you want the host to hold the active upstream credential, share one upstream key across VMs, or control model access and spending from the host.
+
+All `vmnook` commands in this guide run on the VMNook host, not inside a VM or Harness.
+
+For a dedicated host that must check every model request, see [Host DLP](model-dlp.md). It requires the managed proxy, limits requests to 1 MiB and prevents direct VM internet access. The ordinary setup below permits different network choices until DLP is activated.
 
 The proxy admits four requests at a time, with two slots per guest IP. This lets two VMs each stream a response and issue another request. A slot covers body reads, upstream work and the full response stream.
 
@@ -16,9 +32,15 @@ Keep the configuration and TLS private key as root-owned, single-link regular fi
 sudo vmnook host model-proxy --config /etc/vmnook-model-proxy.json --check
 ```
 
-When using `vmnook host install-model-proxy`, put `log`, `budget.state` and `budget.event_log` directly in `/var/log/vmnook-model-proxy/`. The systemd unit grants write access there. Use the installer's `--dry-run` to check the service configuration. The standalone proxy can use other absolute paths.
+## Manual proxy installation
 
-For a monthly estimate, run `sudo vmnook host model-usage-report --month 2026-01`. Use four digits for the year and two for the month. The bundled table estimates `deepseek-flash` at the [DeepSeek off-peak rates](https://api-docs.deepseek.com/quick_start/pricing/) for uncached input and output. It does not account for cache discounts or peak hours. Use `--prices FILE` for custom rates and the provider's records for actual charges.
+To install the proxy service from your own configuration, set `log`, `budget.state` and `budget.event_log` to files directly inside `/var/log/vmnook-model-proxy/`. The systemd unit grants write access only there. Check the service configuration before installing:
+
+```bash
+sudo vmnook host install-model-proxy --config /etc/vmnook-model-proxy.json --dry-run
+```
+
+Running `vmnook host model-proxy --config` directly accepts other absolute paths.
 
 ## Enable automatic setup
 
@@ -58,6 +80,16 @@ The cap must be a positive integer at most `budget.max_output_tokens`. Omit `n`,
 
 If the provider reports usage above the reservation, the proxy records the actual cost and continues settling other requests. New requests that exceed the remaining budget receive HTTP 402. The ledger advances only to a later calendar month in the configured time zone. Moving the host clock back leaves the current ledger in effect.
 
+## Estimate monthly usage
+
+Build a monthly token and cost report from the proxy logs:
+
+```bash
+sudo vmnook host model-usage-report --month 2026-01
+```
+
+Use four digits for the year and two for the month. The bundled table estimates `deepseek-flash` at the [DeepSeek off-peak rates](https://api-docs.deepseek.com/quick_start/pricing/) for uncached input and output. It does not account for cache discounts or peak hours. Use `--prices FILE` for custom rates and the provider's records for actual charges.
+
 ## Stop or disable the proxy
 
 Stop the proxy and disable its start at boot.
@@ -66,7 +98,13 @@ Stop the proxy and disable its start at boot.
 sudo vmnook model proxy disable
 ```
 
-All attached VMs lose access to the proxy while it is off. Their registrations are kept. Run `sudo vmnook model proxy enable` to restore access. To restore direct access for one VM, use the detach command below.
+All attached VMs lose access to the proxy while it is off. Their registrations are kept. To restore access, run:
+
+```bash
+sudo vmnook model proxy enable
+```
+
+Only hosts without a DLP requirement can use the detach command below to restore direct access.
 
 ## Change the upstream provider
 
@@ -100,12 +138,16 @@ Detach one VM from the proxy and restore its previous direct settings. Edits to 
 sudo vmnook model proxy detach prompt-demo
 ```
 
-For a stopped VM, the command applies the change immediately. For a running or suspended VM, the change is scheduled. A resume keeps the current route. Finish any work, shut the VM down normally, and start it from disk to apply the change. Use `vmnook status` to see a scheduled change.
-
-An attachment stays scheduled while the proxy is disabled. To configure direct access instead, cancel the scheduled attachment with `model proxy detach` before using `model set`.
+For a stopped VM, the command applies the change immediately. For a running or suspended VM, the change is scheduled. A resume keeps the current route. Finish any work, shut the VM down normally, and start it from disk to apply the change. To see a scheduled change, check the VM status:
 
 ```bash
 sudo vmnook status prompt-demo
 ```
 
-`Model proxy attached` means the managed proxy is selected for the VM. An `attach` or `detach` status with `on next boot from disk` shows a scheduled change. For direct connections and scheduled changes, see [Check how a VM reaches its model](runbook.md#check-how-a-vm-reaches-its-model). Send a test prompt in Harness to verify model access.
+`Model proxy attached` means the managed proxy is selected for the VM. An `attach` or `detach` status with `on next boot from disk` shows a scheduled change. An attachment stays scheduled while the proxy is disabled. To configure direct access instead, cancel the scheduled attachment before using `model set`:
+
+```bash
+sudo vmnook model proxy detach prompt-demo
+```
+
+For direct connections and scheduled changes, see [Check how a VM reaches its model](runbook.md#check-how-a-vm-reaches-its-model). Send a test prompt in Harness to verify model access.

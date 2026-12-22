@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="664" viewBox="0 0 1320 664" role="img" aria-labelledby="title description" xml:lang="en">
+  <title id="title">Model requests on a DLP host</title>
+  <desc id="description">The managed proxy authenticates the VM and checks the full request. A denial stops on the host. Allowed or masked requests require a decision log, assignment check and any configured budget approval before reaching the provider.</desc>
+  <defs>
+    <marker id="go" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#2c4f80"/>
+    </marker>
+    <marker id="stop" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#b33737"/>
+    </marker>
+    <marker id="pass" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#087568"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #162b48; }
+    .title { font-size: 39px; font-weight: 700; }
+    .subtitle { font-size: 22px; fill: #394e6d; }
+    .heading { font-size: 24px; font-weight: 700; }
+    .tag { font-size: 16px; font-weight: 700; fill: #294f8a; letter-spacing: 1.2px; }
+    .body { font-size: 19px; fill: #304568; }
+    .mid { font-size: 16px; font-weight: 700; text-anchor: middle; fill: #2c4f80; }
+    .card { fill: #fff; stroke: #b6c8e0; stroke-width: 2; }
+    .managed { fill: #edf4ff; stroke: #7e9bc9; }
+    .block { fill: #fff3f1; stroke: #df9d97; }
+    .block-text { fill: #a32025; }
+    .allow { fill: #e7f7f2; stroke: #68afa2; }
+    .allow-text { fill: #056856; }
+    .path { fill: none; stroke-width: 3; stroke-linejoin: round; }
+  </style>
+  <rect width="1320" height="664" rx="18" fill="#f7f9fd"/>
+  <text class="title" x="42" y="59">Model requests on a DLP host</text>
+  <text class="subtitle" x="43" y="99">All VM classes use the managed proxy. Direct provider routes and internet grants are disabled.</text>
+  <g class="path">
+    <path d="M391 224H483" stroke="#2c4f80" marker-end="url(#go)"/>
+    <path d="M835 224H927" stroke="#2c4f80" marker-end="url(#go)"/>
+    <path d="M1056 317V351H216V405" stroke="#b33737" marker-end="url(#stop)"/>
+    <path d="M1152 317V377H660V405" stroke="#087568" marker-end="url(#pass)"/>
+    <path d="M835 497H927" stroke="#087568" marker-end="url(#pass)"/>
+  </g>
+  <text class="mid" x="438" y="211">TLS</text>
+  <text class="mid" x="438" y="250">18443</text>
+  <text class="mid" x="882" y="211">JSON</text>
+  <text class="mid allow-text" x="882" y="483">HTTPS</text>
+  <g id="guest">
+    <rect class="card guest" x="42" y="134" width="348" height="182" rx="14"/>
+    <text class="tag guest-text" x="64" y="167">01   GUEST VM</text>
+    <text class="heading" x="64" y="203">DeepSeek Harness</text>
+    <text class="body" x="64" y="238">New message and history</text>
+    <text class="body" x="64" y="266">Tool definitions and results</text>
+    <text class="body" x="64" y="294">VM token for the host proxy</text>
+  </g>
+  <g id="identity">
+    <rect class="card managed" x="486" y="134" width="348" height="182" rx="14"/>
+    <text class="tag managed-text" x="508" y="167">02   HOST</text>
+    <text class="heading" x="508" y="203">Managed model proxy</text>
+    <text class="body" x="508" y="238">Source IP and VM token</text>
+    <text class="body" x="508" y="266">Current slot assignment</text>
+    <text class="body" x="508" y="294">Bound profile and model</text>
+  </g>
+  <g id="scan">
+    <rect class="card managed" x="930" y="134" width="348" height="182" rx="14"/>
+    <text class="tag managed-text" x="952" y="167">03   HOST</text>
+    <text class="heading" x="952" y="203">DLP rules</text>
+    <text class="body" x="952" y="238">Scan the whole request.</text>
+    <text class="body" x="952" y="266">Recheck masked text.</text>
+    <text class="body" x="952" y="294">A block overrides a mask.</text>
+  </g>
+  <g id="denied">
+    <rect class="card block" x="42" y="408" width="348" height="182" rx="14"/>
+    <text class="tag block-text" x="64" y="441">BLOCK</text>
+    <text class="heading" x="64" y="477">Stop on the host</text>
+    <text class="body" x="64" y="512">No provider call</text>
+    <text class="body" x="64" y="540">No budget reservation</text>
+    <text class="body" x="64" y="568">Log the reason and request ID.</text>
+  </g>
+  <g id="approved">
+    <rect class="card allow" x="486" y="408" width="348" height="182" rx="14"/>
+    <text class="tag allow-text" x="508" y="441">ALLOW OR MASK</text>
+    <text class="heading" x="508" y="477">Host checks</text>
+    <text class="body" x="508" y="512">Record decision metadata.</text>
+    <text class="body" x="508" y="540">Recheck VM and policy.</text>
+    <text class="body" x="508" y="568">Reserve budget if enabled.</text>
+  </g>
+  <g id="provider">
+    <rect class="card provider" x="930" y="408" width="348" height="182" rx="14"/>
+    <text class="tag provider-text" x="952" y="441">EXTERNAL PROVIDER</text>
+    <text class="heading" x="952" y="477">One provider</text>
+    <text class="body" x="952" y="512">DeepSeek API or OpenCode Go</text>
+    <text class="body" x="952" y="540">Checked JSON and API key</text>
+    <text class="body" x="952" y="568">Response streams back as is</text>
+  </g>
+  <text class="body" x="42" y="630">If the required policy, decision log or proxy is unavailable, the request cannot leave the host.</text>
+</svg>

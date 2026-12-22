@@ -2,6 +2,8 @@
 
 Audit records describe host actions and access decisions. They omit secrets, request payloads and shared-file contents. Harness session history and the [model proxy usage report](vmnook-cli.md#services-and-reports) use separate logs.
 
+[Host DLP](model-dlp.md#request-handling-and-audit) writes `model.dlp_decision` records to the private file `/var/log/vmnook-model-proxy/dlp-decisions.jsonl`. Match their request IDs to the proxy log. The `audit log` command reads the system journal separately.
+
 ## Read the audit
 
 ```bash

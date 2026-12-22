@@ -488,12 +488,13 @@ The controller's registered `adm` VM can go from `running` to `suspended` while 
 | `model set NAME --provider PROVIDER [--model MODEL] [--allow-ip IPV4 ...] [--replace-key]` | Sets the Harness web profile for direct provider access. Requires a stopped, enrolled VM without an active snapshot. |
 | `model policy [--vm NAME] [--json]` | Shows the default and allowlist from the host proxy configuration. |
 | `model proxy enable [--provider PROVIDER]` | Starts the managed proxy and enables it at boot. The first run prompts for an upstream API key. |
-| `model proxy disable` | Stops the proxy and disables startup at boot. |
+| `model proxy protect --policy FILE [--check]` | Checks or applies a [host DLP policy](model-dlp.md). First activation requires stopped guests. |
+| `model proxy disable` | Stops the proxy and disables startup at boot. Host DLP restrictions remain in force. |
 | `model proxy provider PROVIDER` | Sets the managed default to `opencode-go` or `deepseek`. Prompts for the selected provider's key. |
 | `model proxy attach NAME` | Connects an existing VM to the proxy and saves its direct settings. |
 | `model proxy detach NAME` | Disconnects a VM from the managed proxy and restores its previous direct settings. |
 
-Attach and detach apply immediately to stopped VMs and are scheduled for the next boot from disk for running or suspended VMs. See the [proxy instructions](model-proxy.md).
+On a DLP host, direct configuration, detaching, provider switches and internet grants are refused. Elsewhere, attach and detach apply immediately to stopped VMs and are scheduled for the next boot from disk for running or suspended VMs. See the [proxy instructions](model-proxy.md).
 
 `model set` supports `deepseek` (default model `deepseek-flash`) and `opencode-go` (default model `deepseek-v4.1-flash`). If a host model allowlist is configured, the CLI checks OpenCode Go selections against it. Use one `--allow-ip` per approved provider IPv4 address to set hostname pins and HTTPS egress. Omit it when the route is already configured. The command prompts for a missing key. Use `--replace-key` to rotate it, then revoke the old credential at the provider. See [model proxy setup](model-proxy.md#enable-automatic-setup) for deployments that use host-held upstream credentials.
 
@@ -580,7 +581,7 @@ sudo vmnook uninstall
 | `host harness-gateway NAME --config PATH` | Per-VM HTTPS and WebSocket Gateway (`harness-gateway@NAME.service`). `--lifecycle` overrides `/etc/vm-lifecycle.json`. |
 | `host vmnook-console serve --vm NAME --socket PATH PROGRAM...` | Serial console relay started by the VM unit. `attach --socket PATH` connects one local client and backs `vmnook console`. |
 | `host internet-worker NAME --config PATH` | Internal service for one VM’s internet access. The network controller starts it through systemd. |
-| `host model-proxy --config PATH [--check]` | Host model proxy service. `--check` validates the configuration and exits. |
+| `host model-proxy --config PATH [--require-dlp] [--check]` | Host model proxy service. `--require-dlp` requires a valid adjacent `dlp.json`. `--check` validates the configuration and exits. |
 | `host model-usage-report --month YYYY-MM` | Builds the monthly token and cost report from proxy logs. `--proxy-log`, `--provider-csv`, `--tz`, `--prices`, `--json-out` and `--markdown-out` override the defaults. |
 | `host vmnook-alerts check\|status` | Evaluates failed VMs, probe streaks and stale backups. `check` delivers the configured webhook; `status` prints the current state. |
 | `host vmnook-alert-sink` | Local webhook receiver on `127.0.0.1:18080`; appends JSON alerts to `/var/log/vmnook-alerts.jsonl`. |

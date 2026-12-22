@@ -124,8 +124,14 @@ pub fn provision(
     };
     available()?;
     destroy::fresh_name_guard(host, name)?;
+    let protected = crate::proxy::dlp::host::required(host)?;
     let managed_proxy =
-        slot.is_none() && class != "service" && crate::proxy::managed::active(host)?;
+        slot.is_none() && (protected || class != "service") && crate::proxy::managed::active(host)?;
+    if protected && !managed_proxy {
+        return Err(Failure::refused(
+            "Host DLP requires an active managed proxy and a detached VM",
+        ));
+    }
     if let Some(slot) = slot {
         for vm in inspect::inventory(host)? {
             if vm["slot"] == slot || vm["slot_transaction"]["slot"] == slot {
@@ -244,6 +250,7 @@ pub fn provision(
         assignment = Some(platform::assignment_lock(&host.vms)?);
         available()?;
     }
+    crate::proxy::dlp::host::validate_vm(host, &metadata)?;
     destroy::publish_disk(host, name, &staging)?;
     File::open(&host.vms)?.sync_all()?;
     publish_unit(&net_path, network_unit.as_bytes())?;

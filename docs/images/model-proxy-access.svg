@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="460" viewBox="0 0 960 460" role="img" aria-labelledby="title description">
+  <title id="title">Model requests through the host model proxy for multiple VMs</title>
+  <desc id="description">Two Firecracker guests each use a per-VM proxy token. Both send requests over TLS on TCP port 18443 to the same host model proxy. The proxy checks the token and slot assignment, applies the model allowlist, admission limits, an optional monthly budget and optional host DLP checks, then forwards requests over HTTPS to the model provider with the host-held provider API key. Attaching an existing VM may retain its previous direct credentials on disk.</desc>
+  <defs>
+    <marker id="teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#0f766e"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #17233c; }
+    .title { font-size: 23px; font-weight: 700; }
+    .zone { font-size: 15px; font-weight: 700; fill: #475569; }
+    .label { font-size: 16px; font-weight: 600; }
+    .detail { font-size: 13.5px; fill: #475569; }
+    .center { text-anchor: middle; }
+    .host { fill: #eef4fb; stroke: #b4c6de; stroke-width: 1.5; }
+    .box { fill: #fff; stroke: #94a3b8; stroke-width: 1.5; }
+    .guest { fill: #fff; stroke: #9c5e19; stroke-width: 1.6; }
+    .proxy { fill: #eaf7f4; stroke: #0f766e; stroke-width: 2; }
+    .teal-text { fill: #0f665f; font-weight: 700; }
+    .edge { fill: none; stroke: #0f766e; stroke-width: 2; marker-end: url(#teal); marker-start: url(#teal); }
+  </style>
+
+  <rect width="960" height="460" rx="14" fill="#f8fafc"/>
+  <text class="title" x="24" y="38">Managed model proxy</text>
+
+  <rect class="host" x="24" y="60" width="690" height="360" rx="12"/>
+  <text class="zone" x="40" y="88">VMNook host</text>
+
+  <rect class="guest" x="48" y="104" width="210" height="122" rx="10"/>
+  <text class="label" x="64" y="132">Firecracker guest 1</text>
+  <text class="label" x="64" y="160">Harness</text>
+  <text class="detail" x="64" y="186">Per-VM proxy token</text>
+  <text class="detail" x="64" y="210">No upstream key required</text>
+
+  <rect class="guest" x="48" y="242" width="210" height="122" rx="10"/>
+  <text class="label" x="64" y="270">Firecracker guest 2</text>
+  <text class="label" x="64" y="298">Harness</text>
+  <text class="detail" x="64" y="324">Per-VM proxy token</text>
+  <text class="detail" x="64" y="348">No upstream key required</text>
+
+  <rect class="proxy" x="400" y="124" width="250" height="216" rx="10"/>
+  <text class="label teal-text" x="418" y="154">Host model proxy</text>
+  <text class="detail" x="418" y="182">Checks token and slot assignment</text>
+  <text class="detail" x="418" y="206">Model allowlist · optional budget</text>
+  <text class="detail" x="418" y="230">2 requests per VM · 4 total</text>
+  <text class="detail" x="418" y="254">Optional host DLP checks</text>
+  <text class="detail" x="418" y="278">Provider API key stays on host</text>
+  <text class="detail" x="418" y="302">Usage log · optional ledger</text>
+
+  <path class="edge" d="M258 165H396"/>
+  <text class="detail center" x="327" y="153">TLS · TCP 18443</text>
+  <path class="edge" d="M258 303H396"/>
+  <text class="detail center" x="327" y="291">TLS · TCP 18443</text>
+
+  <path class="edge" d="M650 232H752"/>
+  <text class="detail center" x="701" y="220">HTTPS</text>
+
+  <text class="detail" x="48" y="396">Usage records in /var/log/vmnook-model-proxy/; with DLP, separate decision logs.</text>
+
+  <rect class="box" x="756" y="192" width="180" height="80" rx="10"/>
+  <text class="label center" x="846" y="222">Model provider</text>
+  <text class="detail center" x="846" y="244">DeepSeek API</text>
+  <text class="detail center" x="846" y="262">or OpenCode Go</text>
+</svg>

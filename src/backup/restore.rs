@@ -259,6 +259,19 @@ fn restore(
     let config_file = path.join("firecracker.json");
     let mut config = platform::read_json(&config_file)?;
     let managed = metadata.get("assignment_generation").is_some();
+    if live_units.is_some() && crate::proxy::dlp::host::required(host)? {
+        if !managed {
+            return Err(refuse(
+                vm,
+                "Legacy network settings cannot be restored on a protected host",
+            ));
+        }
+        metadata["egress"] = json!([]);
+        metadata[crate::proxy::managed::ENABLED] = json!(true);
+        let object = metadata.as_object_mut().expect("checked VM metadata");
+        object.remove("internet");
+        object.remove("direct_model_egress");
+    }
     let writes = live_units
         .as_ref()
         .map(|directory| prepare_units(host, path, &destination, directory, vm, managed, &data))
@@ -302,6 +315,7 @@ fn restore(
 
     let _assignment = if host.vms.canonicalize().ok().as_deref() == Some(&parent) {
         let lock = platform::assignment_lock(&host.vms)?;
+        crate::proxy::dlp::host::validate_vm(host, &metadata)?;
         if let Some(slot) = metadata["slot"].as_u64()
             && let Some(row) = inspect::inventory(host)?
                 .into_iter()

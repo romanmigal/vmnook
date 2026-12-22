@@ -1,6 +1,6 @@
 use super::{
     budget::{self, Budget},
-    optional_number,
+    dlp, optional_number,
 };
 use crate::{
     gateway::{http_server, one_header},
@@ -15,7 +15,10 @@ use axum::{
 };
 use futures_util::stream;
 use jiff::Timestamp;
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -52,6 +55,7 @@ struct Route {
 struct Guest {
     name: String,
     token: String,
+    generation: Option<String>,
     address: IpAddr,
     headers: HeaderMap,
 }
@@ -62,6 +66,7 @@ struct Proxy {
     managed_vms: Option<PathBuf>,
     models: Option<Value>,
     budget: Option<Budget>,
+    dlp: Option<Arc<dlp::Guard>>,
     log: File,
     client: reqwest::Client,
     admission: Admission,
@@ -120,6 +125,7 @@ impl Admission {
 
 pub(super) fn serve(
     config: &Value,
+    protection: Option<dlp::Config>,
     host: &str,
     port: u16,
     tls: Option<rustls::ServerConfig>,
@@ -197,6 +203,7 @@ pub(super) fn serve(
         .map(|(name, guest)| {
             Ok::<_, String>(Guest {
                 name: name.to_owned(),
+                generation: None,
                 token: guest["token_sha256"].as_str().unwrap().into(),
                 address: address(guest["source_ip"].as_str().unwrap().parse().unwrap()),
                 headers: parse_headers(&guest["headers"])?,
@@ -238,6 +245,7 @@ pub(super) fn serve(
             .filter(|models| !models.is_null())
             .cloned(),
         budget,
+        dlp: protection.map(dlp::Config::start).transpose()?,
         log: budget::append(log_path).map_err(|_| "cannot open model proxy log")?,
         client,
         admission: Admission::new(BODY_DEADLINE),
@@ -296,8 +304,8 @@ fn address(ip: IpAddr) -> IpAddr {
 }
 
 #[allow(deprecated)]
-fn find_guest<'a>(app: &'a Proxy, request: &Request, bearer: bool) -> Option<Cow<'a, Guest>> {
-    let get = |name| one_header(request.headers(), name);
+fn find_guest<'a>(app: &'a Proxy, headers: &HeaderMap, bearer: bool) -> Option<Cow<'a, Guest>> {
+    let get = |name| one_header(headers, name);
     let token = if bearer {
         let (scheme, token) = get("authorization")?.split_once(' ')?;
         scheme.eq_ignore_ascii_case("bearer").then_some(token)?
@@ -319,13 +327,28 @@ fn find_guest<'a>(app: &'a Proxy, request: &Request, bearer: bool) -> Option<Cow
     if let Some(guest) = matched {
         return Some(Cow::Borrowed(guest));
     }
-    let (name, address) = super::managed::authenticate(app.managed_vms.as_deref()?, token)?;
+    let (name, address, generation) =
+        super::managed::authenticate(app.managed_vms.as_deref()?, token, app.dlp.is_some())?;
     Some(Cow::Owned(Guest {
         name,
         address,
+        generation,
         token: hash,
         headers: HeaderMap::new(),
     }))
+}
+
+// Keep Go's routing ID stable across proxy restarts without forwarding a guest
+// header. The host generates a fresh random generation on every slot assignment.
+fn opencode_session(vm: &str, generation: &str, headers: &HeaderMap) -> HeaderValue {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, generation.as_bytes());
+    let mut tag = hmac::Context::with_key(&key);
+    tag.update(vm.as_bytes());
+    tag.update(b"\0");
+    let session = one_header(headers, "x-opencode-session").unwrap_or_default();
+    tag.update(session.as_bytes());
+    let id = crate::identity::hex(&tag.sign().as_ref()[..16]);
+    HeaderValue::from_str(&id).expect("hex is a valid header value")
 }
 
 async fn handle(
@@ -344,7 +367,7 @@ async fn handle(
         )
             .into_response();
     }
-    let Some(guest) = find_guest(&app, &request, route.bearer) else {
+    let Some(guest) = find_guest(&app, request.headers(), route.bearer) else {
         eprintln!("model-proxy: rejected {}: unknown token", route.name);
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     };
@@ -369,16 +392,89 @@ async fn handle(
         );
     };
     let (parts, body) = request.into_parts();
+    let limit = if app.dlp.is_some() {
+        dlp::LIMIT
+    } else {
+        BODY_LIMIT
+    };
+    let model_allowed = |model: &str| {
+        app.models.as_ref().map_or_else(
+            || route.managed_default_model.as_deref() == Some(model),
+            |policy| {
+                policy["allow"][model].as_array().is_some_and(|names| {
+                    names.iter().any(|name| name == "*" || name == &guest.name)
+                })
+            },
+        )
+    };
+    let refuse = async |err: dlp::Denial| {
+        let err = if let Some(g) = &app.dlp {
+            g.record(&guest.name, &id, started, Err(err))
+                .await
+                .err()
+                .unwrap_or(err)
+        } else {
+            err
+        };
+        let record = json!({
+            "ts":budget::timestamp(),"request_id":id,"vm":guest.name,"route":route.name,
+            "upstream_status":null,"duration_ms":started.elapsed().as_millis() as u64,
+            "error":err.error,"dlp":{"decision":"block","rule":err.rule,
+                "revision": app.dlp.as_ref().map(|g| g.revision())}
+        });
+        budget::log(&app.log, &record);
+        reply(err.status, &id, err.body(&id))
+    };
     let mut body =
-        match tokio::time::timeout(app.admission.body_deadline, to_bytes(body, BODY_LIMIT)).await {
+        match tokio::time::timeout(app.admission.body_deadline, to_bytes(body, limit)).await {
             Ok(Ok(body)) => body,
+            Ok(Err(_)) if app.dlp.is_some() => return refuse(dlp::Denial::SIZE).await,
             Ok(Err(_)) => {
                 return reply(StatusCode::PAYLOAD_TOO_LARGE, &id, "request is too large\n");
             }
             Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, &id, "request body timed out\n"),
         };
     // GET routes forward no body and select no model.
-    let mut payload = if route.method == Method::POST {
+    let mut decision = None;
+    let bound = || {
+        find_guest(&app, &parts.headers, route.bearer).is_some_and(|g| {
+            g.name == guest.name && g.address == guest.address && g.generation == guest.generation
+        })
+    };
+    let mut payload = if let Some(guard) = &app.dlp {
+        if parts.uri.query().is_some() {
+            return refuse(dlp::Denial::INVALID).await;
+        }
+        let Some(generation) = guest.generation.as_deref().filter(|_| bound()) else {
+            return refuse(dlp::Denial::forbidden("unassigned", "vm")).await;
+        };
+        if !route
+            .managed_default_model
+            .as_deref()
+            .is_some_and(model_allowed)
+        {
+            return refuse(dlp::Denial::forbidden("model_not_allowed", "model")).await;
+        }
+        let checked = match guard
+            .scan(&guest.name, generation, &parts.headers, body)
+            .await
+        {
+            Ok(data) => data,
+            Err(e) => return refuse(e).await,
+        };
+        if !guard.current() || !bound() {
+            return refuse(dlp::Denial::UNAVAILABLE).await;
+        }
+        if let Err(e) = guard.record(&guest.name, &id, started, Ok(&checked)).await {
+            return refuse(e).await;
+        }
+        if !guard.current() || !bound() {
+            return refuse(dlp::Denial::UNAVAILABLE).await;
+        }
+        decision = Some((guard.revision(), checked.decision(), checked.changes));
+        body = checked.body;
+        checked.payload
+    } else if route.method == Method::POST {
         serde_json::from_slice(&body).unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -412,22 +508,11 @@ async fn handle(
                 "model_missing",
                 json!({"error":"model_missing"}),
             )),
-            Some(model)
-                if !app.models.as_ref().map_or_else(
-                    || route.managed_default_model.as_deref() == Some(model),
-                    |policy| {
-                        policy["allow"][model].as_array().is_some_and(|names| {
-                            names.iter().any(|name| name == "*" || name == &guest.name)
-                        })
-                    },
-                ) =>
-            {
-                Some((
-                    StatusCode::FORBIDDEN,
-                    "model_not_allowed",
-                    json!({"error":"model_not_allowed","model":accounting.record["model"]}),
-                ))
-            }
+            Some(model) if !model_allowed(model) => Some((
+                StatusCode::FORBIDDEN,
+                "model_not_allowed",
+                json!({"error":"model_not_allowed","model":accounting.record["model"]}),
+            )),
             _ => None,
         };
         if let Some((status, error, response)) = issue {
@@ -438,7 +523,10 @@ async fn handle(
         }
         accounting.record["policy"] = json!("allow");
     }
-    if check_model || app.budget.is_some() {
+    if let Some((revision, action, counts)) = &decision {
+        accounting.record["dlp"] = json!({"revision":revision,"decision":action,"counts":counts});
+    }
+    if app.dlp.is_none() && (check_model || app.budget.is_some()) {
         // The upstream must see the same fields that the policy and budget checked.
         let Ok(checked_payload) = serde_json::to_vec(&payload) else {
             return (StatusCode::BAD_REQUEST, "invalid request payload\n").into_response();
@@ -473,7 +561,7 @@ async fn handle(
         }
     }
     let mut headers = HeaderMap::new();
-    for header in &route.forward {
+    for header in route.forward.iter().filter(|_| app.dlp.is_none()) {
         if let Some(value) = parts.headers.get(header) {
             headers.insert(header, value.clone());
         }
@@ -481,7 +569,20 @@ async fn handle(
     for (name, value) in route.headers.iter().chain(guest.headers.iter()) {
         headers.insert(name, value.clone());
     }
-    if app.budget.is_some() {
+    if let Some(guard) = &app.dlp
+        && guard.provider() == "opencode-go"
+        && let Some(generation) = &guest.generation
+    {
+        headers.insert(
+            "x-opencode-session",
+            opencode_session(&guest.name, generation, &parts.headers),
+        );
+        let agent = concat!("VMNook/", env!("CARGO_PKG_VERSION"));
+        headers
+            .entry(header::USER_AGENT)
+            .or_insert(HeaderValue::from_static(agent));
+    }
+    if app.budget.is_some() || app.dlp.is_some() {
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
@@ -531,7 +632,7 @@ async fn handle(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"));
-    let headers: HeaderMap = [
+    let mut headers: HeaderMap = [
         header::CONTENT_TYPE,
         header::CONTENT_ENCODING,
         header::CACHE_CONTROL,
@@ -539,6 +640,19 @@ async fn handle(
     .into_iter()
     .filter_map(|name| Some((name.clone(), upstream.headers().get(&name)?.clone())))
     .collect();
+    if let Some((_, action, counts)) = &decision {
+        headers.insert("x-vmnook-dlp", HeaderValue::from_static(action));
+        if !counts.is_empty() {
+            let counts = counts
+                .iter()
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Ok(value) = HeaderValue::from_str(&counts) {
+                headers.insert("x-vmnook-masked", value);
+            }
+        }
+    }
     let state = ResponseStream {
         upstream,
         accounting,
@@ -693,6 +807,24 @@ impl Usage {
 mod tests {
     use super::*;
 
+    #[test]
+    fn opencode_routing_id_is_scoped_to_vm_assignment_and_session() {
+        let mut headers = HeaderMap::new();
+        let fallback = opencode_session("demo", "first", &headers);
+        assert!(!fallback.is_empty());
+        headers.insert("x-opencode-session", HeaderValue::from_static("private"));
+        let id = opencode_session("demo", "first", &headers);
+        assert_ne!(id, "private");
+        assert_ne!(id, fallback);
+        assert_eq!(id, opencode_session("demo", "first", &headers));
+        assert_ne!(id, opencode_session("other", "first", &headers));
+        assert_ne!(id, opencode_session("demo", "second", &headers));
+        headers.insert("x-opencode-session", HeaderValue::from_static("another"));
+        assert_ne!(id, opencode_session("demo", "first", &headers));
+        headers.append("x-opencode-session", HeaderValue::from_static("duplicate"));
+        assert_eq!(fallback, opencode_session("demo", "first", &headers));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn queues_eight_requests_for_up_to_fifteen_seconds() {
         let admission = Admission::new(BODY_DEADLINE);
@@ -760,6 +892,7 @@ mod tests {
                 .zip(["127.0.0.2", "127.0.0.3"])
                 .map(|(name, address)| Guest {
                     name: name.into(),
+                    generation: None,
                     token: sha256(name.as_bytes()),
                     address: address.parse().unwrap(),
                     headers: HeaderMap::new(),
@@ -768,6 +901,7 @@ mod tests {
             managed_vms: None,
             models: None,
             budget: None,
+            dlp: None,
             log: tempfile::tempfile().unwrap(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             admission: Admission::new(Duration::from_millis(250)),
@@ -878,6 +1012,7 @@ mod tests {
             managed_vms: Some(vms.path().into()),
             models: None,
             budget: None,
+            dlp: None,
             log: tempfile::tempfile().unwrap(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             admission: Admission::new(BODY_DEADLINE),

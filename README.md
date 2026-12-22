@@ -40,6 +40,7 @@ Uninstall preserves VM data and recovery settings.
 - [LAN Gateway](docs/lan-gateway.md) — browser accounts, HTTPS and allowed operations.
 - [Permissions](docs/permissions.md) — what each VM class can access.
 - [Model proxy](docs/model-proxy.md) — CLI setup, provider selection and VM connections.
+- [Model request filtering](docs/model-dlp.md) — host DLP policy, contact masking and decision logs.
 - [Audit](docs/audit.md) — host events, retention and forwarding.
 
 ## Design and verification

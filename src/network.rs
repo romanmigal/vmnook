@@ -153,6 +153,7 @@ pub fn run(host: &Host, name: &str) -> Result<u8> {
         serde_json::from_value(metadata["egress"].clone()).map_err(|_| {
             Failure::refused("Each egress entry needs destination, port, reason and type")
         })?;
+    crate::proxy::dlp::host::validate_vm(host, &metadata)?;
     let grant = internet::from_metadata(&metadata)?;
     validate_entries(host, &record, &entries, grant.is_none())?;
     apply(host, &record, &entries, grant.as_ref())?;
@@ -247,7 +248,7 @@ fn validate_entries(host: &Host, record: &Record, entries: &[Egress], direct: bo
                 ));
             }
             "model-proxy"
-                if record.class != "service"
+                if (record.class != "service" || crate::proxy::dlp::host::required(host)?)
                     && entry.destination == record.gateway
                     && entry.port == 18443 => {}
             "model-proxy" => {
@@ -258,6 +259,7 @@ fn validate_entries(host: &Host, record: &Record, entries: &[Egress], direct: bo
             "model-provider" | "other"
                 if entry.kind == "model-provider" || record.class != "member" =>
             {
+                crate::proxy::dlp::host::forbid_direct(host)?;
                 if !external(entry.destination) {
                     return Err(Failure::refused(
                         "External destinations must be global IPv4 addresses",
@@ -367,6 +369,9 @@ fn apply_with_services(
     grant: Option<&internet::Grant>,
     services: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    if grant.is_some() {
+        crate::proxy::dlp::host::forbid_direct(host)?;
+    }
     let tap = &record.tap;
     let guest = format!("{}/32", record.guest);
     let gateway = format!("{}/32", record.gateway);

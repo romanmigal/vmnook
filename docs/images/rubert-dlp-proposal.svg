@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="518" viewBox="0 0 1200 518" role="img" aria-labelledby="title description" xml:lang="en">
+  <title id="title">Proposed ruBERT check before forwarding</title>
+  <desc id="description">The Rust proxy checks the entire request and stops on a denial. A local ruBERT process receives checked text and returns possible names and addresses as categories and ranges. Rust applies the host policy. Observation preserves the original decision. A blocking match or a failed required check prevents forwarding and budget reservation.</desc>
+  <defs>
+    <marker id="local" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#64569b"/>
+    </marker>
+    <marker id="stop" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#b33737"/>
+    </marker>
+    <marker id="pass" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#087568"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #162b48; }
+    .title { font-size: 32px; font-weight: 700; }
+    .heading { font-size: 24px; font-weight: 700; }
+    .body { font-size: 19px; fill: #304568; }
+    .tag { font-size: 16px; font-weight: 700; fill: #294f8a; letter-spacing: 1.2px; }
+    .label { font-size: 16px; font-weight: 700; }
+    .local { fill: #5c4691; }
+    .stop { fill: #a32025; }
+    .pass { fill: #056856; }
+    .card { fill: #edf4ff; stroke: #7e9bc9; stroke-width: 2; }
+    .path { fill: none; stroke-width: 3; stroke-linejoin: round; }
+  </style>
+  <rect width="1200" height="518" rx="18" fill="#f7f9fd"/>
+  <text class="title" x="32" y="55">Proposed ruBERT check before forwarding</text>
+
+  <g id="rules">
+    <rect class="card" x="32" y="90" width="318" height="174" rx="14"/>
+    <text class="tag" x="54" y="121">01   RUST PROXY</text>
+    <text class="heading" x="54" y="154">Apply DLP rules</text>
+    <text class="body" x="54" y="186">Check the full request.</text>
+    <text class="body" x="54" y="213">Mask permitted contacts.</text>
+    <text class="body" x="54" y="240">Recheck any changes.</text>
+  </g>
+  <g id="detector">
+    <rect x="441" y="90" width="318" height="174" rx="14" fill="#f3f1fb" stroke="#907db8" stroke-width="2"/>
+    <text class="tag local" x="463" y="121">02   LOCAL PROCESS</text>
+    <text class="heading" x="463" y="154">ruBERT PII NER</text>
+    <text class="body" x="463" y="186">Find names and addresses.</text>
+    <text class="body" x="463" y="213">Return a category and range</text>
+    <text class="body" x="463" y="240">for each match.</text>
+  </g>
+  <g id="policy">
+    <rect class="card" x="850" y="90" width="318" height="174" rx="14"/>
+    <text class="tag" x="872" y="121">03   RUST PROXY</text>
+    <text class="heading" x="872" y="154">Apply host policy</text>
+    <text class="body" x="872" y="186">Validate returned ranges.</text>
+    <text class="body" x="872" y="213">Observe or block matches.</text>
+    <text class="body" x="872" y="240">Keep existing masks.</text>
+  </g>
+  <g class="path">
+    <path d="M351 186H437" stroke="#64569b" marker-end="url(#local)"/>
+    <path d="M760 186H846" stroke="#64569b" marker-end="url(#local)"/>
+    <path d="M191 265V362" stroke="#b33737" marker-end="url(#stop)"/>
+    <path d="M925 265V320H440V362" stroke="#b33737" marker-end="url(#stop)"/>
+    <path d="M1065 265V362" stroke="#087568" marker-end="url(#pass)"/>
+  </g>
+  <text class="label local" x="395" y="171" text-anchor="middle">Text</text>
+  <text class="label local" x="805" y="171" text-anchor="middle">Matches</text>
+  <text class="label stop" x="204" y="310">Blocked by a rule</text>
+  <text class="label stop" x="682" y="310" text-anchor="middle">Policy blocks a match or a required check fails</text>
+  <text class="label pass" x="1078" y="310">Allowed</text>
+
+  <g id="denied">
+    <rect x="32" y="366" width="548" height="120" rx="14" fill="#fff3f1" stroke="#df9d97" stroke-width="2"/>
+    <text class="heading stop" x="54" y="403">Stop on the host</text>
+    <text class="body" x="54" y="435">422 for a block, 503 for a failed required check.</text>
+    <text class="body" x="54" y="463">No provider call or budget reservation.</text>
+  </g>
+  <g id="allowed">
+    <rect x="620" y="366" width="548" height="120" rx="14" fill="#e7f7f2" stroke="#68afa2" stroke-width="2"/>
+    <text class="heading pass" x="642" y="403">Continue with the checked request</text>
+    <text class="body" x="642" y="435">Log the decision and recheck the VM and policy.</text>
+    <text class="body" x="642" y="463">Reserve budget if configured, then forward.</text>
+  </g>
+</svg>

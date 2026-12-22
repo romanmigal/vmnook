@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="322" viewBox="0 0 1320 322" role="img" aria-labelledby="title description" xml:lang="en">
+  <title id="title">Proposed local services</title>
+  <desc id="description">The host proxy would send local-only requests to an isolated GigaChat service with no cloud fallback. An optional ruBERT detector could flag names and addresses for review. It could never override a denial.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="9" refY="5" orient="auto" viewBox="0 0 10 10">
+      <path d="M0 0L10 5 0 10Z" fill="#64569b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #162b48; }
+    .title { font-size: 32px; font-weight: 700; fill: #5c4691; }
+    .heading { font-size: 24px; font-weight: 700; }
+    .tag { font-size: 16px; font-weight: 700; fill: #5c4691; letter-spacing: 1.2px; }
+    .body { font-size: 19px; fill: #304568; }
+    .card { fill: #fff; stroke: #b2a7d6; stroke-width: 2; }
+    .path { fill: none; stroke: #64569b; stroke-width: 3; stroke-dasharray: 7 5; marker-end: url(#arrow); }
+  </style>
+  <rect x="12" y="12" width="1296" height="298" rx="16" fill="#f3f1fb" stroke="#907db8" stroke-dasharray="9 7" stroke-width="2"/>
+  <text class="title" x="42" y="60">Proposed local services</text>
+  <text class="body" x="43" y="95">Both models ran in isolated tests. Neither is connected to the managed proxy.</text>
+  <g class="path">
+    <path d="M485 198H393"/>
+    <path d="M391 223H483"/>
+    <path d="M835 211H927"/>
+  </g>
+  <g id="detector">
+    <rect class="card" x="42" y="125" width="348" height="167" rx="14"/>
+    <text class="tag" x="64" y="158">OPTIONAL SIGNAL</text>
+    <text class="heading" x="64" y="194">ruBERT PII NER</text>
+    <text class="body" x="64" y="229">Flags names and addresses</text>
+    <text class="body" x="64" y="257">Cannot override a denial</text>
+  </g>
+  <g id="local-policy">
+    <rect class="card" x="486" y="125" width="348" height="167" rx="14"/>
+    <text class="tag" x="508" y="158">HOST POLICY</text>
+    <text class="heading" x="508" y="194">Local-only requests</text>
+    <text class="body" x="508" y="229">Private channel from the proxy</text>
+    <text class="body" x="508" y="257">No fallback to a cloud model</text>
+  </g>
+  <g id="generator">
+    <rect class="card" x="930" y="125" width="348" height="167" rx="14"/>
+    <text class="tag" x="952" y="158">LOCAL GENERATION</text>
+    <text class="heading" x="952" y="194">GigaChat 3.1 · Ollama</text>
+    <text class="body" x="952" y="229">One service per trust boundary</text>
+    <text class="body" x="952" y="257">Two warm slots, bounded queue</text>
+  </g>
+</svg>

@@ -135,7 +135,8 @@ pub fn run(host: &Host, action: &str, name: Option<&str>, slot: Option<u8>) -> R
                 )));
             }
             let proposed = proposal(&previous, number)?;
-            if assigning && proposed["class"] != "service" && proposed[managed::ENABLED] == true {
+            crate::proxy::dlp::host::validate_vm(host, &proposed)?;
+            if assigning && proposed[managed::ENABLED] == true {
                 let gateway = proposed["gateway"].as_str().unwrap();
                 managed::require_dynamic_guest(host, name)?;
                 managed::ca(host)?;
@@ -226,35 +227,35 @@ fn proposal(previous: &Value, number: Option<u8>) -> Result<Value> {
         "assignment_generation".into(),
         number.map(|_| policy::new_epoch()).transpose()?.into(),
     );
-    let old_nfs = default_nfs(class, &previous["gateway"]);
     let mut egress = previous["egress"]
         .as_array()
         .cloned()
         .ok_or_else(|| Failure::refused("Invalid egress policy"))?;
-    egress.retain(|entry| &old_nfs != entry);
-    if previous[managed::ENABLED] == true {
-        egress.retain(|entry| entry["type"] != "model-proxy");
+    if previous[managed::ENABLED] != true && egress.iter().any(|e| e["type"] == "model-proxy") {
+        return Err(Failure::refused(
+            "Remove the manual model proxy route before changing network slots",
+        ));
     }
+    // A gateway route belongs to a slot, regardless of its human-readable reason.
+    egress.retain(|entry| {
+        entry["type"] != "model-proxy"
+            && !(class == "member"
+                && entry["type"] == "nfs"
+                && entry["destination"] == previous["gateway"]
+                && entry["port"] == 2049)
+    });
     if let Some(number) = number {
         let addresses = addresses(number).unwrap();
         data.extend(addresses.as_object().unwrap().clone());
         if class == "member" {
-            egress.push(default_nfs(class, &addresses["gateway"]));
+            egress.push(json!({"type":"nfs","destination":addresses["gateway"],"port":2049,"reason":"Shared folder"}));
         }
-        if class != "service" && previous[managed::ENABLED] == true {
+        if previous[managed::ENABLED] == true {
             egress.push(managed::egress(&addresses["gateway"]));
         }
     }
     data.insert("egress".into(), json!(egress));
     Ok(next)
-}
-
-fn default_nfs(class: &str, gateway: &Value) -> Value {
-    if class == "member" && gateway.is_string() {
-        json!({"type":"nfs","destination":gateway,"port":2049,"reason":"Shared folder"})
-    } else {
-        Value::Null
-    }
 }
 
 fn transaction_policy(host: &Host, name: &str, blocked: &Value) -> Result<Value> {
@@ -287,6 +288,7 @@ fn transaction_policy(host: &Host, name: &str, blocked: &Value) -> Result<Value>
 fn finish(host: &Host, root: &Path, state: &Path, name: &str, blocked: &Value) -> Result<()> {
     let transaction = &blocked["slot_transaction"];
     let mut next = transaction["next"].clone();
+    crate::proxy::dlp::host::validate_vm(host, &next)?;
     let assigned = transaction["action"] == "assign";
     if next["name"] != name
         || next["class"] != blocked["class"]
@@ -318,7 +320,7 @@ fn finish(host: &Host, root: &Path, state: &Path, name: &str, blocked: &Value) -
     enrollment::install_units(host, name)?;
     if assigned {
         let member = next["class"] == "member";
-        let proxy = next[managed::ENABLED] == true && next["class"] != "service";
+        let proxy = next[managed::ENABLED] == true;
         if member || proxy {
             let gateway = next["gateway"].as_str().unwrap();
             let hash = enrollment::with_guest_disk(host, root, state, name, |disk| {
@@ -333,6 +335,7 @@ fn finish(host: &Host, root: &Path, state: &Path, name: &str, blocked: &Value) -
                         gateway,
                         &managed::ca(host)?,
                         &token,
+                        || Ok(()),
                     )?;
                     return Ok(Some(crate::identity::sha256(token.as_bytes())));
                 }
@@ -492,4 +495,28 @@ fn teardown(host: &Host, name: &str, metadata: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slot_changes_drop_the_previous_gateway_before_publication() {
+        let mut vm = json!({"name":"demo","class":"member","slot":0,
+            "guest":"172.16.0.2","gateway":"172.16.0.1","managed_model_proxy":true,
+            "egress":[{"type":"nfs","port":2049,"destination":"172.16.0.1","reason":"custom"},
+                      {"type":"model-proxy","port":18443,"destination":"172.16.0.1","reason":"proxy"}]});
+        let next = proposal(&vm, Some(1)).unwrap();
+        assert_eq!(next["egress"].as_array().unwrap().len(), 2);
+        assert!(
+            next["egress"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["destination"] == "172.16.0.5")
+        );
+        assert_eq!(proposal(&vm, None).unwrap()["egress"], json!([]));
+        vm[managed::ENABLED] = json!(false);
+        assert!(proposal(&vm, None).is_err());
+    }
 }

@@ -160,6 +160,8 @@ If the engine is missing, update Harness from a release template. If the guest h
 
 ## Acceptance on a dedicated guest
 
+Run these checks on a test VM after changing the Gateway, the guest helper or the bundled Harness version, and before releasing the update to user VMs. Review the restricted profile against the new Harness version first. The checks suspend and wake the guest, occupy all runtime slots and revoke a test account, so do not run them on a working VM.
+
 1. Open the configured origin while the guest is stopped. Sign in, wait for the editor and complete a prompt. Check the same flow from suspended state.
 2. Leave a draft unsent and a web terminal at the shell prompt. Confirm the guest suspends and stays asleep through automatic reconnect attempts. Choose **Wake up**. Check the draft, shell PID and terminal input in the same tab. Repeat with the sidebar collapsed.
 3. Try an account assigned to another VM at this origin. Expect a refusal with no guest wake. Revoke a test account and verify that the next HTTP request or WebSocket authorization check refuses it.

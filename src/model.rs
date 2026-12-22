@@ -50,6 +50,7 @@ const DEEPSEEK: Provider = Provider {
 };
 
 pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
+    proxy::dlp::host::forbid_direct(host)?;
     let name = args.get_one::<String>("name").unwrap();
     let provider = match args.get_one::<String>("provider").unwrap().as_str() {
         "opencode-go" => OPENCODE,
@@ -82,6 +83,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     let root = host.vms.join(name);
     let state = root.join(".lifecycle");
     let _admission = platform::lifecycle_lock(&state)?;
+    proxy::dlp::host::forbid_direct(host)?;
     network::internet::require_no_transaction(&state)?;
     let record = enrollment::status(host, &state, name, Some(options));
     if record["state"] != "complete" {
@@ -224,8 +226,10 @@ pub(crate) fn configure_proxy_guest(
     gateway: &str,
     trusted_ca: &[u8],
     token: &str,
+    before_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let guest = prepare_proxy_guest(disk, name, gateway)?;
+    before_write()?;
     if let Some(direct) = guest.direct {
         guest
             .account
@@ -301,7 +305,11 @@ fn proxy_token(name: &str, value: Option<&[u8]>) -> bool {
         .is_some_and(|(owner, secret)| owner == name && crate::identity::lower_hex(secret, 64))
 }
 
-pub(crate) fn restore_direct_guest(disk: &Path, name: &str) -> Result<()> {
+pub(crate) fn restore_direct_guest(
+    disk: &Path,
+    name: &str,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let account = GuestAccount::read(disk, name)?;
     let path = account.home.join(".dsh/profiles/web/cordis.patch.yml");
     let config = account.home.join(".config/dsh");
@@ -325,6 +333,7 @@ pub(crate) fn restore_direct_guest(disk: &Path, name: &str) -> Result<()> {
         input.as_deref().unwrap_or_default(),
         direct.profile.as_deref(),
     )?;
+    before_write()?;
     account.restore(&path, profile.as_deref(), false)?;
     account.restore(&ca, direct.ca.as_deref(), false)?;
     account.restore(&key, direct.key.as_deref(), true)?;
@@ -1152,7 +1161,7 @@ mod tests {
         account.write(&key, b"fixture-direct-key", false).unwrap();
         for gateway in ["172.16.0.1", "172.16.0.5"] {
             let token = proxy::managed::token("demo").unwrap();
-            configure_proxy_guest(root, "demo", gateway, b"fixture-ca", &token).unwrap();
+            configure_proxy_guest(root, "demo", gateway, b"fixture-ca", &token, || Ok(())).unwrap();
             assert_ne!(fs::read(&path).unwrap(), direct);
             assert_eq!(fs::read(&key).unwrap(), token.as_bytes());
         }
@@ -1178,7 +1187,7 @@ mod tests {
             )
             .unwrap();
         for _ in 0..2 {
-            restore_direct_guest(root, "demo").unwrap();
+            restore_direct_guest(root, "demo", || Ok(())).unwrap();
             let rows = profile_entries(&fs::read(&path).unwrap()).unwrap();
             let original = profile_entries(&direct).unwrap();
             assert_eq!(rows[0], original[0]);

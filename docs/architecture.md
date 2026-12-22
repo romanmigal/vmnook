@@ -2,7 +2,9 @@
 
 VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux host with KVM and systemd. Each VM has its own Linux user, writable disk and Harness sessions. Members open Harness in a browser. The operator manages VMs from the host with [the VMNook CLI](vmnook-cli.md), or from the optional [admin interface](#host-administration-optional). The portal opens an interactive root terminal on the selected host. The `vmadm` CLI previews a single editable command.
 
-![VMNook architecture, optional host administration and alert delivery to Synology Web Station](images/architecture.svg)
+![VMNook host, guest, storage, model traffic, alert delivery and optional administration](images/architecture.svg)
+
+The diagram shows the available network paths across configurations. With [host DLP](#protected-model-requests) enabled, the managed proxy is the only permitted model route. The dashed direct route and VM internet grants are disabled on that host.
 
 ## Host and storage
 
@@ -14,6 +16,9 @@ VMNook runs one Firecracker microVM per workspace on an ARM64 or x86_64 Linux ho
 | `/srv/ssd/backups/` | Committed generations of stopped VM disks, configuration and systemd units. |
 | `/etc/vm-lifecycle.json`, `/etc/vm-lifecycle/` | Enrollment, idle and runtime limits, controller SSH keys and policy state. |
 | `/etc/harness-gateway/` | Per-VM HTTPS configuration, TLS files and the Gateway account store. |
+| `/etc/vmnook-model-proxy-managed/` | Managed route, provider credential, TLS material and, on protected hosts, `dlp.json`. |
+| `/etc/vmnook-dlp.required` | Host requirement marker. It stays in place if the proxy stops. |
+| `/var/log/vmnook-model-proxy/` | Usage records and, when protected, separate DLP decisions linked by request ID. |
 | `/etc/vmnook/admin/` | Optional host admin role and alias, grant, pinned peer certificates, host private key and the installed client checksum. Root-only. |
 | `/var/lib/vmnook/admin/` | Short-lived admin operation receipts in `jobs.sqlite` for checking results without repeating commands. |
 
@@ -29,7 +34,7 @@ Capture reads a stopped source disk and assembles a fresh filesystem from an all
 
 ## Network and shared files
 
-A network slot assigns the VM a TAP interface, MAC and static IPv4 subnet. A stopped or suspended VM keeps its assigned slot. The network unit blocks IPv6 and allows new outbound IPv4 connections only to approved TCP destinations. It permits replies to host-initiated connections. New member VMs get an NFS rule. New test and service VMs start with an empty egress list. Apply the current rules explicitly to legacy VMs when migrating them.
+A network slot assigns the VM a TAP interface, MAC and static IPv4 subnet. A stopped or suspended VM keeps its assigned slot. The network unit blocks IPv6 and allows new outbound IPv4 connections only to approved TCP destinations. It permits replies to host-initiated connections. Slot assignment adds NFS for members and a route to the host gateway for guests attached to the managed model proxy. Test and service VMs have no member file shares. On a protected host, these are the only permitted guest egress rules. A pre-existing offline service VM with no routes stays isolated until explicitly attached. Apply the current rules explicitly to legacy VMs when migrating them.
 
 ### Shared folder
 
@@ -56,9 +61,39 @@ Host administration combines an unprivileged `adm` guest with a trusted operator
 - **Browser terminal.** A same-origin WebSocket on the portal connects xterm.js to an interactive PTY on the target. The portal validates the operator against the pinned Gateway session on connection and periodically thereafter. The host rechecks grants and terminates revoked sessions. Guest scripts have no terminal input channel. The browser terminal has no job database or model callback.
 - **CLI.** The host resolves one target before contacting Harness. A single model response contains a hint or a command for that target. The operator's host rejects mixed responses, mismatched hosts and invalid commands. Only an explicit Enter on a terminal approves the final edited line. The one-time approval binds the operator, session, target, command, grant and VM inventory for 180 seconds. A transient systemd unit rechecks the grant and inventory before running the approved command as root. The CLI displays up to 32 KiB of output locally. The job survives loss of the client and can be checked by operation ID.
 
+Model traffic follows the VM's host. For example, the controller proxy handles Harness requests from `adm`. Starting `demo` on a paired node does not move its model requests to the controller. Each host has its own model policy and DLP bindings. The terminal session uses a separate channel.
+
 ## Model traffic and monitoring
 
-A VM can use an approved direct provider route or the optional host model proxy. The proxy checks the guest token and source IP, calls the provider with a host-held credential and streams the response. It can enforce a model allowlist and monthly budget. TLS protects transport to the proxy, which can read request and response content in memory. The proxy records usage metadata for reports. See [model proxy setup](model-proxy.md#enable-automatic-setup).
+Without host DLP, `member` and `test` VMs can use an approved direct provider route or the [host model proxy](model-proxy.md#enable-automatic-setup). In this mode, `service` VMs can reach a model provider only through an approved direct route.
+
+In managed mode, each VM authenticates to the proxy over TLS with its own token. The host holds the active provider key and can enforce a model allowlist and an optional monthly budget. [Attaching an existing VM](model-proxy.md#add-a-vm-to-an-existing-proxy) preserves its previous direct profile and credentials on the guest disk for a later detach. The proxy sees request and response content in memory.
+
+### Protected model requests
+
+[Data loss prevention (DLP)](model-dlp.md) is an opt-in requirement for the entire host. It covers member, test and service VMs, including the administrative workspace. One managed Chat Completions route uses either DeepSeek or OpenCode Go. A profile controls which contact fields can be masked. It cannot grant an independent provider or a direct route.
+
+![The host checks the VM and request, blocks prohibited content, and audits allowed or masked requests before contacting the provider.](images/model-requests.svg)
+
+1. **Identify the VM.** Harness sends the conversation and tool context to the host gateway over TLS on TCP `18443`. The proxy checks the source IP, bearer token, current assignment generation, profile binding and allowed model. A shared workspace has one VM identity at this boundary.
+2. **Check the request.** The host scans supported JSON, including history, tool arguments and results. A prohibited match blocks the whole call. A profile may allow irreversible replacement of email addresses and Russian phone numbers in specific plain-text fields. The proxy checks the result again. Ambiguous or unsupported input fails closed.
+3. **Record and forward.** The proxy records the decision in `dlp-decisions.jsonl`, rechecks the policy and assignment, and reserves any configured budget against the checked request. Only then can it send that request with host-supplied headers. A block consumes no provider budget. The decision log contains metadata without prompt text or original values. A later budget refusal or provider error is visible in `requests.jsonl` under the same request ID.
+
+Missing or changed policy, failed decision logging or a stopped proxy prevents forwarding. Reassigning a network slot rotates the VM token and assignment generation. Restoring a managed disk on a protected host clears the assignment. The new generation needs an explicit binding. Resuming a snapshot uses the current host policy. Original guest files, Harness history, tool execution, snapshots and provider responses are outside the outbound filter.
+
+### Capacity limits
+
+The host limits [active VMs](runbook.md#set-the-running-vm-limit), proxy requests and DLP scans independently.
+
+| Resource | Current behavior |
+| --- | --- |
+| Active VMs | Two by default. A start at capacity is refused. |
+| [Proxy requests](../src/proxy/server.rs) | Four active per proxy, up to two per VM. Eight more may wait for admission for up to 15 seconds. A full queue or timeout returns HTTP 503. |
+| [DLP scans](../src/proxy/dlp.rs) | Two concurrent scans. The one-second deadline covers waiting for a scan slot and processing the request. |
+
+See also the [proposal for local inference](local-inference-proposal.md).
+
+### Monitoring and recovery
 
 Gateway and lifecycle audit records go to the host journal. A post-stop hook can queue disk backups. On a separate timer, the alert service checks for VM failures, repeated `unknown` activity probe results and stale or missing backups. It sends alerts by webhook. In the Synology example, Web Station receives the JSON payload and appends it to `alerts.jsonl` outside the web document root. See the [Synology Web Station receiver](runbook.md#synology-web-station-receiver).
 

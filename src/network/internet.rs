@@ -137,6 +137,9 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
     }
     let _lifecycle = platform::lifecycle_lock(&state)?;
     let _assignment = platform::assignment_lock(&host.vms)?;
+    if grant.is_some() {
+        crate::proxy::dlp::host::forbid_direct(host)?;
+    }
     let metadata_path = root.join("vm.json");
     let metadata: Value =
         serde_json::from_reader(platform::open_owned(&metadata_path, 0o022, true)?)?;
@@ -244,6 +247,7 @@ pub fn dispatch(host: &Host, args: &ArgMatches) -> Result<u8> {
         // Retry an interrupted change through the same checks and writes.
         let resume = |metadata: &Value, policy: &Value, change: &Value| -> Result<()> {
             validate_change(host, name, metadata, policy, change)?;
+            crate::proxy::dlp::host::validate_vm(host, &change["after"])?;
             platform::write_json(&metadata_path, &change["after"])?;
             platform::write_json(
                 &policy_dir.join(format!("{name}.json")),
@@ -553,6 +557,9 @@ fn application(
     registry: &Value,
 ) -> Result<Value> {
     let blocked = |reason| Ok(json!({"state":"blocked","reason":reason}));
+    if grant.is_some() && crate::proxy::dlp::host::required(host)? {
+        return blocked("Host DLP forbids internet grants");
+    }
     if metadata["slot"].is_null() {
         return Ok(json!({"state":"inactive","reason":"The VM has no assigned network slot"}));
     }
@@ -617,6 +624,7 @@ pub fn run_worker(args: &ArgMatches) -> Result<u8> {
         config: args.get_one::<String>("config").unwrap().into(),
         ..Host::default()
     };
+    crate::proxy::dlp::host::forbid_direct(&host)?;
     let root = host.vms.join(name);
     let state = root.join(".lifecycle");
     require_no_transaction(&state)?;

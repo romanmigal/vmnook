@@ -1,4 +1,5 @@
 mod budget;
+pub(crate) mod dlp;
 pub mod install;
 pub(crate) mod managed;
 pub mod report;
@@ -38,6 +39,12 @@ pub fn command() -> Command {
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
         )
+        .arg(
+            Arg::new("require-dlp")
+                .long("require-dlp")
+                .action(ArgAction::SetTrue)
+                .help("Require the adjacent dlp.json policy"),
+        )
         .arg(Arg::new("check").long("check").action(ArgAction::SetTrue))
 }
 
@@ -51,8 +58,30 @@ pub fn dispatch(args: &ArgMatches) -> Result<u8> {
             return Ok(2);
         }
     };
+    let system = platform::Host::default();
+    let required = dlp::host::required(&system)?;
+    if required
+        && (!args.get_flag("require-dlp")
+            || path != &managed::config(&system)
+            || data["managed_vms"].as_str().map(Path::new) != Some(&system.vms)
+            || host != "0.0.0.0"
+            || port != managed::PORT
+            || tls.is_none())
+    {
+        return Err(Failure::refused(
+            "Host policy requires the managed configuration with --require-dlp",
+        ));
+    }
+    let protection = if args.get_flag("require-dlp") {
+        let cfg =
+            dlp::Config::load(&data, &dlp::host::policy_path(path)).map_err(Failure::refused)?;
+        println!("DLP required, policy revision {}", cfg.revision());
+        Some(cfg)
+    } else {
+        None
+    };
     if !args.get_flag("check") {
-        return match server::serve(&data, &host, port, tls) {
+        return match server::serve(&data, protection, &host, port, tls) {
             Ok(code) => Ok(code),
             Err(error) => {
                 eprintln!("model-proxy: {error}");
@@ -78,7 +107,7 @@ fn read_config(path: &Path) -> std::result::Result<Value, String> {
     )?;
     let data = platform::read_bounded(file, 4 * 1024 * 1024)
         .map_err(|detail| error("parse", detail.to_string()))?;
-    serde_json::from_slice(&data).map_err(|detail| error("parse", detail.to_string()))
+    dlp::payload::strict(&data).map_err(|_| error("parse", "invalid or ambiguous JSON".to_owned()))
 }
 
 type Validated = (String, u16, usize, usize, Option<rustls::ServerConfig>);
